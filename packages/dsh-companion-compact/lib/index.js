@@ -360,22 +360,27 @@ export function scanCompleteZstdFrames(buf) {
 
 export function decompressZstdBufferResilient(buf) {
   if (!Buffer.isBuffer(buf) || buf.length === 0) return ''
+  // 一律先按 RFC 8878 拆帧逐帧解压：既能跳过尾部半截未落盘帧，也能规避 Node 22 下
+  // zlib.zstdDecompressSync 对多帧拼接文件只解第一帧就提前返回的静默截断行为。
+  const frames = scanCompleteZstdFrames(buf)
+  if (frames.length > 0) {
+    const parts = []
+    for (const frame of frames) {
+      try {
+        parts.push(zlib.zstdDecompressSync(buf.subarray(frame.start, frame.end)))
+      } catch {
+        // 跳过异常单帧，保留其余完整历史事件
+      }
+    }
+    if (parts.length > 0) {
+      return Buffer.concat(parts).toString('utf8')
+    }
+  }
   try {
     return zlib.zstdDecompressSync(buf).toString('utf8')
   } catch {
-    // 若尾部存在未写完的半截帧，按帧扫描并跳过损坏尾帧
+    return ''
   }
-  const frames = scanCompleteZstdFrames(buf)
-  if (frames.length === 0) return ''
-  const parts = []
-  for (const frame of frames) {
-    try {
-      parts.push(zlib.zstdDecompressSync(buf.subarray(frame.start, frame.end)))
-    } catch {
-      // 跳过异常单帧，保留其余完整历史事件
-    }
-  }
-  return parts.length > 0 ? Buffer.concat(parts).toString('utf8') : ''
 }
 
 export function readSessionFileEvents(sessionId, dshHome) {
