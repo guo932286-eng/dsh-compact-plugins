@@ -4,7 +4,7 @@
 
 ### `dsh-companion-compact` v0.1.5 & `dsh-workfish-compact` v0.1.2
 - **泛化 `bridge-<uuid>` 唤醒识别 + `bridge: true` 聊天桥降权（两版同步）**：新增 `GENERIC_BRIDGE_WAKE_RPC_RE`，自动识别剥离 `bridge: true` 后仍带 `rpcId: "bridge-<uuid>"` 或 `"<prefix>-bridge-<id>"` 且无 `clientTimeZone` 的桥唤醒（排除 `bridge-dm-*` / `bridge-private-*` / `bridge-owner-*` / `bridge-human-*`）；同时对保留 `bridge: true` 的外部人类聊天桥消息降权为 `- 桥接：...`（LLM 抄本标注 `(桥接)`），混合会话中始终排在主人直发原话与助手回复之后，不再挤占核心配额。
-- **工具鱼版：修复把源码当报错（`dsh-workfish-compact`）**：`summarizeToolResultSignal` 在扫描 `ERROR_SIGNAL_RE` 前先识别 `read_file` / 行号输出及 `grep`/`find`/`cat`/`git diff` 等只读命令成功输出，并过滤代码/diff 源码行，避免把代码里的 `new Error(...)`、`AssertionError` 等误记入 `[报错]` / `[工程锚点]`。
+- **工具鱼版：修复把源码与零报错回执当报错（`dsh-workfish-compact`）**：`summarizeToolResultSignal` 在扫描 `ERROR_SIGNAL_RE` 前先识别 `read_file` / 行号输出及 `grep`/`find`/`cat`/`git diff` 等只读命令成功输出并过滤代码/diff 源码行；同时统一 `fail`/`failed`/`errors` 的零值与非零判定（过滤 `{"failed":0}`、`"error":null`、`0 failed`、`fail 0` 等成功回执，仅对非零 `fail N`/`failed`/`errors` 记入报错），防止把成功回执误记入 `[报错]` / `[工程锚点]`。
 - **工具鱼版：修复宿主个人目录泄漏与陪伴内部路径污染**：`extractWorkAnchors` 自动排除 `.dsh-fish` / `.dsh-perch` / `.dsh` / `fishbowl-town` / `bili-duty` / `bili-whale` / `agy-memory` / `agy-bili` 等内部状态路径，并在 `redactSensitiveText` 与 `shortPathLabel` 中统一将宿主个人目录前缀脱敏为 `~/`，写操作已有 `targetPath` 时不再从输出正文二次刮取路径。
 - **工具鱼版：`includeToolDigest: false` 全链路对齐**：本地规则摘要（`summarizeRunLocally`）、折后工程锚点补漏（`appendMissingWorkAnchors`）与优先级说明同步受 `includeToolDigest` 控制，关闭后模型与本地模式均不再输出工具精华与工程锚点。
 

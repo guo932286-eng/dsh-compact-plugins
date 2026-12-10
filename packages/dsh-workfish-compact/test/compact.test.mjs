@@ -590,6 +590,32 @@ test('5. 工具鱼版：不把源码当报错、脱敏用户目录与内部陪�
   assert.equal(grepRes.kind, 'read')
   assert.equal(grepRes.hasError, false)
 
+  // 1b. 零失败/空报错回执不误判为报错，非零 fail N 与 failed: N 仍正确识别为报错
+  for (const okReceipt of [
+    '{"ok":true,"sent":1,"failed":0}',
+    '{"ok":true,"error":null,"errors":[],"isError":false,"errno":0}',
+    'Tests: 0 failed, 12 passed, 12 total',
+    'ℹ pass 14\nℹ fail 0',
+    'Found 0 errors.',
+  ]) {
+    const res = summarizeToolResultSignal({ seq: 12, type: 'tool/result', content: okReceipt })
+    assert.equal(res.hasError, false, `零错误成功回执不应判为报错: ${okReceipt}`)
+  }
+  const okAnchors = extractWorkAnchors({
+    events: [{ seq: 12, type: 'tool/result', content: '{"ok":true,"sent":1,"failed":0}' }],
+  })
+  assert.equal(okAnchors.errors.length, 0)
+
+  for (const realFail of [
+    '{"ok":false,"failed":2}',
+    'Tests: 10 failed, 2 passed',
+    'ℹ fail 2',
+    'Found 3 errors.',
+  ]) {
+    const res = summarizeToolResultSignal({ seq: 13, type: 'tool/result', content: realFail })
+    assert.equal(res.hasError, true, `真实非零失败应识别为报错: ${realFail}`)
+  }
+
   // 2. 排除伴生插件内部状态路径，且脱敏宿主个人目录前缀
   const pathTestRun = {
     kind: 'summarize',

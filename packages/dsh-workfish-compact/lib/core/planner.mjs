@@ -1394,10 +1394,19 @@ export function extractToolCallsInfo(event) {
   return out
 }
 
+const BENIGN_ZERO_ERROR_RE = new RegExp(
+  [
+    `["']?(?:is_?error|has_?error|errors?|error_?count|err_?count|err_?code|errno|err|failed|failing|failures?|fails?|fail_?count|fatal(?:_?count)?)["']?\\s*[:=]\\s*(?:0+(?![0-9.])|false\\b|null\\b|none\\b|""|''|\\[\\s*\\]|\\{\\s*\\})`,
+    `\\b0+\\s+(?:failed|failing|failures?|errors?(?:\\(s\\))?|fatal)\\b`,
+    `\\b(?:fail|failed|failing|failures?|errors?)\\s+0+(?![0-9.])\\b`,
+    `\\b(?:no|without)\\s+(?:errors?|failures?)\\b`,
+  ].join('|'),
+  'gi'
+)
 const ERROR_SIGNAL_RE =
-  /(?:^|\b)(?:error|typeerror|referenceerror|syntaxerror|assertionerror|rangeerror|enoent|eacces|eperm|ebusy|econnrefused|etimedout|exception|traceback|fatal|failed|failing|err_assertion|http\s+[45]\d\d|exited with code [1-9]\d*)(?:\b|:)/i
+  /(?:^|\b)(?:errors?|typeerror|referenceerror|syntaxerror|assertionerror|rangeerror|enoent|eacces|eperm|ebusy|econnrefused|etimedout|exception|traceback|fatal|failed|failing|fail\s+[1-9]\d*|err_assertion|http\s+[45]\d\d|exited with code [1-9]\d*)(?:\b|:)/i
 const SUCCESS_SIGNAL_RE =
-  /(?:exited with code 0|pass\s+\d+|fail\s+\d+|\d+\s+passed|tests?\s+\d+|applied\s+\d+\s+edit|made\s+\d+\s+replacement|created file|files?\s+changed|\[(?:main|master|dev)[^\]]*\s+[0-9a-f]{7,12}\]|packed|tarball)/i
+  /(?:exited with code 0|\bpass(?:ed)?\s+\d+|\bfail(?:ed|ing|ures?)?\s+0+(?![0-9.])\b|\b0+\s+(?:failed|failing|failures?)\b|\b\d+\s+passed\b|\btests?\s+\d+|applied\s+\d+\s+edit|made\s+\d+\s+replacement|created file|files?\s+changed|\[(?:main|master|dev)[^\]]*\s+[0-9a-f]{7,12}\]|packed|tarball)/i
 const COMMIT_SHA_RE = /\[[a-zA-Z0-9._/-]+\s+([0-9a-f]{7,12})\]/g
 const FILE_PATH_INLINE_RE =
   /(?:^|[\s(`"'[])((?:\/[A-Za-z0-9._-]+){2,}(?:\.[A-Za-z0-9]{1,8})?|(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}(?::\d+(?:-\d+)?)?)/g
@@ -1524,7 +1533,8 @@ export function summarizeToolResultSignal(event, callInfo = null, maxChars = 220
   const signalLines = []
   for (const line of lines) {
     if (isLikelySourceCodeLine(line)) continue
-    if (ERROR_SIGNAL_RE.test(line)) {
+    const checkLine = line.replace(BENIGN_ZERO_ERROR_RE, ' ')
+    if (ERROR_SIGNAL_RE.test(checkLine)) {
       if (errorLines.length < 2) errorLines.push(line.slice(0, 140))
     } else if (SUCCESS_SIGNAL_RE.test(line)) {
       if (signalLines.length < 3) signalLines.push(line.slice(0, 140))
