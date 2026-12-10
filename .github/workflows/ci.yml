@@ -9,17 +9,28 @@ on:
 jobs:
   test-and-pack:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22, 24]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node-version }}
 
       - name: Run unit tests for all packages
-        run: npm test
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! npm test 2>&1 | tee /tmp/test.log; then
+            ERR=$(grep -E "✖|AssertionError|Error:|TypeError|SyntaxError|ReferenceError|actual:|expected:" /tmp/test.log | head -n 15 | tr '\n' ' ' | cut -c1-800)
+            echo "::error title=Test failure (Node ${{ matrix.node-version }})::$ERR"
+            exit 1
+          fi
 
       - name: Pack release tarballs
         run: npm run pack:all
