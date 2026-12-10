@@ -6,8 +6,8 @@
 
 | 插件 | 版本 | 适合人群 | 核心取舍 |
 | :--- | :--- | :--- | :--- |
-| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.1.3` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，最省字 |
-| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.1.0` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
+| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.1.4` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，最省字 |
+| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.1.1` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
 
 > **使用提示**：两款插件配置目录、路由、工具名与面板完全独立；但请**不要在同一条会话上同时开启两套自动压缩**（可在网页工作台按会话绑定/排除各自负责的窗口）。
 
@@ -29,8 +29,10 @@
   - 可随时关闭 `autoCompact` 切为纯手动模式；
   - 网页端支持会话检索、绑定/排除、候选段勾选、自定义 `seq` 切片、摘要草稿预览（不写盘）、二次确认执行与调试日志查看。
 - **主流养鱼生态开箱兼容**：
-  - 自动识别 `dsh-fish`、`dsh-dafeiyu-life`、`dsh-bili-whale`（含 v1.1 `whale-session-*.json`）、`dsh-perch`，并精确过滤其后台自走唤醒与 `[SCHEDULE REMINDER]`（同时完整保留私信与跨会话桥接对话）；
+  - 自动识别 `dsh-fish`、`dsh-dafeiyu-life`、`dsh-bili-whale`（含 v1.1 `whale-session-*.json`）、`dsh-perch`，并精确过滤其后台自走唤醒、跨对话桥唤醒（如 `[跨对话联动 · ...]` / `agy-bridge`）与 `[SCHEDULE REMINDER]`（同时保底保留外部人类聊天桥对话，且用户显式 `ignoreSourceKinds` 优先级最高）；
   - 与 `billion-context` / `dsh-world`（自带压缩器）请勿在同一会话同时开启自动压缩。
+- **明确的摘要配置优先级**：
+  - `P1 路径总控（useLlm）` > `P2 字数硬上限（maxSummaryChars）` > `P3 用户自定义 summaryPrompt（仅 useLlm: true 生效，冲突时压过默认风格）` > `P4 模型路由与回退` > `P5 唤醒/桥过滤`；关闭 `useLlm` 时面板、工具返回值与文档均会明确提示 `summaryPrompt` 暂不生效、改调 `maxSummaryChars`。
 
 ---
 
@@ -51,9 +53,9 @@ dsh plugin --profile web add dsh-workfish-compact
 从本仓库 **Releases** 页面下载对应 `.tgz` 安装包，然后执行：
 
 ```bash
-dsh plugin --profile web add ./dsh-companion-compact-0.1.3.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.1.4.tgz
 # 或
-dsh plugin --profile web add ./dsh-workfish-compact-0.1.0.tgz
+dsh plugin --profile web add ./dsh-workfish-compact-0.1.1.tgz
 ```
 
 *(安装后重启一次 DSH 服务，即可在设置页看到「记忆压缩」/「工具鱼记忆压缩」完整工作台。)*

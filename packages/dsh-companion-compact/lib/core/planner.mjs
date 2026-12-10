@@ -59,7 +59,7 @@ const METADATA_NOISE_LINE_RE =
   /^\s*(?:Time sampled while preparing\b|Browser time zone for this request\b|Elapsed since the preceding\b|Current runtime context\b|Today's date\b|Current time zone\b)/i
 
 const BUILTIN_WAKE_KIND_RE =
-  /^(?:fish-wake|dafeiyu-|plugin:dsh-dafeiyu-life|plugin:dafeiyu-|plugin:dsh-fish|bili-duty|whale-wake|bili-whale|fishbowl-town|bili-humanism-|dsh-world-life\b|fish-soul\/proactive$|cron\b|schedule\b|timer\b|heartbeat\b|auto-wake)/i
+  /^(?:fish-wake|dafeiyu-|plugin:dsh-dafeiyu-life|plugin:dafeiyu-|plugin:dsh-fish|bili-duty|whale-wake|bili-whale|fishbowl-town|bili-humanism-|dsh-world-life\b|fish-soul\/proactive$|agy-bridge\b|local-agy-bridge\b|plugin:local-agy-bridge\b|cross-session\b|bridge-wake\b|cron\b|schedule\b|timer\b|heartbeat\b|auto-wake)/i
 const WAKE_SUFFIX_RE = /[-_:]wake$/i
 // mino-bili-whale / dsh-bili-whale scheduled wakes (explicitly excluding bili-whale-dm-* & whale-private:* owner chats)
 const BILI_WHALE_WAKE_RPC_RE =
@@ -67,6 +67,11 @@ const BILI_WHALE_WAKE_RPC_RE =
 // @ssamurias/dsh-fish & dsh-perch autonomous/system prompt() wakes (explicitly excluding say-* and wechat-*)
 const DSH_FISH_WAKE_RPC_RE =
   /^(?:wake|boot|report|letter|sleep|nudge|probe|turn|sys|carry|outing|at|proactive|browse-review|compact|scaffold)[-_]/i
+// 跨对话/桥接自主唤醒 rpcId（不误伤真实聊天桥）
+const BRIDGE_WAKE_RPC_RE = /^(?:agy-bridge|local-agy-bridge|cross-session|bridge-wake)(?:[-_:]|$)/i
+// 跨对话桥唤醒正文前缀（如 local-agy-bridge 注入的「[跨对话联动 · 第 1/5 轮 · 来自 ...]」）
+const BRIDGE_WAKE_TEXT_RE =
+  /^\s*(?:\[跨对话联动(?:\s*[·•:\-]|\]|\s)|\[(?:BRIDGE[-_\s]?WAKE|CROSS[-_\s]?SESSION(?:[-_\s]?BRIDGE)?)(?:\s*[·•:\-]|\]|\s))/i
 
 const TRIVIAL_USER_EXACT = Object.freeze(
   new Set([
@@ -135,24 +140,19 @@ function matchesWildcardPattern(value, pattern) {
 
 /**
  * 识别各陪伴 / 定时插件注入的自主唤醒触发消息来源（支持完整 source 对象，绝不误当用户亲口原话）。
+ * 过滤优先级：用户显式 ignoreSourceKinds > 外部人类聊天桥（bridge: true）保底 > 内置自主/跨对话桥唤醒规则。
  */
 export function isWakeSource(sourceOrKind, ignoreSourceKinds = []) {
   const src =
     typeof sourceOrKind === 'string' ? { kind: sourceOrKind } : sourceOrKind
   if (!src || typeof src !== 'object') return false
-  if (src.bridge === true) return false
 
   const k = typeof src.kind === 'string' ? src.kind.trim() : ''
   if (TOMBSTONE_SOURCE_KINDS.has(k) || MACHINE_NOISE_USER_KINDS.has(k)) {
     return false
   }
 
-  if (k && k.toLowerCase() !== 'user') {
-    if (BUILTIN_WAKE_KIND_RE.test(k) || WAKE_SUFFIX_RE.test(k)) {
-      return true
-    }
-  }
-
+  // P1：用户显式配置的 ignoreSourceKinds 优先级最高（可按需覆写 bridge: true）
   const rpcId = typeof src.rpcId === 'string' ? src.rpcId.trim() : ''
   if (Array.isArray(ignoreSourceKinds)) {
     for (const pattern of ignoreSourceKinds) {
@@ -172,11 +172,22 @@ export function isWakeSource(sourceOrKind, ignoreSourceKinds = []) {
     }
   }
 
+  // P2：未显式忽略时，外部人类聊天桥（QQ/微信/Telegram 等）默认保底放行
+  if (src.bridge === true) return false
+
+  // P3：内置自主唤醒与跨对话桥唤醒来源
+  if (k && k.toLowerCase() !== 'user') {
+    if (BUILTIN_WAKE_KIND_RE.test(k) || WAKE_SUFFIX_RE.test(k)) {
+      return true
+    }
+  }
+
   if (src.fish === 'note') return true
   if (typeof src.plugin === 'string' && src.plugin.trim().length > 0) return true
 
   if (rpcId) {
     if (BILI_WHALE_WAKE_RPC_RE.test(rpcId)) return true
+    if (BRIDGE_WAKE_RPC_RE.test(rpcId)) return true
     if (!src.clientTimeZone && DSH_FISH_WAKE_RPC_RE.test(rpcId)) return true
   }
 
@@ -191,15 +202,18 @@ export function isWakeSourceKind(kind, ignoreSourceKinds = []) {
 }
 
 /**
- * 判断一条 user/message 事件是否属于自主唤醒或定时提醒（而非真实主人发言）。
+ * 判断一条 user/message 事件是否属于自主唤醒、跨对话桥唤醒或定时提醒（而非真实主人发言）。
  */
 export function isWakeUserEvent(event, ignoreSourceKinds = []) {
   if (!event || event.type !== 'user/message' || isOwnTombstone(event)) return false
   const src = sourceOf(event)
-  if (src?.bridge === true) return false
   if (isWakeSource(src, ignoreSourceKinds)) return true
+  if (src?.bridge === true) return false
   const cleaned = stripMetadataNoise(extractEventText(event))
   if (/^\s*\[SCHEDULE REMINDER(?:\]|\s)/i.test(cleaned)) {
+    return true
+  }
+  if (BRIDGE_WAKE_TEXT_RE.test(cleaned)) {
     return true
   }
   return false

@@ -25,7 +25,7 @@
 
 ## 快速安装
 
-将 `dsh-workfish-compact-0.1.0.tgz` 安装到 DSH 插件目录并重启 DSH 即可：
+将 `dsh-workfish-compact-0.1.1.tgz` 安装到 DSH 插件目录并重启 DSH 即可：
 - **网页端设置页**：进入 DSH 设置 →「**工具鱼记忆压缩**」，支持总开关、自动/仅手动模式切换、`hybrid / work / companion` 风格切换、会话检视与选区预览/压缩、一键回查原话、二级合拢参数与调试日志。
 - **手机端 `dsh-go` 原生面板**：在会话页或功能抽屉打开「工具鱼记忆压缩」面板，一键开关、切档位、切手动模式或绑定会话。
 - **对话工具**：`workfish_compact_config`（支持 `status / on / off / bind / unbind / bind_workdir / unbind_workdir / set / compact_now / recall`）。
@@ -42,17 +42,27 @@
 |---|---|---|
 | `enabled` | `true` | 全局总开关 |
 | `autoCompact` | `true` | 对话结束后是否后台自动压缩（设为 `false` 即纯手动模式） |
-| `compactProfile` | `"hybrid"` | `"hybrid"`（双轨）/ `"work"`（偏工程）/ `"companion"`（偏陪伴） |
-| `includeToolDigest` | `true` | 抄本是否提取工具改动/命令/报错精华（连续读操作自动折叠） |
-| `appendMissingAnchors` | `true` | 折后若模型漏掉改动文件/提交/报错，是否自动末尾补齐 `[工程锚点]` |
+| `compactProfile` | `"hybrid"` | `"hybrid"`（双轨）/ `"work"`（偏工程）/ `"companion"`（偏陪伴）；本地规则模式也会按此决定是否附带工程锚点 |
+| `includeToolDigest` | `true` | （仅 `useLlm: true` 生效）抄本是否提取工具改动/命令/报错精华（连续读操作自动折叠） |
+| `appendMissingAnchors` | `true` | （仅 `useLlm: true` 生效）折后若模型漏掉改动文件/提交/报错，是否自动末尾补齐 `[工程锚点]` |
 | `targetMode` | `"auto"` | `"auto"`（自动识别+绑定）/ `"manual"`（仅手动）/ `"all"`（全部会话） |
 | `thresholdChars` | `70000` | 触发折叠的活跃上下文字符阈值 |
 | `keepRecentTurns` | `8` | 严格保留最近多少轮原始对话不折叠 |
-| `maxSummaryChars` | `900` | 单条一级摘要的最大字数上限 |
+| `maxSummaryChars` | `900` | 单条一级摘要的最大字数上限（模型与本地规则均生效，是 `useLlm: false` 时的核心信息量旋钮） |
+| `summaryPrompt` | 随 `compactProfile` 默认 | 自定义模型摘要指令（**仅 `useLlm: true` 生效**，优先级高于 `compactProfile` 内置默认风格；`useLlm: false` 本地规则模式不读取此项） |
 | `rollupEnabled` | `true` | 是否开启旧摘要二级合拢（二级总览不再二次套娃） |
 | `rollupMinTombstones` | `12` | 保护线前至少累积多少条一级有效摘要触发二级合拢 |
 | `rollupKeepRecentTombstones` | `8` | 始终保留最近多少条一级摘要不动 |
 | `rollupBatchSize` | `8` | 单次二级合拢最多合并多少条最老一级摘要 |
 | `rollupMaxSummaryChars` | `1600` | 单条阶段记忆总览的最大字数 |
-| `useLlm` | `true` | 是否优先使用模型生成摘要（失败自动回退本地双轨规则） |
+| `useLlm` | `true` | 摘要路径总控开关：是否优先使用模型生成摘要（设为 `false` 直接走本地双轨规则并忽略 `summaryPrompt`、工具精华/锚点补漏与指定模型项） |
+| `ignoreSourceKinds` | `[]` | 额外忽略的唤醒来源（**最高过滤优先级**，优先于 `bridge: true` 保底与内置规则；支持 `prefix*` 及 `rpc:prefix*` 通配） |
 | `debug` | `false` | 是否写入调试日志 `$DSH_HOME/workfish-compact/debug.log`（2 MB 自动轮转） |
+
+### 摘要配置优先级说明
+
+1. **P1 路径总控（`useLlm`）**：`true` 走模型生成摘要；`false` 直接走本地双轨规则，此时 `summaryPrompt`、`includeToolDigest`、`appendMissingAnchors` 及指定模型项 **均不生效**。
+2. **P2 公共字数硬上限（`maxSummaryChars` / `rollupMaxSummaryChars`）**：模型与本地规则均生效，且是 `useLlm: false` 下控制本地摘要信息量的核心旋钮。
+3. **P3 提示词优先级（仅 `useLlm: true`）**：`P0 硬约束（字数/人称/只输出正文）` > `P1 用户自定义 summaryPrompt` > `P2 compactProfile 默认风格`；冲突时一律以 `summaryPrompt` 为准。
+4. **P4 模型路由与回退（仅 `useLlm: true`）**：显式 `summarizationProvider/Model` > 当前会话模型 > 调用失败/超时/质检未过时自动回退本地双轨规则。
+5. **P5 唤醒与桥过滤优先级**：用户显式 `ignoreSourceKinds` > 外部人类聊天桥（`bridge: true`，如 QQ/微信转发）保底放行 > 内置自主唤醒与跨对话桥唤醒（如 `[跨对话联动 · ...]` / `agy-bridge`）过滤。

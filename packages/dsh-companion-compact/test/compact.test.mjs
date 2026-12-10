@@ -14,6 +14,7 @@ import {
   matchTargetSession,
   normalizeConfig,
   resolveDshHome,
+  resolveSummaryConfigPriority,
   saveConfig,
 } from '../lib/core/config.mjs'
 import {
@@ -1556,6 +1557,140 @@ test('12. v0.1.3 互补升级：只读 recall 工具与 Web API、旧摘要二�
   // 5. inspectSessionSurface 应透出已有二级总览标记 isRollup=true
   const snap = inspectSessionSurface(events, cfg)
   assert.ok(snap.existingSummaries.some((s) => s.isRollup === true))
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('13. 摘要配置优先级、useLlm=false 提示与跨对话桥唤醒排除', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+
+  // 1. 跨对话桥唤醒（local-agy-bridge 等）自动识别为唤醒并释放本地 220 字配额，同时保底真实人类聊天桥
+  const bridgeWakeEvent = {
+    seq: 10,
+    type: 'user/message',
+    data: {
+      content: [
+        {
+          type: 'text',
+          text:
+            '[跨对话联动 · 第 2/5 轮 · 来自 Gemini (cs_sJVj0rPIb8)]\n' +
+            '这是一段很长的跨对话同步内容，如果不排除会直接吃掉 220 字配额。'.repeat(6),
+        },
+      ],
+      source: { kind: 'user' },
+    },
+  }
+  assert.equal(isWakeUserEvent(bridgeWakeEvent), true)
+  assert.equal(isWakeSource({ kind: 'agy-bridge' }), true)
+  assert.equal(isWakeSource({ kind: 'local-agy-bridge' }), true)
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'agy-bridge-99' }), true)
+
+  // 过滤优先级：ignoreSourceKinds 显式规则 > bridge: true 人类聊天桥保底
+  const qqBridgeEvent = {
+    seq: 11,
+    type: 'user/message',
+    data: {
+      content: [{ type: 'text', text: '[跨对话联动] 群友转发测试' }],
+      source: { kind: 'plugin:qq', bridge: true },
+    },
+  }
+  assert.equal(isWakeUserEvent(qqBridgeEvent), false)
+  assert.equal(isWakeUserEvent(qqBridgeEvent, ['plugin:qq']), true)
+
+  // 撤掉 220 字桥唤醒噪音后，本地摘要在默认 600 字配额下能保留更多真实回复
+  const runWithBridgeWake = {
+    startSeq: 10,
+    endSeq: 22,
+    rawChars: 1800,
+    events: [
+      bridgeWakeEvent,
+      {
+        seq: 12,
+        type: 'user/message',
+        content: '改一下计划，周六先去配眼镜再去书店。',
+      },
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        seq: 13 + idx,
+        type: 'assistant/message',
+        content: `收到第 ${idx + 1} 条确认：已经把周六日程记下来了。`,
+      })),
+    ],
+  }
+  const localText = summarizeRunLocally(runWithBridgeWake, {
+    ...DEFAULT_CONFIG,
+    useLlm: false,
+    maxSummaryChars: 600,
+  })
+  assert.equal(localText.includes('跨对话联动'), false)
+  assert.match(localText, /改一下计划/)
+  const replyCount = (localText.match(/- 回复：/g) || []).length
+  assert.ok(replyCount >= 8, `排除桥唤醒后应保留更多回复，实际仅 ${replyCount} 条`)
+
+  // 2. 摘要配置优先级：useLlm=false 时显式标注 summaryPrompt 失效并给出警告
+  const localPriority = resolveSummaryConfigPriority({
+    useLlm: false,
+    maxSummaryChars: 1200,
+    summaryPrompt: '改过主意必须单独写一条',
+  })
+  assert.equal(localPriority.mode, 'local')
+  assert.equal(localPriority.isCustomSummaryPrompt, true)
+  assert.ok(localPriority.activeControls.includes('maxSummaryChars'))
+  assert.ok(localPriority.inactiveControls.includes('summaryPrompt'))
+  assert.ok(localPriority.warnings.some((w) => w.includes('summaryPrompt') && w.includes('maxSummaryChars')))
+  assert.equal(localPriority.precedence.length, 5)
+
+  // 3. 工具层 set 在 useLlm=false 且改 summaryPrompt 时返回 summaryPriority 与 warnings
+  const toolDef = createConfigToolDefinition({ configPath, dshHome })
+  const setRes = await toolDef.execute(
+    { action: 'set', useLlm: false, summaryPrompt: '没想清楚就写没想清楚' },
+    { sessionId: 'session-priority-1' }
+  )
+  assert.equal(setRes.ok, true)
+  assert.equal(setRes.summaryPriority.mode, 'local')
+  assert.ok(Array.isArray(setRes.warnings) && setRes.warnings.length > 0)
+
+  // 4. LLM 提示词优先级：自定义 summaryPrompt 位于 P1（高于默认侧重点 P2），默认提示词不重复堆叠
+  const promptsSeen = []
+  const fakeLlm = {
+    async *stream(opts) {
+      promptsSeen.push(opts.messages[0].content[0].text)
+      yield { type: 'text-delta', index: 0, text: '- 改过主意：周六先配眼镜再去书店。' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  const summ = createHostLlmSummarizer({
+    llm: fakeLlm,
+    session: { header: { id: 'session-priority-1' } },
+    events: [],
+    config: {
+      ...DEFAULT_CONFIG,
+      useLlm: true,
+      summarizationProvider: 'deepseek',
+      summarizationModel: 'deepseek-chat',
+    },
+  })
+  await summ({
+    run: runWithBridgeWake,
+    prompt: '改过主意必须单独写一条',
+    maxSummaryChars: 600,
+  })
+  assert.match(promptsSeen[0], /【P0 硬约束（不可突破）】/)
+  assert.match(promptsSeen[0], /【P1 最高业务优先级 · 用户自定义摘要要求】/)
+  assert.match(promptsSeen[0], /改过主意必须单独写一条/)
+  assert.match(promptsSeen[0], /【P2 默认摘要侧重点（未与 P1 冲突时生效）】/)
+  assert.ok(
+    promptsSeen[0].indexOf('【P1 最高业务优先级') < promptsSeen[0].indexOf('【P2 默认摘要侧重点')
+  )
+
+  await summ({
+    run: runWithBridgeWake,
+    prompt: DEFAULT_CONFIG.summaryPrompt,
+    maxSummaryChars: 600,
+  })
+  assert.equal(promptsSeen[1].includes('【P1 最高业务优先级'), false)
+  assert.match(promptsSeen[1], /【P1 默认摘要侧重点】/)
 
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })

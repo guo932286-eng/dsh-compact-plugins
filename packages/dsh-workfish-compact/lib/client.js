@@ -75,6 +75,7 @@
           '.dcc-note{font-size:12.5px;margin:0}',
           '.dcc-note.ok{color:var(--dcc-good)}',
           '.dcc-note.bad{color:var(--dcc-bad)}',
+          '.dcc-field.muted{opacity:.58}',
           '@media (max-width:640px){.dcc-item{flex-direction:column;align-items:flex-start}.dcc-grid{grid-template-columns:1fr}.dcc-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}',
         ].join('\n')
         document.head.appendChild(el)
@@ -1503,7 +1504,7 @@
                     }),
                   ]),
                   h('div', { className: 'dcc-field', key: 'ms' }, [
-                    h('label', null, '单条摘要上限（字）'),
+                    h('label', null, '单条摘要上限（字 · 模型/本地均生效）'),
                     h('input', {
                       className: 'dcc-input',
                       type: 'number',
@@ -1520,8 +1521,8 @@
                       onChange: (e) => setDraft({ ...draft, maxRunsPerTurn: e.target.value }),
                     }),
                   ]),
-                  h('div', { className: 'dcc-field', key: 'tm' }, [
-                    h('label', null, '单次摘要超时（毫秒）'),
+                  h('div', { className: 'dcc-field' + (draft.useLlm ? '' : ' muted'), key: 'tm' }, [
+                    h('label', null, '单次摘要超时（毫秒 · 仅模型生效）'),
                     h('input', {
                       className: 'dcc-input',
                       type: 'number',
@@ -1545,16 +1546,16 @@
                       onChange: (e) => setDraft({ ...draft, userName: e.target.value }),
                     }),
                   ]),
-                  h('div', { className: 'dcc-field', key: 'sp' }, [
-                    h('label', null, '指定摘要 Provider（留空跟会话）'),
+                  h('div', { className: 'dcc-field' + (draft.useLlm ? '' : ' muted'), key: 'sp' }, [
+                    h('label', null, '指定摘要 Provider（仅模型生效，留空跟会话）'),
                     h('input', {
                       className: 'dcc-input',
                       value: draft.summarizationProvider,
                       onChange: (e) => setDraft({ ...draft, summarizationProvider: e.target.value }),
                     }),
                   ]),
-                  h('div', { className: 'dcc-field', key: 'sm' }, [
-                    h('label', null, '指定摘要 Model（留空跟会话）'),
+                  h('div', { className: 'dcc-field' + (draft.useLlm ? '' : ' muted'), key: 'sm' }, [
+                    h('label', null, '指定摘要 Model（仅模型生效，留空跟会话）'),
                     h('input', {
                       className: 'dcc-input',
                       value: draft.summarizationModel,
@@ -1562,7 +1563,7 @@
                     }),
                   ]),
                   h('div', { className: 'dcc-field', key: 'ig' }, [
-                    h('label', null, '额外忽略唤醒（逗号分隔）'),
+                    h('label', null, '额外忽略唤醒（最高过滤优先级，逗号分隔）'),
                     h('input', {
                       className: 'dcc-input',
                       placeholder: '如 my-wake, custom-*, rpc:my-bot-*',
@@ -1661,8 +1662,21 @@
                     '调试日志：' + (draft.debug ? '开' : '关')
                   ),
                 ]),
-                h('div', { className: 'dcc-field', key: 'pr' }, [
-                  h('label', null, '摘要提示词（summaryPrompt）'),
+                h(
+                  'div',
+                  { className: 'dcc-banner' + (draft.useLlm ? '' : ' warn'), key: 'priority-hint' },
+                  draft.useLlm
+                    ? '摘要配置优先级：P1 路径总控（useLlm=开）> P2 字数硬上限（maxSummaryChars）> P3 用户自定义 summaryPrompt（冲突时压过 compactProfile 默认风格）> P4 指定摘要模型 > 会话模型 > 失败回退本地规则；唤醒过滤：ignoreSourceKinds > 人类聊天桥保底 > 内置唤醒/跨对话桥唤醒过滤。'
+                    : '注意（useLlm=关，仅本地规则模式）：下方摘要提示词（summaryPrompt）、工具精华/锚点补漏与指定模型项均不会生效！当前优先级：P1 useLlm=关 > P2 单条摘要上限（maxSummaryChars，本地摘要核心字数旋钮）> compactProfile（是否附带本地工程锚点）> P5 唤醒过滤（ignoreSourceKinds > 人类聊天桥保底 > 内置/跨对话桥唤醒过滤）。'
+                ),
+                h('div', { className: 'dcc-field' + (draft.useLlm ? '' : ' muted'), key: 'pr' }, [
+                  h(
+                    'label',
+                    null,
+                    draft.useLlm
+                      ? '摘要提示词（summaryPrompt · 仅模型生效，优先级高于 compactProfile 默认风格）'
+                      : '摘要提示词（summaryPrompt · 当前未生效：已关模型生成摘要，改本地信息量请调 maxSummaryChars）'
+                  ),
                   h('textarea', {
                     className: 'dcc-textarea',
                     value: draft.summaryPrompt,
@@ -1704,7 +1718,9 @@
                             debug: draft.debug,
                             summaryPrompt: draft.summaryPrompt,
                           },
-                          '参数已保存并生效'
+                          draft.useLlm
+                            ? '参数已保存并生效'
+                            : '参数已保存（注意：当前为仅本地规则模式，summaryPrompt 暂不生效）'
                         ),
                     },
                     busy === 'save' ? '保存中…' : '保存参数'

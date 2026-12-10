@@ -1,6 +1,14 @@
 # Changelog
 
-## 2026-12-10
+## 2026-12-10（v1.0.1）
+
+### `dsh-companion-compact` v0.1.4 & `dsh-workfish-compact` v0.1.1
+- **摘要配置优先级明确化**：新增 `resolveSummaryConfigPriority()` 并透出至工具与 Web 状态接口；明确 `P1 路径总控（useLlm）` > `P2 字数硬上限（maxSummaryChars）` > `P3 提示词优先级（P0 硬约束 > P1 用户自定义 summaryPrompt > P2 内置默认风格/compactProfile）` > `P4 模型路由与回退` > `P5 唤醒与桥过滤优先级`。
+- **`useLlm: false` 显式联动提示**：关闭模型生成摘要时，网页工作台、手机原生面板、工具 Schema/返回值均会明确提醒 `summaryPrompt` 与指定模型项暂不生效，本地摘要信息量请调整 `maxSummaryChars`（并灰显仅模型生效项，避免静默失效）。
+- **排除跨对话桥唤醒噪音 + 过滤优先级修复**：内置过滤 `[跨对话联动 · ...]`、`[BRIDGE-WAKE]`、`[CROSS-SESSION]` 与 `agy-bridge` / `local-agy-bridge` 等跨对话桥唤醒，释放本地 220 字配额；同时调整过滤优先级为 `ignoreSourceKinds` 显式规则 > `bridge: true` 外部人类聊天桥（QQ/微信等）保底放行 > 内置唤醒规则。
+- **工具鱼版细节修复**：`normalizeConfig` 在省略 `summaryPrompt` 时自动按当前 `compactProfile` 填充对应默认提示词（显式自定义仍优先）。
+
+## 2026-12-10（v1.0.0）
 
 ### `dsh-workfish-compact` v0.1.0
 - 首个开源版本：专为「边聊边干活」工具鱼设计的双轨长对话记忆压缩插件。

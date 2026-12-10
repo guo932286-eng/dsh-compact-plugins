@@ -105,13 +105,13 @@ dsh plugin --profile web add github:<owner>/dsh-companion-compact
 | `workdirs` | `[]` | 绑定的工作区目录列表 |
 | `thresholdChars` | `60000` | 活跃上下文超过该字符数后触发折叠 |
 | `keepRecentTurns` | `8` | 严格保留最近多少轮原始对话不折叠 |
-| `maxSummaryChars` | `600` | 单条摘要的最大字数上限 |
+| `maxSummaryChars` | `600` | 单条摘要的最大字数上限（模型与本地规则模式均生效，是 `useLlm: false` 时控制本地摘要信息量的核心旋钮） |
 | `assistantName` | `""` | 可选：角色在内部抄本中的自称名称 |
 | `userName` | `""` | 可选：对用户的称呼 |
-| `summaryPrompt` | 内置中性提示词 | 自定义模型摘要指令 |
-| `useLlm` | `true` | 是否优先使用模型生成摘要（失败自动回退本地规则） |
-| `summarizationProvider` | `""` | 可选：指定摘要专用 provider（留空自动跟随当前会话） |
-| `summarizationModel` | `""` | 可选：指定摘要专用 model（留空自动跟随当前会话） |
+| `summaryPrompt` | 内置中性提示词 | 自定义模型摘要指令（**仅 `useLlm: true` 时生效**，优先级高于内置默认风格；`useLlm: false` 本地规则模式不读取此项） |
+| `useLlm` | `true` | 摘要路径总控开关：是否优先使用模型生成摘要（设为 `false` 直接走本地规则并忽略 `summaryPrompt` 与指定模型项；开启但调用失败时自动回退本地规则） |
+| `summarizationProvider` | `""` | 可选（仅 `useLlm: true` 生效）：指定摘要专用 provider（优先级高于当前会话模型，留空自动跟随当前会话） |
+| `summarizationModel` | `""` | 可选（仅 `useLlm: true` 生效）：指定摘要专用 model（优先级高于当前会话模型，留空自动跟随当前会话） |
 | `maxRunsPerTurn` | `2` | 每轮最多连续生成多少条新对话摘要（1–10） |
 | `llmTimeoutMs` | `45000` | 单次模型摘要超时时间（毫秒） |
 | `rollupEnabled` | `true` | 是否开启旧摘要二级合拢（将较老的一批小摘要合拢为 1 条阶段记忆总览，且二级总览不再二次套娃） |
@@ -119,8 +119,16 @@ dsh plugin --profile web add github:<owner>/dsh-companion-compact
 | `rollupKeepRecentTombstones` | `8` | 始终保留最近多少条一级摘要不动，维持近期高颗粒度（0–100） |
 | `rollupBatchSize` | `8` | 单次二级合拢最多合并多少条最老一级摘要（3–20） |
 | `rollupMaxSummaryChars` | `1400` | 单条阶段记忆总览的最大字数（300–4000） |
-| `ignoreSourceKinds` | `[]` | 额外忽略的自主唤醒 `source.kind`（支持 `prefix*` 及 `rpc:prefix*` 通配） |
+| `ignoreSourceKinds` | `[]` | 额外忽略的唤醒来源（**最高过滤优先级**，优先于 `bridge: true` 保底与内置规则；支持 `prefix*` 及 `rpc:prefix*` 通配） |
 | `debug` | `false` | 是否写入调试日志 `$DSH_HOME/companion-compact/debug.log`（超过 2 MB 自动轮转） |
+
+### 摘要配置优先级说明
+
+1. **P1 路径总控（`useLlm`）**：`true` 走模型生成摘要；`false` 直接走本地规则摘要，此时 `summaryPrompt`、`summarizationProvider`、`summarizationModel`、`llmTimeoutMs` **均不生效**。
+2. **P2 公共字数硬上限（`maxSummaryChars` / `rollupMaxSummaryChars`）**：模型与本地规则均生效，且是 `useLlm: false` 下唯一控制本地摘要信息量的字数旋钮。
+3. **P3 提示词优先级（仅 `useLlm: true`）**：`P0 硬约束（字数/人称/只输出正文）` > `P1 用户自定义 summaryPrompt` > `P2 内置默认风格`；自定义内容与内置风格冲突时一律以 `summaryPrompt` 为准。
+4. **P4 模型路由与回退（仅 `useLlm: true`）**：显式 `summarizationProvider/Model` > 当前会话模型 > 调用失败/超时/质检未过时自动回退本地规则。
+5. **P5 唤醒与桥过滤优先级**：用户显式 `ignoreSourceKinds` > 外部人类聊天桥（`bridge: true`，如 QQ/微信转发）保底放行 > 内置自主唤醒与跨对话桥唤醒（如 `[跨对话联动 · ...]` / `agy-bridge`）过滤。
 
 ---
 

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { DEFAULT_SUMMARY_PROMPT } from './config.mjs'
 import { formatRollupRunForLlm, formatRunForLlm, hasDialogueContent } from './planner.mjs'
 
 function extractRouteFromConfig(cfg) {
@@ -194,23 +195,35 @@ export function createHostLlmSummarizer({
       ? `这是「${config.assistantName}」自己留的备忘`
       : '这是角色/助手自己留的备忘'
     const userRef = config?.userName ? `「${config.userName}」` : '「对方」'
-    const customPromptLines =
-      typeof prompt === 'string' && prompt.trim().length > 0
-        ? ['', '[补充摘要准则]', prompt.trim()]
-        : []
+    const trimmedPrompt = typeof prompt === 'string' ? prompt.trim() : ''
+    const isCustomPrompt =
+      trimmedPrompt.length > 0 && trimmedPrompt !== DEFAULT_SUMMARY_PROMPT.trim()
+    const customPromptSection = isCustomPrompt
+      ? [
+          '',
+          '【P1 最高业务优先级 · 用户自定义摘要要求】',
+          '以下要求优先级高于下方默认侧重点；如与默认侧重点冲突，一律以本段为准：',
+          trimmedPrompt,
+        ]
+      : []
+    const defaultTierTitle = isCustomPrompt
+      ? '【P2 默认摘要侧重点（未与 P1 冲突时生效）】'
+      : '【P1 默认摘要侧重点】'
 
     const dispStart = run?.displayStartSeq ?? run?.startSeq
     const dispEnd = run?.displayEndSeq ?? run?.endSeq
     const promptBody = rollupMode
       ? [
           `请将下面 ${run?.rollupCount ?? run?.events?.length ?? '多'} 条较早的短期记忆摘要（覆盖原始对话 seq ${dispStart}-${dispEnd}）合拢为 1 条精炼的「阶段记忆总览」。`,
-          '硬性要求：',
+          '【P0 硬约束（不可突破）】',
           `- 总字数严格不超过 ${maxSummaryChars} 字；`,
           `- 人称固定：${selfDesc}，写自己时用「我」，写和我说话的人时用${userRef}；`,
-          `- 最高优先级：按时间线或主题合并重复项，最优先保留${userRef}真正说过的关键原话、情绪变化、重要人物、做过的决定、以及还没做完的约定；`,
-          '- 保留关键日期与对应原始 seq 线索（底层原始对话并未删除，后续可按 seq 随时回查，无需硬塞琐碎工具过程）；',
-          '- 只输出总览正文，不要开场白、不要解释、不要加评价。',
-          ...customPromptLines,
+          '- 只输出总览正文，不要开场白、不要解释、不要加评价、不要编造未出现过的话。',
+          ...customPromptSection,
+          '',
+          defaultTierTitle,
+          `- 按时间线或主题合并重复项，最优先保留${userRef}真正说过的关键原话、情绪变化、重要人物、做过的决定、以及还没做完的约定；`,
+          '- 保留关键日期与对应原始 seq 线索（底层原始对话并未删除，后续可按 seq 随时回查，无需硬塞琐碎工具过程）。',
           '',
           '--- 待合拢摘要开始 ---',
           transcript,
@@ -218,14 +231,16 @@ export function createHostLlmSummarizer({
         ].join('\n')
       : [
           `请将下面这段历史对话（seq ${run.startSeq}-${run.endSeq}）压缩为一条备忘摘要。`,
-          '硬性要求：',
+          '【P0 硬约束（不可突破）】',
           `- 总字数严格不超过 ${maxSummaryChars} 字；`,
           `- 人称固定：${selfDesc}，写自己时用「我」，写和我说话的人时用${userRef}；`,
-          `- 最高优先级：优先原样保留${userRef}真正说过的有内容的原话、想法、情绪与约定；我自己的回复次要，一笔带过即可；`,
+          '- 只输出摘要正文，不要开场白、不要解释、不要加评价、不要替当事人下判断。',
+          ...customPromptSection,
+          '',
+          defaultTierTitle,
+          `- 优先原样保留${userRef}真正说过的有内容的原话、想法、情绪与约定；我自己的回复次要，一笔带过即可；`,
           '- 略去或合并「试试」「查」「继续」「看看」「好了」「？」这类纯操作短口令，绝不让它们挤掉对方真正说过的话；',
-          '- 只输出摘要正文，不要开场白、不要解释、不要加评价、不要替当事人下判断；',
           '- 尽量带上具体日期/时间或场景，略去工具参数与报错堆栈。',
-          ...customPromptLines,
           '',
           '--- 原始片段开始 ---',
           transcript,

@@ -15,6 +15,7 @@ import {
   resolveConfigPath,
   resolveDebugLogPath,
   resolveDshHome,
+  resolveSummaryConfigPriority,
   saveConfig,
   unbindSessionInConfig,
 } from './core/config.mjs'
@@ -109,7 +110,8 @@ export const COMPANION_COMPACT_CONFIG_SCHEMA = Object.freeze({
     },
     maxSummaryChars: {
       type: 'integer',
-      description: '单段摘要的最大字数上限（默认 600，最小 100）。',
+      description:
+        '单段摘要的最大字数上限（模型与本地规则模式均生效，也是 useLlm: false 时的核心信息量旋钮；默认 600，最小 100）。',
     },
     assistantName: {
       type: 'string',
@@ -121,19 +123,21 @@ export const COMPANION_COMPACT_CONFIG_SCHEMA = Object.freeze({
     },
     summaryPrompt: {
       type: 'string',
-      description: '自定义压缩提示词，用于控制摘要侧重点。',
+      description:
+        '自定义摘要提示词（仅在 useLlm: true 模型模式下生效，优先级高于内置默认风格；useLlm: false 本地规则模式不读取此项，请改调 maxSummaryChars）。',
     },
     useLlm: {
       type: 'boolean',
-      description: '是否启用原生模型生成摘要（默认 true；关闭或失败时自动回退本地规则）。',
+      description:
+        '摘要路径总控开关：是否启用原生模型生成摘要（默认 true；设为 false 时直接走本地规则，summaryPrompt 与模型路由项不生效，本地摘要信息量改由 maxSummaryChars 控制）。',
     },
     summarizationProvider: {
       type: 'string',
-      description: '可选：指定摘要专用 provider（留空则自动复用当前会话模型）。',
+      description: '可选（仅 useLlm: true 生效）：指定摘要专用 provider（优先级高于当前会话模型，留空则自动复用会话模型）。',
     },
     summarizationModel: {
       type: 'string',
-      description: '可选：指定摘要专用 model（留空则自动复用当前会话模型）。',
+      description: '可选（仅 useLlm: true 生效）：指定摘要专用 model（优先级高于当前会话模型，留空则自动复用会话模型）。',
     },
     maxRunsPerTurn: {
       type: 'integer',
@@ -162,7 +166,8 @@ export const COMPANION_COMPACT_CONFIG_SCHEMA = Object.freeze({
     ignoreSourceKinds: {
       type: 'array',
       items: { type: 'string' },
-      description: '可选：额外忽略的自主唤醒 source.kind 列表（支持末尾 * 通配，禁止 user）。',
+      description:
+        '可选：额外忽略的唤醒来源列表（过滤优先级最高，优先于 bridge: true 默认放行与内置规则；支持 kind 精确/末尾 * 通配及 rpc:前缀*，禁止 user）。',
     },
     debug: {
       type: 'boolean',
@@ -547,6 +552,7 @@ export function createConfigToolDefinition({
           ok: true,
           action: 'status',
           config,
+          summaryPriority: resolveSummaryConfigPriority(config),
           currentSessionId: callerSid ? normalizeSid(callerSid) : '',
           currentWorkdir: callerCwd,
           matched: Boolean(match?.matched),
@@ -707,7 +713,24 @@ export function createConfigToolDefinition({
         if (args.debug !== undefined) patch.debug = args.debug
 
         const config = saveConfig(patch, effConfigPath)
-        return { ok: true, action: 'set', config }
+        const summaryPriority = resolveSummaryConfigPriority(config)
+        const warnings = [...summaryPriority.warnings]
+        if (
+          args.summaryPrompt !== undefined &&
+          !config.useLlm &&
+          !warnings.some((w) => w.includes('summaryPrompt'))
+        ) {
+          warnings.push(
+            '本次修改了 summaryPrompt，但当前 useLlm=false（仅本地规则模式），该提示词暂不会生效；请改调 maxSummaryChars 或开启 useLlm=true。'
+          )
+        }
+        return {
+          ok: true,
+          action: 'set',
+          config,
+          summaryPriority,
+          ...(warnings.length > 0 ? { warnings } : {}),
+        }
       }
 
       if (action === 'recall') {

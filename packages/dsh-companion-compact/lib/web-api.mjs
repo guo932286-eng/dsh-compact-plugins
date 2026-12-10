@@ -14,6 +14,7 @@ import {
   resolveConfigPath,
   resolveDshHome,
   resolveStateDir,
+  resolveSummaryConfigPriority,
   saveConfig,
   unbindSessionInConfig,
 } from './core/config.mjs'
@@ -182,6 +183,7 @@ async function collectStatus(ctx, options = {}) {
   return {
     now: new Date().toISOString(),
     config,
+    summaryPriority: resolveSummaryConfigPriority(config),
     defaultSummaryPrompt: DEFAULT_SUMMARY_PROMPT,
     autoDetected: discovery.summary,
     sessions,

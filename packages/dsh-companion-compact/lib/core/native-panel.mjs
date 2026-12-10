@@ -152,7 +152,11 @@ function buildPanelSnapshot(ctx, scope, options, locale) {
       thresholdLabel: `${Math.round(config.thresholdChars / 1000)}k / ${config.keepRecentTurns}${L(zh, '轮', 't')}`,
       llmLabel: config.useLlm
         ? config.summarizationModel || L(zh, '自动复用会话模型', 'Session model')
-        : L(zh, '仅本地规则', 'Local only'),
+        : L(
+            zh,
+            `仅本地规则（上限 ${config.maxSummaryChars} 字 · 提示词不生效）`,
+            `Local only (${config.maxSummaryChars} chars · prompt off)`
+          ),
       autoCountText: `${autoCount} ${L(zh, '个自动识别', 'auto')} · ${config.sessionIds.length} ${L(zh, '个绑定', 'bound')}`,
       sessionMatchText: match ? matchReasonText(zh, match) : L(zh, '全局入口打开', 'Global view'),
       presetValue: presetFor(config),

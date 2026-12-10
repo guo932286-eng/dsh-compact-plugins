@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { getDefaultPromptForProfile } from './config.mjs'
 import { formatRollupRunForLlm, formatRunForLlm, hasDialogueContent } from './planner.mjs'
 
 function extractRouteFromConfig(cfg) {
@@ -196,10 +197,20 @@ export function createHostLlmSummarizer({
       ? `这是「${config.assistantName}」自己留的备忘`
       : '这是角色/助手自己留的备忘'
     const userRef = config?.userName ? `「${config.userName}」` : '「对方」'
-    const customPromptLines =
-      typeof prompt === 'string' && prompt.trim().length > 0
-        ? ['', '[补充摘要准则]', prompt.trim()]
-        : []
+    const trimmedPrompt = typeof prompt === 'string' ? prompt.trim() : ''
+    const defaultProfilePrompt = getDefaultPromptForProfile(profile).trim()
+    const isCustomPrompt = trimmedPrompt.length > 0 && trimmedPrompt !== defaultProfilePrompt
+    const customPromptSection = isCustomPrompt
+      ? [
+          '',
+          '【P1 最高业务优先级 · 用户自定义摘要要求】',
+          '以下要求优先级高于下方 compactProfile 默认风格；如与默认侧重点冲突，一律以本段为准：',
+          trimmedPrompt,
+        ]
+      : []
+    const defaultTierTitle = isCustomPrompt
+      ? `【P2 默认摘要侧重点（${profile} 档，未与 P1 冲突时生效）】`
+      : `【P1 默认摘要侧重点（${profile} 档）】`
 
     const dispStart = run?.displayStartSeq ?? run?.startSeq
     const dispEnd = run?.displayEndSeq ?? run?.endSeq
@@ -207,12 +218,12 @@ export function createHostLlmSummarizer({
     const profileRules =
       profile === 'work'
         ? [
-            `- 最高优先级：抓准需求判决与理由、改动过的文件路径/行号/符号、执行过的关键命令与测试结果、报错原文及根因、commit/版本号、以及尚未完成的 Open TODO；`,
+            '- 抓准需求判决与理由、改动过的文件路径/行号/符号、执行过的关键命令与测试结果、报错原文及根因、commit/版本号、以及尚未完成的 Open TODO；',
             '- 略去寒暄、短口令与冗长的中间试错日志，只保留下次能直接接着干活的硬信息；',
           ]
         : profile === 'companion'
           ? [
-              `- 最高优先级：优先原样保留${userRef}真正说过的有内容的原话、想法、情绪与约定；我自己的回复次要，一笔带过即可；`,
+              `- 优先原样保留${userRef}真正说过的有内容的原话、想法、情绪与约定；我自己的回复次要，一笔带过即可；`,
               '- 略去或合并「试试」「查」「继续」「看看」「好了」「？」这类纯操作短口令，以及冗长工具参数与报错堆栈；',
             ]
           : [
@@ -224,13 +235,15 @@ export function createHostLlmSummarizer({
     const promptBody = rollupMode
       ? [
           `请将下面 ${run?.rollupCount ?? run?.events?.length ?? '多'} 条较早的短期记忆摘要（覆盖原始对话 seq ${dispStart}-${dispEnd}）合拢为 1 条精炼的「阶段记忆总览」。`,
-          '硬性要求：',
+          '【P0 硬约束（不可突破）】',
           `- 总字数严格不超过 ${maxSummaryChars} 字；`,
           `- 人称固定：${selfDesc}，写自己时用「我」，写和我说话的人时用${userRef}；`,
-          `- 最高优先级：按时间线或主题合并重复项，同时保留${userRef}的关键原话/约定/情绪，以及仍生效的工程架构决定、核心文件路径、关键版本与未完待办；`,
-          '- 保留关键日期与对应原始 seq 线索（底层原始对话并未删除，后续可按 seq 随时回查）；',
-          '- 只输出总览正文，不要开场白、不要解释、不要加评价。',
-          ...customPromptLines,
+          '- 只输出总览正文，不要开场白、不要解释、不要加评价、不要编造未出现过的话。',
+          ...customPromptSection,
+          '',
+          defaultTierTitle,
+          `- 按时间线或主题合并重复项，同时保留${userRef}的关键原话/约定/情绪，以及仍生效的工程架构决定、核心文件路径、关键版本与未完待办；`,
+          '- 保留关键日期与对应原始 seq 线索（底层原始对话并未删除，后续可按 seq 随时回查）。',
           '',
           '--- 待合拢摘要开始 ---',
           transcript,
@@ -238,12 +251,15 @@ export function createHostLlmSummarizer({
         ].join('\n')
       : [
           `请将下面这段历史记录（seq ${run.startSeq}-${run.endSeq}）压缩为一条备忘摘要。`,
-          '硬性要求：',
+          '【P0 硬约束（不可突破）】',
           `- 总字数严格不超过 ${maxSummaryChars} 字；`,
           `- 人称固定：${selfDesc}，写自己时用「我」，写和我说话的人时用${userRef}；`,
+          '- 只输出摘要正文，不要开场白、不要解释、不要加评价。',
+          ...customPromptSection,
+          '',
+          defaultTierTitle,
           ...profileRules,
-          '- 只输出摘要正文，不要开场白、不要解释、不要加评价；尽量带上具体日期/时间或场景。',
-          ...customPromptLines,
+          '- 尽量带上具体日期/时间或场景。',
           '',
           '--- 原始片段开始 ---',
           transcript,

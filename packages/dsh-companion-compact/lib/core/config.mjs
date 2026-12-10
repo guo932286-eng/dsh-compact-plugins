@@ -234,6 +234,88 @@ export function normalizeConfig(raw = {}) {
   }
 }
 
+/**
+ * 计算当前摘要配置的生效路径、各层优先级与失效提示，避免 useLlm / summaryPrompt / maxSummaryChars
+ * 等配置项叠加时出现静默失效或优先级不清。
+ */
+export function resolveSummaryConfigPriority(rawConfig = {}) {
+  const config = normalizeConfig(rawConfig)
+  const mode = config.useLlm ? 'llm' : 'local'
+  const isCustomSummaryPrompt =
+    config.summaryPrompt.trim().length > 0 &&
+    config.summaryPrompt.trim() !== DEFAULT_SUMMARY_PROMPT.trim()
+
+  const activeControls = config.useLlm
+    ? [
+        'useLlm',
+        'maxSummaryChars',
+        'rollupMaxSummaryChars',
+        'summaryPrompt',
+        'summarizationProvider',
+        'summarizationModel',
+        'llmTimeoutMs',
+        'ignoreSourceKinds',
+      ]
+    : ['useLlm', 'maxSummaryChars', 'rollupMaxSummaryChars', 'ignoreSourceKinds']
+
+  const inactiveControls = config.useLlm
+    ? []
+    : ['summaryPrompt', 'summarizationProvider', 'summarizationModel', 'llmTimeoutMs']
+
+  const precedence = [
+    {
+      level: 'P1',
+      scope: 'mode',
+      rule: '路径总控（useLlm）：true 走模型生成摘要；false 直接走本地规则摘要并忽略 summaryPrompt 与指定模型项。',
+    },
+    {
+      level: 'P2',
+      scope: 'length',
+      rule: '字数硬上限（maxSummaryChars / rollupMaxSummaryChars）：模型与本地规则均生效，且是 useLlm: false 下控制本地摘要信息量的核心旋钮。',
+    },
+    {
+      level: 'P3',
+      scope: 'prompt',
+      rule: '提示词优先级（仅 useLlm: true）：硬约束（字数/人称/纯正文） > 用户自定义 summaryPrompt > 内置默认风格；冲突时以自定义 summaryPrompt 为准。',
+    },
+    {
+      level: 'P4',
+      scope: 'route',
+      rule: '模型路由与回退（仅 useLlm: true）：显式 summarizationProvider/Model > 当前会话模型 > 失败/超时/质检未过时自动回退本地规则。',
+    },
+    {
+      level: 'P5',
+      scope: 'filter',
+      rule: '唤醒与桥过滤优先级：用户显式 ignoreSourceKinds > 外部人类聊天桥（bridge: true）保底 > 内置自主唤醒与跨对话桥唤醒过滤。',
+    },
+  ]
+
+  const warnings = []
+  if (!config.useLlm) {
+    if (isCustomSummaryPrompt) {
+      warnings.push(
+        '当前为仅本地规则模式（useLlm: false），自定义 summaryPrompt 不会生效；调整本地摘要信息量请修改 maxSummaryChars，或开启 useLlm: true。'
+      )
+    } else {
+      warnings.push(
+        '当前为仅本地规则模式（useLlm: false）：summaryPrompt 与摘要模型路由项不生效，本地摘要信息量由 maxSummaryChars 与唤醒过滤控制。'
+      )
+    }
+  }
+
+  return {
+    mode,
+    useLlm: config.useLlm,
+    maxSummaryChars: config.maxSummaryChars,
+    rollupMaxSummaryChars: config.rollupMaxSummaryChars,
+    isCustomSummaryPrompt,
+    activeControls,
+    inactiveControls,
+    precedence,
+    warnings,
+  }
+}
+
 export function loadConfig(configPath = resolveConfigPath()) {
   try {
     if (!configPath || !fs.existsSync(configPath)) {

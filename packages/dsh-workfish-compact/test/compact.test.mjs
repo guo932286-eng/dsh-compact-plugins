@@ -8,8 +8,10 @@ import path from 'node:path'
 import {
   COMPACT_PROFILES,
   DEFAULT_CONFIG,
+  PROFILE_PROMPTS,
   loadConfig,
   normalizeConfig,
+  resolveSummaryConfigPriority,
   saveConfig,
 } from '../lib/core/config.mjs'
 import {
@@ -23,6 +25,8 @@ import {
   hasDialogueContent,
   inspectSessionSurface,
   isRollupTombstone,
+  isWakeSource,
+  isWakeUserEvent,
   planCompaction,
   recallRawEvents,
   summarizeRunLocally,
@@ -432,6 +436,126 @@ test('3. 工具层 workfish_compact_config、只读 recall、Web API、二级合
   // inspectSessionSurface 透出 workAnchors
   const insp = inspectSessionSurface(makeWorkTurn(1), { compactProfile: 'hybrid', keepRecentTurns: 0 })
   assert.ok(insp.metrics.totalEvents > 0)
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('4. 工具鱼版：摘要配置优先级、useLlm=false 提示、profile 联动与跨对话桥唤醒排除', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'workfish-compact', 'config.json')
+
+  // 1. 跨对话桥唤醒过滤 + ignoreSourceKinds 优先于 bridge: true
+  const bridgeWakeEvent = {
+    seq: 10,
+    type: 'user/message',
+    data: {
+      content: [
+        {
+          type: 'text',
+          text:
+            '[跨对话联动 · 第 1/5 轮 · 来自 Gemini (cs_abc123)]\n' +
+            '同步一下排障进度，这段噪音不应该占本地摘要配额。'.repeat(6),
+        },
+      ],
+      source: { kind: 'user' },
+    },
+  }
+  assert.equal(isWakeUserEvent(bridgeWakeEvent), true)
+  assert.equal(isWakeSource({ kind: 'agy-bridge' }), true)
+  const qqBridge = {
+    seq: 11,
+    type: 'user/message',
+    data: {
+      content: [{ type: 'text', text: '[跨对话联动] 群友贴的日志' }],
+      source: { kind: 'plugin:qq', bridge: true },
+    },
+  }
+  assert.equal(isWakeUserEvent(qqBridge), false)
+  assert.equal(isWakeUserEvent(qqBridge, ['plugin:qq']), true)
+
+  const localSummary = summarizeRunLocally(
+    {
+      startSeq: 10,
+      endSeq: 15,
+      rawChars: 1200,
+      events: [
+        bridgeWakeEvent,
+        { seq: 12, type: 'user/message', content: '改用方案 B，先把缓存 TTL 改成 10 分钟。' },
+        { seq: 13, type: 'assistant/message', content: '已改为方案 B 并更新了配置。' },
+      ],
+    },
+    { useLlm: false, maxSummaryChars: 900, compactProfile: 'hybrid' }
+  )
+  assert.equal(localSummary.includes('跨对话联动'), false)
+  assert.match(localSummary, /改用方案 B/)
+
+  // 2. normalizeConfig 按 compactProfile 填充默认提示词，且自定义 summaryPrompt 优先于 profile 默认
+  const workNorm = normalizeConfig({ compactProfile: 'work' })
+  assert.equal(workNorm.summaryPrompt, PROFILE_PROMPTS.work)
+  const customNorm = normalizeConfig({
+    compactProfile: 'work',
+    summaryPrompt: '改过主意必须单独写一条',
+  })
+  assert.equal(customNorm.summaryPrompt, '改过主意必须单独写一条')
+
+  // 3. resolveSummaryConfigPriority 显式标出 useLlm=false 时哪些项不生效
+  const localPriority = resolveSummaryConfigPriority({
+    useLlm: false,
+    compactProfile: 'work',
+    maxSummaryChars: 1200,
+    summaryPrompt: '不要压成一句查过了',
+  })
+  assert.equal(localPriority.mode, 'local')
+  assert.equal(localPriority.isCustomSummaryPrompt, true)
+  assert.ok(localPriority.activeControls.includes('maxSummaryChars'))
+  assert.ok(localPriority.activeControls.includes('compactProfile'))
+  assert.ok(localPriority.inactiveControls.includes('summaryPrompt'))
+  assert.ok(localPriority.inactiveControls.includes('includeToolDigest'))
+  assert.ok(localPriority.warnings.some((w) => w.includes('summaryPrompt')))
+
+  // 4. 工具 set 在 useLlm=false 修改 summaryPrompt 时透出 warnings 与 summaryPriority
+  const toolDef = createConfigToolDefinition({ configPath, dshHome })
+  const setRes = await toolDef.execute(
+    { action: 'set', useLlm: false, summaryPrompt: '没想清楚就写没想清楚' },
+    { sessionId: 'session-wf-prio-1' }
+  )
+  assert.equal(setRes.ok, true)
+  assert.equal(setRes.summaryPriority.mode, 'local')
+  assert.ok(Array.isArray(setRes.warnings) && setRes.warnings.length > 0)
+
+  // 5. LLM 提示词优先级：用户自定义 summaryPrompt 位于 P1，高于 compactProfile 默认规则 P2
+  const promptsSeen = []
+  const summ = createHostLlmSummarizer({
+    llm: {
+      async *stream(opts) {
+        promptsSeen.push(opts.messages[0].content[0].text)
+        yield { type: 'text-delta', index: 0, text: '- 改过主意：改用方案 B。' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+    session: { header: { id: 'session-wf-prio-1' } },
+    events: [],
+    config: {
+      compactProfile: 'work',
+      useLlm: true,
+      summarizationProvider: 'deepseek',
+      summarizationModel: 'deepseek-chat',
+    },
+  })
+  const wEvents = makeWorkTurn(1)
+  await summ({
+    run: { kind: 'summarize', startSeq: 2, endSeq: 9, rawChars: 2000, events: wEvents.slice(1, 9) },
+    prompt: '改过主意必须单独写一条',
+    maxSummaryChars: 900,
+  })
+  assert.match(promptsSeen[0], /【P0 硬约束（不可突破）】/)
+  assert.match(promptsSeen[0], /【P1 最高业务优先级 · 用户自定义摘要要求】/)
+  assert.match(promptsSeen[0], /改过主意必须单独写一条/)
+  assert.match(promptsSeen[0], /【P2 默认摘要侧重点（work 档，未与 P1 冲突时生效）】/)
+  assert.ok(
+    promptsSeen[0].indexOf('【P1 最高业务优先级') < promptsSeen[0].indexOf('【P2 默认摘要侧重点')
+  )
 
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })
