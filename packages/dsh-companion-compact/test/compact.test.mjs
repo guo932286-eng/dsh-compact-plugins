@@ -551,7 +551,7 @@ test('6. 兼容 local-fish-compact 历史墓碑、去噪合并空壳、原话优
   )
 
   // Test backward compatibility with legacy plugin:local-fish-compact tombstones + multi-tool pairing + LLM + fallback
-  const pad = '买菜做饭聊日常'.repeat(20)
+  const pad = '买菜做饭聊日常'.repeat(45)
   const events = [
     { seq: 0, type: 'system/message', content: 'sys', surfaceOp: 'append' },
     {
@@ -2547,6 +2547,98 @@ test('17. v0.1.9 超大单帧分叉会话（>32MB 压缩 / >70MB 原文）流式
   assert.ok(Date.now() - t0 < 500)
   assert.equal(bombRes, null)
   assert.equal(bombWarnings.some((w) => /膨胀率|炸弹/.test(w)), true)
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('18. v0.2.0 默认记忆配额升级（4000 / 300 / 2 / 5000）、防挤空回复预留与 Web/工具可配置闭环', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+
+  // 1. 默认值与范围夹紧
+  assert.equal(DEFAULT_CONFIG.maxSummaryChars, 4000)
+  assert.equal(DEFAULT_CONFIG.replyMaxChars, 300)
+  assert.equal(DEFAULT_CONFIG.replySentenceLimit, 2)
+  assert.equal(DEFAULT_CONFIG.rollupMaxSummaryChars, 5000)
+
+  const clamped = normalizeConfig({
+    replyMaxChars: 10,
+    replySentenceLimit: 99,
+    rollupMaxSummaryChars: 20000,
+  })
+  assert.equal(clamped.replyMaxChars, 40)
+  assert.equal(clamped.replySentenceLimit, 10)
+  assert.equal(clamped.rollupMaxSummaryChars, 16000)
+
+  // 2. 长段用户发言超过 4500 字时，助手多句回复（含判断与纠错）不会被挤空，且默认完整保留 2 句最多 300 字
+  const heavyEvents = []
+  let seq = 1
+  for (let i = 1; i <= 25; i += 1) {
+    heavyEvents.push({
+      seq: seq++,
+      type: 'user/message',
+      content: `第 ${i} 轮日常倾诉与约定细节：${'今天聊了很多生活中的细节和后续打算，希望能一直记得。'.repeat(10)}`,
+    })
+    heavyEvents.push({
+      seq: seq++,
+      type: 'assistant/message',
+      content:
+        i === 1
+          ? '我刚才重新数了一遍，发现前面的印象有偏差。实际是 14 个，我之前说七个，是估的，错了。第三句补充说明应该在 2 句上限处截断。'
+          : `第 ${i} 轮回应已经认真记住了你的感受。下次见面之前我也会按约定提醒你。第三句略去。`,
+    })
+  }
+  const heavyRun = { startSeq: 1, endSeq: seq - 1, rawChars: 12000, events: heavyEvents }
+  const localOut = summarizeRunLocally(heavyRun, DEFAULT_CONFIG)
+  assert.ok(localOut.length <= DEFAULT_CONFIG.maxSummaryChars)
+  assert.match(localOut, /实际是 14 个，我之前说七个，是估的，错了。/)
+  assert.equal(localOut.includes('第三句补充说明应该在 2 句上限处截断'), false)
+  const keptReplies = (localOut.match(/^- 回复：/gm) || []).length
+  assert.ok(keptReplies >= 5, `长用户发言段不应挤空回复，实际保留 ${keptReplies} 条`)
+
+  // 3. 工具层 set 与 Web API /config 均可读写 replyMaxChars / replySentenceLimit / rollupMaxSummaryChars
+  const fakeCtx = {
+    get(key) {
+      if (key === 'connection') return { requestRejection: () => 0 }
+      if (key === 'dshHomePath') return () => dshHome
+      return null
+    },
+  }
+  const tool = createConfigToolDefinition({ ctx: fakeCtx, configPath, dshHome })
+  const toolSet = await tool.execute(
+    {
+      action: 'set',
+      useLlm: false,
+      maxSummaryChars: 4200,
+      replyMaxChars: 450,
+      replySentenceLimit: 3,
+      rollupMaxSummaryChars: 6000,
+    },
+    {}
+  )
+  assert.equal(toolSet.ok, true)
+  assert.equal(toolSet.config.maxSummaryChars, 4200)
+  assert.equal(toolSet.config.replyMaxChars, 450)
+  assert.equal(toolSet.config.replySentenceLimit, 3)
+  assert.equal(toolSet.config.rollupMaxSummaryChars, 6000)
+  assert.ok(toolSet.summaryPriority.activeControls.includes('replyMaxChars'))
+  assert.ok(toolSet.summaryPriority.activeControls.includes('replySentenceLimit'))
+
+  const handler = createHandler(fakeCtx, { configPath, dshHome })
+  const webSet = await mockHttpCall(handler, 'POST', '/companion-compact/api/config', {
+    maxSummaryChars: 3600,
+    replyMaxChars: 320,
+    replySentenceLimit: 2,
+  })
+  assert.equal(webSet.status, 200)
+  assert.equal(webSet.json.data.config.maxSummaryChars, 3600)
+  assert.equal(webSet.json.data.config.replyMaxChars, 320)
+  assert.equal(webSet.json.data.config.replySentenceLimit, 2)
+
+  const sc = runSelfCheck(fakeCtx, { configPath, dshHome })
+  assert.equal(sc.ok, true)
+  assert.match(sc.checks[0].detail, /回复=320字\/2句/)
 
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })

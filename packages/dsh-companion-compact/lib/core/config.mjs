@@ -4,8 +4,8 @@ import path from 'node:path'
 
 export const DEFAULT_SUMMARY_PROMPT = [
   '请将以下较早的对话与工具调用记录压缩为一段简洁的短期记忆备忘摘要：',
-  '1. 最优先原样保留对方（用户）真正说过的有内容的原话、想法、情绪、日常琐事、人物互动、约定与没做完的事；我自己的回复次要，一笔带过即可。',
-  '2. 略去「试试」「查」「继续」「看看」「好了」这类纯操作短口令，以及冗长的工具参数、报错堆栈与重复试错过程，绝不让它们挤占对方真正说过的话。',
+  '1. 优先原样保留对方（用户）真正说过的有内容的原话、想法、情绪、日常琐事、人物互动、约定与没做完的事；我自己的回复中涉及关键判断、纠错/认错、承诺或重要回应的也一并保留，仅略去寒暄与重复客套。',
+  '2. 略去「试试」「查」「继续」「看看」「好了」这类纯操作短口令，以及冗长的工具参数、报错堆栈与重复试错过程，绝不让它们挤占双方真正说过的话。',
   '3. 每条尽量带上日期或场景，保持第一人称「我」的客观备忘录风格，不写评价、不替当事人下判断，严格控制在字数上限以内。',
 ].join('\n')
 
@@ -22,7 +22,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   workdirs: [],
   thresholdChars: 60000,
   keepRecentTurns: 8,
-  maxSummaryChars: 600,
+  maxSummaryChars: 4000,
+  replyMaxChars: 300,
+  replySentenceLimit: 2,
   assistantName: '',
   userName: '',
   summaryPrompt: DEFAULT_SUMMARY_PROMPT,
@@ -35,7 +37,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   rollupMinTombstones: 12,
   rollupKeepRecentTombstones: 8,
   rollupBatchSize: 8,
-  rollupMaxSummaryChars: 1400,
+  rollupMaxSummaryChars: 5000,
   ignoreSourceKinds: [],
   debug: false,
 })
@@ -221,6 +223,13 @@ export function normalizeConfig(raw = {}) {
     thresholdChars: toFiniteInt(src.thresholdChars, DEFAULT_CONFIG.thresholdChars, 100),
     keepRecentTurns: toFiniteInt(src.keepRecentTurns, DEFAULT_CONFIG.keepRecentTurns, 0),
     maxSummaryChars: toFiniteInt(src.maxSummaryChars, DEFAULT_CONFIG.maxSummaryChars, 100),
+    replyMaxChars: toFiniteInt(src.replyMaxChars, DEFAULT_CONFIG.replyMaxChars, 40, 2000),
+    replySentenceLimit: toFiniteInt(
+      src.replySentenceLimit,
+      DEFAULT_CONFIG.replySentenceLimit,
+      1,
+      10
+    ),
     assistantName:
       typeof src.assistantName === 'string'
         ? src.assistantName.trim().slice(0, 40)
@@ -263,7 +272,7 @@ export function normalizeConfig(raw = {}) {
       src.rollupMaxSummaryChars,
       DEFAULT_CONFIG.rollupMaxSummaryChars,
       300,
-      4000
+      16000
     ),
     ignoreSourceKinds: normalizeIgnoreSourceKinds(src.ignoreSourceKinds),
     debug: typeof src.debug === 'boolean' ? src.debug : DEFAULT_CONFIG.debug,
@@ -292,7 +301,14 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
         'llmTimeoutMs',
         'ignoreSourceKinds',
       ]
-    : ['useLlm', 'maxSummaryChars', 'rollupMaxSummaryChars', 'ignoreSourceKinds']
+    : [
+        'useLlm',
+        'maxSummaryChars',
+        'replyMaxChars',
+        'replySentenceLimit',
+        'rollupMaxSummaryChars',
+        'ignoreSourceKinds',
+      ]
 
   const inactiveControls = config.useLlm
     ? []
@@ -307,7 +323,7 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
     {
       level: 'P2',
       scope: 'length',
-      rule: '字数硬上限（maxSummaryChars / rollupMaxSummaryChars）：模型与本地规则均生效，且是 useLlm: false 下控制本地摘要信息量的核心旋钮。',
+      rule: '字数硬上限（maxSummaryChars / replyMaxChars / replySentenceLimit / rollupMaxSummaryChars）：总字数上限对模型与本地规则均生效；replyMaxChars 与 replySentenceLimit 控制本地规则与回退兜底时的单条回复保留额度。',
     },
     {
       level: 'P3',
@@ -330,11 +346,11 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
   if (!config.useLlm) {
     if (isCustomSummaryPrompt) {
       warnings.push(
-        '当前为仅本地规则模式（useLlm: false），自定义 summaryPrompt 不会生效；调整本地摘要信息量请修改 maxSummaryChars，或开启 useLlm: true。'
+        '当前为仅本地规则模式（useLlm: false），自定义 summaryPrompt 不会生效；调整本地摘要信息量请修改 maxSummaryChars、replyMaxChars 或 replySentenceLimit，或开启 useLlm: true。'
       )
     } else {
       warnings.push(
-        '当前为仅本地规则模式（useLlm: false）：summaryPrompt 与摘要模型路由项不生效，本地摘要信息量由 maxSummaryChars 与唤醒过滤控制。'
+        '当前为仅本地规则模式（useLlm: false）：summaryPrompt 与摘要模型路由项不生效，本地摘要信息量由 maxSummaryChars、replyMaxChars、replySentenceLimit 与唤醒过滤控制。'
       )
     }
   }

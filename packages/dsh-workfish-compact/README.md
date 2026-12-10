@@ -25,14 +25,14 @@
 
 ## 快速安装
 
-从下方任意镜像下载 `dsh-workfish-compact-0.1.6.tgz`：
+从下方任意镜像下载 `dsh-workfish-compact-0.2.0.tgz`：
 - **国内免梯子直链（Gitee 发行版）**：https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases
 - **GitHub Releases**：https://github.com/guo932286-eng/dsh-compact-plugins/releases
 
 下载后安装并重启 DSH 即可：
 
 ```sh
-dsh plugin --profile web add ./dsh-workfish-compact-0.1.6.tgz
+dsh plugin --profile web add ./dsh-workfish-compact-0.2.0.tgz
 ```
 
 - **网页端设置页**：进入 DSH 设置 →「**工具鱼记忆压缩**」（受宿主 `connection.requestRejection`、同源 `Origin` 与 `Content-Type: application/json` 护栏保护），支持总开关、自动/仅手动模式切换、`hybrid / work / companion` 风格切换、跨会话检视与选区预览/压缩、一键跨会话回查原话、一键零 Token 自检、二级合拢参数与调试日志（路径自动脱敏显示）。
@@ -61,7 +61,9 @@ dsh plugin --profile web add ./dsh-workfish-compact-0.1.6.tgz
 | `workdirs` | `[]` | 绑定的工作区目录列表（支持 `~` 展开） |
 | `thresholdChars` | `70000` | 触发折叠的活跃上下文字符阈值（最小 `100`） |
 | `keepRecentTurns` | `8` | 严格保留最近多少轮原始对话不折叠（最小 `0`） |
-| `maxSummaryChars` | `900` | 单条一级摘要的最大字数上限（模型与本地规则均生效，最小 `100`，是 `useLlm: false` 时的核心信息量旋钮） |
+| `maxSummaryChars` | `4000` | 单条一级摘要的最大字数上限（模型与本地规则均生效，最小 `100`；放宽默认预算以避免长对话下用户发言占满配额导致助手回复被挤空） |
+| `replyMaxChars` | `300` | 本地摘要与模型回退兜底时，单条助手回复保留的最大字数（范围 `40`–`2000`，网页设置页与工具均已直接暴露可调） |
+| `replySentenceLimit` | `2` | 本地摘要与模型回退兜底时，单条助手回复最多保留的完整句数（范围 `1`–`10`，配合自动计算的预裁剪窗口，消除多层叠加截断） |
 | `assistantName` | `""` | 可选：角色在内部抄本中的自称名称 |
 | `userName` | `""` | 可选：对用户（主人）的称呼 |
 | `summaryPrompt` | 随 `compactProfile` 默认 | 自定义模型摘要指令（上限 `2000` 字符，**仅 `useLlm: true` 生效**且需在网页端或配置文件中修改） |
@@ -74,7 +76,7 @@ dsh plugin --profile web add ./dsh-workfish-compact-0.1.6.tgz
 | `rollupMinTombstones` | `12` | 保护线前至少累积多少条一级有效摘要触发二级合拢（范围 `4`–`200`） |
 | `rollupKeepRecentTombstones` | `8` | 始终保留最近多少条一级摘要不动（范围 `0`–`100`） |
 | `rollupBatchSize` | `8` | 单次二级合拢最多合并多少条最老一级摘要（范围 `3`–`20`） |
-| `rollupMaxSummaryChars` | `1600` | 单条阶段记忆总览的最大字数（范围 `300`–`4000`） |
+| `rollupMaxSummaryChars` | `5000` | 单条阶段记忆总览的最大字数（范围 `300`–`16000`） |
 | `ignoreSourceKinds` | `[]` | 额外忽略的唤醒来源（**最高过滤优先级**，优先于 `bridge: true` 保底与内置规则；支持 `prefix*` 及 `rpc:prefix*` 通配；仅可在网页端或配置文件修改） |
 | `debug` | `false` | 是否写入调试日志 `$DSH_HOME/workfish-compact/debug.log`（2 MB 自动轮转，写入与读取均自动脱敏） |
 

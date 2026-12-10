@@ -112,7 +112,17 @@ export const COMPANION_COMPACT_CONFIG_SCHEMA = Object.freeze({
     maxSummaryChars: {
       type: 'integer',
       description:
-        '单段摘要的最大字数上限（模型与本地规则模式均生效，也是 useLlm: false 时的核心信息量旋钮；默认 600，最小 100）。',
+        '单段摘要的最大字数上限（模型与本地规则模式均生效，也是 useLlm: false 时的核心信息量旋钮；默认 4000，最小 100）。',
+    },
+    replyMaxChars: {
+      type: 'integer',
+      description:
+        '本地摘要与模型回退兜底时，单条助手回复保留的最大字数（默认 300，范围 40 到 2000）。',
+    },
+    replySentenceLimit: {
+      type: 'integer',
+      description:
+        '本地摘要与模型回退兜底时，单条助手回复最多保留的完整句数（默认 2，范围 1 到 10）。',
     },
     assistantName: {
       type: 'string',
@@ -149,7 +159,7 @@ export const COMPANION_COMPACT_CONFIG_SCHEMA = Object.freeze({
     },
     rollupMaxSummaryChars: {
       type: 'integer',
-      description: '单条阶段记忆总览的最大字数（默认 1400，范围 300 到 4000）。',
+      description: '单条阶段记忆总览的最大字数（默认 5000，范围 300 到 16000）。',
     },
     debug: {
       type: 'boolean',
@@ -236,6 +246,8 @@ export const COMPANION_COMPACT_OUTPUT_SCHEMA = Object.freeze({
         thresholdChars: { type: 'integer' },
         keepRecentTurns: { type: 'integer' },
         maxSummaryChars: { type: 'integer' },
+        replyMaxChars: { type: 'integer' },
+        replySentenceLimit: { type: 'integer' },
         assistantName: { type: 'string' },
         userName: { type: 'string' },
         summaryPrompt: { type: 'string' },
@@ -540,6 +552,10 @@ export function createConfigToolDefinition({
         if (args.thresholdChars !== undefined) patch.thresholdChars = args.thresholdChars
         if (args.keepRecentTurns !== undefined) patch.keepRecentTurns = args.keepRecentTurns
         if (args.maxSummaryChars !== undefined) patch.maxSummaryChars = args.maxSummaryChars
+        if (args.replyMaxChars !== undefined) patch.replyMaxChars = args.replyMaxChars
+        if (args.replySentenceLimit !== undefined) {
+          patch.replySentenceLimit = args.replySentenceLimit
+        }
         if (args.assistantName !== undefined) patch.assistantName = args.assistantName
         if (args.userName !== undefined) patch.userName = args.userName
         if (args.useLlm !== undefined) patch.useLlm = args.useLlm

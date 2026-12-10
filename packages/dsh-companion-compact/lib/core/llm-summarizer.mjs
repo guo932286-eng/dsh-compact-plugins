@@ -217,7 +217,7 @@ export function createHostLlmSummarizer({
   sessionId,
   log,
 } = {}) {
-  return async ({ run, prompt, maxSummaryChars = 600, isRollup = false }) => {
+  return async ({ run, prompt, maxSummaryChars = 4000, isRollup = false }) => {
     if (config?.useLlm === false) return null
     if (!llm || (typeof llm.prepareCall !== 'function' && typeof llm.stream !== 'function')) {
       return null
@@ -235,7 +235,7 @@ export function createHostLlmSummarizer({
     }
 
     const transcript = rollupMode
-      ? formatRollupRunForLlm(run, 14000)
+      ? formatRollupRunForLlm(run, 24000, config?.userName || '')
       : formatRunForLlm(run, 12000, config)
     if (transcript.trim().length < 20) {
       return null
@@ -295,7 +295,7 @@ export function createHostLlmSummarizer({
           ...customPromptSection,
           '',
           defaultTierTitle,
-          `- 优先原样保留${userRef}真正说过的有内容的原话、想法、情绪与约定；我自己的回复次要，一笔带过即可；`,
+          `- 优先原样保留${userRef}真正说过的有内容的原话、想法、情绪与约定；我自己的回复中涉及关键判断、纠错/认错、承诺或重要回应的也一并保留，仅略去寒暄与客套；`,
           '- 略去或合并「试试」「查」「继续」「看看」「好了」「？」这类纯操作短口令，绝不让它们挤掉对方真正说过的话；',
           '- 尽量带上具体日期/时间或场景，略去工具参数与报错堆栈。',
           '',
@@ -304,7 +304,7 @@ export function createHostLlmSummarizer({
           endFence,
         ].join('\n')
 
-    const maxTokens = Math.min(4096, Math.max(800, Math.ceil(maxSummaryChars * 2.5)))
+    const maxTokens = Math.min(8192, Math.max(800, Math.ceil(maxSummaryChars * 2.5)))
     const messages = [
       {
         id: randomUUID(),

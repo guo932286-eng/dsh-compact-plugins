@@ -874,8 +874,16 @@ test('6. v0.1.4 本地三档分化（work/hybrid/companion）、代码块安全�
   assert.ok(workOut.indexOf('- [改动文件]') >= 0 && workOut.indexOf('- [改动文件]') < workOut.indexOf('- 用户：'))
   assert.ok(hybridOut.indexOf('- 用户：') >= 0 && hybridOut.indexOf('- 用户：') < hybridOut.indexOf('- [改动文件]'))
   assert.equal(companionOut.includes('- [改动文件]'), false)
-  assert.ok(workOut.includes('同时把 work'), 'work 档应保留最多 2 句技术回复')
-  assert.equal(hybridOut.includes('同时把 work'), false, 'hybrid 档只取第 1 句回复')
+  assert.ok(workOut.includes('同时把 work'), 'work 档应保留最多 2 句回复')
+  assert.ok(hybridOut.includes('同时把 work'), 'hybrid 档默认应保留最多 2 句回复')
+  const hybridSingleSentence = summarizeRunLocally(workAndChatRun, {
+    useLlm: false,
+    compactProfile: 'hybrid',
+    includeToolDigest: true,
+    maxSummaryChars: 900,
+    replySentenceLimit: 1,
+  })
+  assert.equal(hybridSingleSentence.includes('同时把 work'), false, '显式设为 1 句时只取第 1 句回复')
   assert.ok(hybridOut.includes("t.replace(/```[\\s\\S]*?```/g, '[代码]')"))
   assert.equal(hybridOut.includes('should_fold'), false)
 
@@ -1594,6 +1602,119 @@ test('8. v0.1.6 超大单帧分叉会话（>32MB 压缩 / >70MB 原文）流式�
   assert.ok(Date.now() - t0 < 500)
   assert.equal(bombRes, null)
   assert.equal(bombWarnings.some((w) => /膨胀率|炸弹/.test(w)), true)
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('9. v0.2.0 默认记忆配额升级（4000 / 300 / 2 / 5000）、防挤空回复预留与 Web/工具可配置闭环', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'workfish-compact', 'config.json')
+
+  // 1. 默认值与范围夹紧
+  assert.equal(DEFAULT_CONFIG.maxSummaryChars, 4000)
+  assert.equal(DEFAULT_CONFIG.replyMaxChars, 300)
+  assert.equal(DEFAULT_CONFIG.replySentenceLimit, 2)
+  assert.equal(DEFAULT_CONFIG.rollupMaxSummaryChars, 5000)
+
+  const clamped = normalizeConfig({
+    replyMaxChars: 10,
+    replySentenceLimit: 99,
+    rollupMaxSummaryChars: 20000,
+  })
+  assert.equal(clamped.replyMaxChars, 40)
+  assert.equal(clamped.replySentenceLimit, 10)
+  assert.equal(clamped.rollupMaxSummaryChars, 16000)
+
+  // 2. 长段用户发言超过 4500 字时，助手多句回复（含判断与纠错）不会被挤空，且默认完整保留 2 句最多 300 字
+  const heavyEvents = []
+  let seq = 1
+  for (let i = 1; i <= 25; i += 1) {
+    heavyEvents.push({
+      seq: seq++,
+      type: 'user/message',
+      content: `第 ${i} 轮详细讨论背景与需求细节：${'关于记忆保留和上下文折叠的实际使用反馈内容很长。'.repeat(10)}`,
+    })
+    heavyEvents.push({
+      seq: seq++,
+      type: 'assistant/message',
+      content:
+        i === 1
+          ? '我重新逐个核对了所有条目，结论和之前不一样。实际是 14 个，我之前说七个，是估的，错了。第三句补充说明应该在 2 句上限处截断。'
+          : `第 ${i} 轮核对结论已经记录下来了。顺便确认后续改动都会按新默认配额走。第三句略去。`,
+    })
+  }
+  const heavyRun = { startSeq: 1, endSeq: seq - 1, rawChars: 12000, events: heavyEvents }
+  const localOut = summarizeRunLocally(heavyRun, DEFAULT_CONFIG)
+  assert.ok(localOut.length <= DEFAULT_CONFIG.maxSummaryChars)
+  assert.match(localOut, /实际是 14 个，我之前说七个，是估的，错了。/)
+  assert.equal(localOut.includes('第三句补充说明应该在 2 句上限处截断'), false)
+  const keptReplies = (localOut.match(/^- 回复：/gm) || []).length
+  assert.ok(keptReplies >= 5, `长用户发言段不应挤空回复，实际保留 ${keptReplies} 条`)
+
+  // 3. 工具层 set 与 Web API /config 均可读写 replyMaxChars / replySentenceLimit / rollupMaxSummaryChars
+  const fakeCtx = {
+    get(key) {
+      if (key === 'connection') return { requestRejection: () => 0 }
+      if (key === 'dshHomePath') return () => dshHome
+      return null
+    },
+  }
+  const tool = createConfigToolDefinition({ ctx: fakeCtx, configPath, dshHome })
+  const toolSet = await tool.execute(
+    {
+      action: 'set',
+      useLlm: false,
+      maxSummaryChars: 4200,
+      replyMaxChars: 450,
+      replySentenceLimit: 3,
+      rollupMaxSummaryChars: 6000,
+    },
+    {}
+  )
+  assert.equal(toolSet.ok, true)
+  assert.equal(toolSet.config.maxSummaryChars, 4200)
+  assert.equal(toolSet.config.replyMaxChars, 450)
+  assert.equal(toolSet.config.replySentenceLimit, 3)
+  assert.equal(toolSet.config.rollupMaxSummaryChars, 6000)
+  assert.ok(toolSet.summaryPriority.activeControls.includes('replyMaxChars'))
+  assert.ok(toolSet.summaryPriority.activeControls.includes('replySentenceLimit'))
+
+  const handler = createHandler(fakeCtx, { configPath, dshHome })
+  const req = new EventEmitter()
+  req.method = 'POST'
+  req.url = '/workfish-compact/api/config'
+  req.headers = { host: '127.0.0.1', 'content-type': 'application/json' }
+  req.destroy = () => {}
+  let statusCode = 0
+  let rawBody = ''
+  const res = {
+    writeHead(code) {
+      statusCode = code
+    },
+    end(chunk = '') {
+      rawBody += chunk
+    },
+  }
+  const p = handler(req, res)
+  req.emit(
+    'data',
+    Buffer.from(
+      JSON.stringify({ maxSummaryChars: 3600, replyMaxChars: 320, replySentenceLimit: 2 }),
+      'utf8'
+    )
+  )
+  req.emit('end')
+  await p
+  assert.equal(statusCode, 200)
+  const parsed = JSON.parse(rawBody)
+  assert.equal(parsed.data.config.maxSummaryChars, 3600)
+  assert.equal(parsed.data.config.replyMaxChars, 320)
+  assert.equal(parsed.data.config.replySentenceLimit, 2)
+
+  const sc = runSelfCheck(fakeCtx, { configPath, dshHome })
+  assert.equal(sc.ok, true)
+  assert.match(sc.checks[0].detail, /回复=320字\/2句/)
 
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })

@@ -187,7 +187,9 @@
           setDraft({
             thresholdChars: String(cfg.thresholdChars ?? 60000),
             keepRecentTurns: String(cfg.keepRecentTurns ?? 8),
-            maxSummaryChars: String(cfg.maxSummaryChars ?? 600),
+            maxSummaryChars: String(cfg.maxSummaryChars ?? 4000),
+            replyMaxChars: String(cfg.replyMaxChars ?? 300),
+            replySentenceLimit: String(cfg.replySentenceLimit ?? 2),
             assistantName: cfg.assistantName ?? '',
             userName: cfg.userName ?? '',
             useLlm: cfg.useLlm !== false,
@@ -199,7 +201,7 @@
             rollupMinTombstones: String(cfg.rollupMinTombstones ?? 12),
             rollupKeepRecentTombstones: String(cfg.rollupKeepRecentTombstones ?? 8),
             rollupBatchSize: String(cfg.rollupBatchSize ?? 8),
-            rollupMaxSummaryChars: String(cfg.rollupMaxSummaryChars ?? 1400),
+            rollupMaxSummaryChars: String(cfg.rollupMaxSummaryChars ?? 5000),
             ignoreSourceKinds: Array.isArray(cfg.ignoreSourceKinds)
               ? cfg.ignoreSourceKinds.join(', ')
               : '',
@@ -1478,12 +1480,30 @@
                     }),
                   ]),
                   h('div', { className: 'dcc-field', key: 'ms' }, [
-                    h('label', null, '单条摘要上限（字 · 模型/本地均生效）'),
+                    h('label', null, '单条摘要上限（字 · 模型/本地均生效，默认 4000）'),
                     h('input', {
                       className: 'dcc-input',
                       type: 'number',
                       value: draft.maxSummaryChars,
                       onChange: (e) => setDraft({ ...draft, maxSummaryChars: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'rmc' }, [
+                    h('label', null, '单条回复上限（字 · 本地/兜底生效，40–2000，默认 300）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.replyMaxChars,
+                      onChange: (e) => setDraft({ ...draft, replyMaxChars: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'rsl' }, [
+                    h('label', null, '单条回复最多句数（1–10 · 本地/兜底生效，默认 2）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.replySentenceLimit,
+                      onChange: (e) => setDraft({ ...draft, replySentenceLimit: e.target.value }),
                     }),
                   ]),
                   h('div', { className: 'dcc-field', key: 'mr' }, [
@@ -1618,8 +1638,8 @@
                   'div',
                   { className: 'dcc-banner' + (draft.useLlm ? '' : ' warn'), key: 'priority-hint' },
                   draft.useLlm
-                    ? '摘要配置优先级：P1 路径总控（useLlm=开）> P2 字数硬上限（maxSummaryChars）> P3 用户自定义 summaryPrompt（冲突时压过内置默认风格）> P4 指定摘要模型 > 会话模型 > 失败回退本地规则；唤醒过滤：ignoreSourceKinds > 人类聊天桥保底 > 内置唤醒/跨对话桥唤醒过滤。'
-                    : '注意（useLlm=关，仅本地规则模式）：下方摘要提示词（summaryPrompt）与指定模型项均不会生效！当前优先级：P1 useLlm=关 > P2 单条摘要上限（maxSummaryChars，本地摘要唯一字数旋钮）> P5 唤醒过滤（ignoreSourceKinds > 人类聊天桥保底 > 内置/跨对话桥唤醒过滤）。'
+                    ? '摘要配置优先级：P1 路径总控（useLlm=开）> P2 字数硬上限（maxSummaryChars；回退本地时同时受 replyMaxChars / replySentenceLimit 控制）> P3 用户自定义 summaryPrompt（冲突时压过内置默认风格）> P4 指定摘要模型 > 会话模型 > 失败回退本地规则；唤醒过滤：ignoreSourceKinds > 人类聊天桥保底 > 内置唤醒/跨对话桥唤醒过滤。'
+                    : '注意（useLlm=关，仅本地规则模式）：下方摘要提示词（summaryPrompt）与指定模型项均不会生效！当前优先级：P1 useLlm=关 > P2 单条摘要上限（maxSummaryChars）与单条回复保留额度（replyMaxChars / replySentenceLimit）> P5 唤醒过滤（ignoreSourceKinds > 人类聊天桥保底 > 内置/跨对话桥唤醒过滤）。'
                 ),
                 h('div', { className: 'dcc-field' + (draft.useLlm ? '' : ' muted'), key: 'pr' }, [
                   h(
@@ -1651,6 +1671,8 @@
                             thresholdChars: Number(draft.thresholdChars),
                             keepRecentTurns: Number(draft.keepRecentTurns),
                             maxSummaryChars: Number(draft.maxSummaryChars),
+                            replyMaxChars: Number(draft.replyMaxChars),
+                            replySentenceLimit: Number(draft.replySentenceLimit),
                             assistantName: draft.assistantName,
                             userName: draft.userName,
                             useLlm: draft.useLlm,

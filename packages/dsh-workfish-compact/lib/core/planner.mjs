@@ -1863,7 +1863,7 @@ export function formatRunForLlm(run, maxInputChars = undefined, rawConfig = {}) 
     : profile === 'companion'
       ? 12000
       : 16000
-  const assistantClamp = profile === 'work' ? 800 : profile === 'hybrid' ? 650 : 320
+  const assistantClamp = profile === 'work' ? 900 : profile === 'hybrid' ? 750 : 500
   const toolClamp = profile === 'work' ? 280 : 220
 
   const events = Array.isArray(run?.events) ? run.events : []
@@ -2047,7 +2047,7 @@ export function formatRunForLlm(run, maxInputChars = undefined, rawConfig = {}) 
 /**
  * 将多条连续一级短期记忆摘要整理成适合二级合拢（阶段记忆总览）的输入文本。
  */
-export function formatRollupRunForLlm(run, maxInputChars = 14000, userName = '') {
+export function formatRollupRunForLlm(run, maxInputChars = 24000, userName = '') {
   const events = Array.isArray(run?.events) ? run.events : []
   const blocks = []
   for (let i = 0; i < events.length; i += 1) {
@@ -2068,7 +2068,7 @@ export function formatRollupRunForLlm(run, maxInputChars = 14000, userName = '')
  */
 export function summarizeRollupLocally(run, rawConfig = {}) {
   const config = normalizeConfig(rawConfig)
-  const maxChars = config.rollupMaxSummaryChars ?? 1400
+  const maxChars = config.rollupMaxSummaryChars ?? 5000
   const events = Array.isArray(run?.events) ? run.events : []
   const dispStart = run?.displayStartSeq ?? run?.startSeq ?? 0
   const dispEnd = run?.displayEndSeq ?? run?.endSeq ?? dispStart
@@ -2401,11 +2401,11 @@ export function summarizeRunLocally(run, rawConfig = {}) {
   const isWorkProfile = config.compactProfile === 'work'
   const isCompanionProfile = config.compactProfile === 'companion'
 
-  const userMaxChars = isWorkProfile ? 180 : 220
-  const bridgedMaxChars = isWorkProfile ? 100 : 110
-  const replyPreMaxChars = isWorkProfile ? 170 : isCompanionProfile ? 85 : 105
-  const replyMaxChars = isWorkProfile ? 150 : isCompanionProfile ? 65 : 90
-  const replySentenceLimit = isWorkProfile ? 2 : 1
+  const userMaxChars = isWorkProfile ? 220 : 260
+  const bridgedMaxChars = isWorkProfile ? 120 : 140
+  const replyMaxChars = config.replyMaxChars
+  const replyPreMaxChars = Math.max(replyMaxChars + 100, Math.round((replyMaxChars * 4) / 3))
+  const replySentenceLimit = config.replySentenceLimit
 
   const primaryUserLines = []
   const bridgedUserLines = []
@@ -2476,9 +2476,9 @@ export function summarizeRunLocally(run, rawConfig = {}) {
   const parts = [formatSummaryHeader(run.startSeq, run.endSeq, 'local'), SUMMARY_DISCLAIMER_LINE]
   let usedChars = parts[0].length + 1 + parts[1].length
 
-  const tryAppend = (line) => {
+  const tryAppend = (line, budgetLimit = config.maxSummaryChars) => {
     const nextLen = usedChars + 1 + line.length
-    if (nextLen > config.maxSummaryChars && parts.length > 2) return false
+    if (nextLen > budgetLimit && parts.length > 2) return false
     parts.push(line)
     usedChars = nextLen
     return true
@@ -2505,21 +2505,34 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     }
   }
 
+  const secondaryCharsNeeded = secondaryLines.reduce((sum, l) => sum + 1 + l.length, 0)
+  const deferredPrimaryLines = []
+
+  const appendPrimaryUsersWithReserve = () => {
+    const remainingBudget = Math.max(0, config.maxSummaryChars - usedChars)
+    const replyReserve =
+      primaryUserLines.length > 0 && secondaryLines.length > 0 && config.maxSummaryChars >= 400
+        ? Math.min(secondaryCharsNeeded, Math.floor(remainingBudget * 0.35))
+        : 0
+    const primaryPassLimit = Math.max(usedChars, config.maxSummaryChars - replyReserve)
+    for (const line of primaryUserLines) {
+      if (!tryAppend(line, primaryPassLimit)) {
+        deferredPrimaryLines.push(line)
+      }
+    }
+  }
+
   if (isWorkProfile) {
     // work 档：干活工程锚点优先，确保改动/命令/报错不被长聊天挤掉
     appendWorkAnchors()
-    for (const line of primaryUserLines) {
-      if (!tryAppend(line)) break
-    }
+    appendPrimaryUsersWithReserve()
   } else {
     // hybrid / companion 档：主人亲口说过的原话优先；hybrid 在其后附加精简工程锚点
-    for (const line of primaryUserLines) {
-      if (!tryAppend(line)) break
-    }
+    appendPrimaryUsersWithReserve()
     appendWorkAnchors()
   }
 
-  // 第三优先级：空间有余时附带简短回复/备忘；有主人直发发言时桥接消息降权排在回复之后
+  // 第三优先级：为助手回复保留合理配额（避免被长段用户原话完全挤干）；若回复未用满预算，补齐剩余用户原话；桥接降权排后
   if (primaryUserLines.length === 0) {
     for (const line of bridgedUserLines) {
       if (!tryAppend(line)) break
@@ -2529,6 +2542,9 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     }
   } else {
     for (const line of secondaryLines) {
+      if (!tryAppend(line)) break
+    }
+    for (const line of deferredPrimaryLines) {
       if (!tryAppend(line)) break
     }
     for (const line of bridgedUserLines) {

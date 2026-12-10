@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-10（v1.0.7）
+
+### `dsh-companion-compact` v0.2.0 & `dsh-workfish-compact` v0.2.0（默认记忆保留配额大幅优化与回复额度界面透出，两版同步）
+- **上调默认摘要字数与阶段总览配额**：`maxSummaryChars` 默认值由 `900`（工具鱼）/ `600`（陪伴版）统一上调至 **`4000`**；`rollupMaxSummaryChars` 默认值由 `1600` / `1400` 上调至 **`5000`**（可配置上限放宽至 `16000`，二级合拢抄本预算同步提至 `24000` 字，模型 `maxTokens` 上限提至 `8192`），开箱即可完整保住对话上下文、判断与自我纠错。
+- **消除本地回复“三层叠削”并将参数透出至网页设置页与工具**：
+  - 新增配置项 `replyMaxChars`（默认 **`300`**，范围 `40–2000`）与 `replySentenceLimit`（默认 **`2`**，范围 `1–10`），同步接入 `config.mjs`、`web-api.mjs`、网页设置面板（`client.js`）、模型工具 `set` 与严格 `OUTPUT_SCHEMA`。
+  - 本地规则 `summarizeRunLocally` 中的预裁剪窗口改为随 `replyMaxChars` 动态计算（`Math.max(replyMaxChars + 100, Math.round(replyMaxChars * 4 / 3))`，默认即 **`400 / 300 / 2`**），彻底告别旧版 `105/90/1` 或 `90/70/1` 把回复削成半句的问题。
+- **防止长用户发言挤空助手回复（双阶段配额预留）**：当 `maxSummaryChars >= 400` 且同时存在用户发言与助手回复时，`summarizeRunLocally` 为助手回复预留最多 35% 预算，确保即使单段用户话极多也不会“一条回复都留不下”；若回复未用满预留空间，剩余预算自动补齐延后的用户原话，不浪费字符。
+- **同步优化模型默认提示词与抄本配额**：在保留用户原话高优先级的基础上，引导模型一并留住角色给出的关键结论、判断、纠错/认错与承诺，并适度放宽 `formatRunForLlm` 中助手回复抄本截断长度。
+
 ## 2026-12-10（v1.0.6）
 
 ### `dsh-companion-compact` v0.1.9 & `dsh-workfish-compact` v0.1.6（超大/分叉长会话流式 `.zstd` 解码重构，两版同步）

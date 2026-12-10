@@ -1518,7 +1518,7 @@ export function formatRunForLlm(run, maxInputChars = 12000, rawConfig = {}) {
       }
       flushToolResults()
       flushTrivialCmds()
-      lines.push(`${prefix}${assistantLabel}：${clampText(visible, 320)}`)
+      lines.push(`${prefix}${assistantLabel}：${clampText(visible, 500)}`)
     } else if (event.type === 'developer/message') {
       const text = sanitizeTranscriptText(extractEventText(event))
       if (!text) continue
@@ -1548,7 +1548,7 @@ export function formatRunForLlm(run, maxInputChars = 12000, rawConfig = {}) {
 /**
  * 将多条连续一级短期记忆摘要整理成适合二级合拢（阶段记忆总览）的输入文本。
  */
-export function formatRollupRunForLlm(run, maxInputChars = 14000, userName = '') {
+export function formatRollupRunForLlm(run, maxInputChars = 24000, userName = '') {
   const events = Array.isArray(run?.events) ? run.events : []
   const blocks = []
   for (let i = 0; i < events.length; i += 1) {
@@ -1569,7 +1569,7 @@ export function formatRollupRunForLlm(run, maxInputChars = 14000, userName = '')
  */
 export function summarizeRollupLocally(run, rawConfig = {}) {
   const config = normalizeConfig(rawConfig)
-  const maxChars = config.rollupMaxSummaryChars ?? 1400
+  const maxChars = config.rollupMaxSummaryChars ?? 5000
   const events = Array.isArray(run?.events) ? run.events : []
   const dispStart = run?.displayStartSeq ?? run?.startSeq ?? 0
   const dispEnd = run?.displayEndSeq ?? run?.endSeq ?? dispStart
@@ -1899,6 +1899,11 @@ export function summarizeRunLocally(run, rawConfig = {}) {
   const config = normalizeConfig(rawConfig)
   const events = Array.isArray(run?.events) ? run.events : []
   const userLabel = config.userName || '用户'
+  const userMaxChars = 260
+  const bridgedMaxChars = 140
+  const replyMaxChars = config.replyMaxChars
+  const replyPreMaxChars = Math.max(replyMaxChars + 100, Math.round((replyMaxChars * 4) / 3))
+  const replySentenceLimit = config.replySentenceLimit
 
   const primaryUserLines = []
   const bridgedUserLines = []
@@ -1936,7 +1941,7 @@ export function summarizeRunLocally(run, rawConfig = {}) {
       if (isMachineNoiseUserEvent(event)) continue
       if (isWakeUserEvent(event, config.ignoreSourceKinds)) continue
       const bridged = isBridgedUserEvent(event)
-      const t = clean(extractEventText(event), bridged ? 110 : 220)
+      const t = clean(extractEventText(event), bridged ? bridgedMaxChars : userMaxChars)
       if (!t || seen.has(t)) continue
       seen.add(t)
       if (isTrivialUserUtterance(t)) {
@@ -1947,11 +1952,17 @@ export function summarizeRunLocally(run, rawConfig = {}) {
         primaryUserLines.push(`- ${userLabel}：${t}`)
       }
     } else if (event.type === 'assistant/message') {
-      const t = clean(extractAssistantText(event), 90)
+      const t = clean(extractAssistantText(event), replyPreMaxChars)
       if (!t || seen.has(t)) continue
       seen.add(t)
-      const first = t.split(/(?<=[。！？])/)[0] || t
-      secondaryLines.push(`- 回复：${first.length > 70 ? `${first.slice(0, 70)}…` : first}`)
+      const sentences = t
+        .split(/(?<=[。！？])/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const excerpt = sentences.slice(0, replySentenceLimit).join(' ') || t
+      secondaryLines.push(
+        `- 回复：${excerpt.length > replyMaxChars ? `${excerpt.slice(0, replyMaxChars)}…` : excerpt}`
+      )
     } else if (event.type === 'developer/message') {
       const t = clean(extractEventText(event), 80)
       if (!t || seen.has(t)) continue
@@ -1963,20 +1974,32 @@ export function summarizeRunLocally(run, rawConfig = {}) {
   const parts = [formatSummaryHeader(run.startSeq, run.endSeq, 'local'), SUMMARY_DISCLAIMER_LINE]
   let usedChars = parts[0].length + 1 + parts[1].length
 
-  const tryAppend = (line) => {
+  const tryAppend = (line, budgetLimit = config.maxSummaryChars) => {
     const nextLen = usedChars + 1 + line.length
-    if (nextLen > config.maxSummaryChars && parts.length > 2) return false
+    if (nextLen > budgetLimit && parts.length > 2) return false
     parts.push(line)
     usedChars = nextLen
     return true
   }
 
-  // 第一优先级：主人亲口说过的原话绝不被短口令、桥接转发或长回复挤掉
+  // 第一优先级：主人亲口说过的原话优先，同时在总预算较宽裕时为助手回复预留最多 35% 预算，
+  // 避免长段用户原话把助手回复完全挤干；未用满预留空间时补齐剩余用户原话
+  const remainingBudget = Math.max(0, config.maxSummaryChars - usedChars)
+  const secondaryCharsNeeded = secondaryLines.reduce((sum, l) => sum + 1 + l.length, 0)
+  const replyReserve =
+    primaryUserLines.length > 0 && secondaryLines.length > 0 && config.maxSummaryChars >= 400
+      ? Math.min(secondaryCharsNeeded, Math.floor(remainingBudget * 0.35))
+      : 0
+  const primaryPassLimit = Math.max(usedChars, config.maxSummaryChars - replyReserve)
+  const deferredPrimaryLines = []
+
   for (const line of primaryUserLines) {
-    if (!tryAppend(line)) break
+    if (!tryAppend(line, primaryPassLimit)) {
+      deferredPrimaryLines.push(line)
+    }
   }
 
-  // 第二优先级：空间有余时附带简短回复/备忘；有主人直发发言时桥接消息降权排在回复之后
+  // 第二优先级：保留助手回复/备忘；有主人直发发言时桥接消息降权排在回复与剩余原话之后
   if (primaryUserLines.length === 0) {
     for (const line of bridgedUserLines) {
       if (!tryAppend(line)) break
@@ -1986,6 +2009,9 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     }
   } else {
     for (const line of secondaryLines) {
+      if (!tryAppend(line)) break
+    }
+    for (const line of deferredPrimaryLines) {
       if (!tryAppend(line)) break
     }
     for (const line of bridgedUserLines) {

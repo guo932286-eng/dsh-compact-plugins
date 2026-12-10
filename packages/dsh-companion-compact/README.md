@@ -59,7 +59,7 @@
 下载后执行：
 
 ```sh
-dsh plugin --profile web add ./dsh-companion-compact-0.1.9.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.2.0.tgz
 ```
 
 ### 方式二：从本地目录链接安装
@@ -108,7 +108,9 @@ dsh plugin --profile web add dsh-companion-compact
 | `workdirs` | `[]` | 绑定的工作区目录列表（支持 `~` 展开） |
 | `thresholdChars` | `60000` | 活跃上下文超过该字符数后触发折叠（最小 `100`） |
 | `keepRecentTurns` | `8` | 严格保留最近多少轮原始对话不折叠（最小 `0`） |
-| `maxSummaryChars` | `600` | 单条摘要的最大字数上限（模型与本地规则模式均生效，最小 `100`，是 `useLlm: false` 时控制本地摘要信息量的核心旋钮） |
+| `maxSummaryChars` | `4000` | 单条摘要的最大字数上限（模型与本地规则模式均生效，最小 `100`；放宽默认预算以避免长对话下用户发言占满配额导致助手回复被挤空） |
+| `replyMaxChars` | `300` | 本地摘要与模型回退兜底时，单条助手回复保留的最大字数（范围 `40`–`2000`，网页设置页与工具均已直接暴露可调） |
+| `replySentenceLimit` | `2` | 本地摘要与模型回退兜底时，单条助手回复最多保留的完整句数（范围 `1`–`10`，配合自动计算的预裁剪窗口，消除多层叠加截断） |
 | `assistantName` | `""` | 可选：角色在内部抄本中的自称名称 |
 | `userName` | `""` | 可选：对用户的称呼 |
 | `summaryPrompt` | 内置中性提示词 | 自定义模型摘要指令（上限 `2000` 字符，**仅 `useLlm: true` 生效**且需在网页端或配置文件中修改） |
@@ -121,7 +123,7 @@ dsh plugin --profile web add dsh-companion-compact
 | `rollupMinTombstones` | `12` | 保护线前至少累积多少条一级有效摘要才触发二级合拢（4–200） |
 | `rollupKeepRecentTombstones` | `8` | 始终保留最近多少条一级摘要不动，维持近期高颗粒度（0–100） |
 | `rollupBatchSize` | `8` | 单次二级合拢最多合并多少条最老一级摘要（3–20） |
-| `rollupMaxSummaryChars` | `1400` | 单条阶段记忆总览的最大字数（300–4000） |
+| `rollupMaxSummaryChars` | `5000` | 单条阶段记忆总览的最大字数（范围 `300`–`16000`） |
 | `ignoreSourceKinds` | `[]` | 额外忽略的唤醒来源（**最高过滤优先级**，优先于 `bridge: true` 保底与内置规则；支持 `prefix*` 及 `rpc:prefix*` 通配；仅可在网页端或配置文件修改） |
 | `debug` | `false` | 是否写入调试日志 `$DSH_HOME/companion-compact/debug.log`（超过 2 MB 自动轮转，写入与读取均自动脱敏） |
 

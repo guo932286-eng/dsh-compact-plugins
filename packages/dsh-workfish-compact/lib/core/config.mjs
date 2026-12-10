@@ -7,7 +7,7 @@ export const COMPACT_PROFILES = Object.freeze(['hybrid', 'work', 'companion'])
 export const PROFILE_PROMPTS = Object.freeze({
   hybrid: [
     '请将以下较早的对话与干活记录压缩为一条「干活+陪伴双轨」短期记忆备忘：',
-    '1. 【对话与约定】优先保留对方（用户）真正说过的有内容的原话、需求、情绪、日常细节、明确拍板的决定与未完待办；',
+    '1. 【对话与约定】优先保留对方（用户）真正说过的有内容的原话、需求、情绪、日常细节、明确拍板的决定与未完待办，并保留我自己给出的关键结论、判断、纠错/认错与承诺；',
     '2. 【改动与工程锚点】如本段涉及写代码、排障、配置或运行命令，必须保留改动过的文件路径/符号、关键命令与验证结果（通过/失败及根因）、commit/版本/路由等硬锚点；纯闲聊段无需硬写工程区；',
     '3. 略去「试试」「继续」「好的」等纯短口令及重复试错废日志，每条尽量带日期或场景，保持第一人称「我」的客观备忘风格，严格控制在字数上限以内。',
   ].join('\n'),
@@ -19,7 +19,7 @@ export const PROFILE_PROMPTS = Object.freeze({
   ].join('\n'),
   companion: [
     '请将以下较早的对话记录压缩为一条简洁的日常陪伴记忆备忘：',
-    '1. 最优先原样保留对方（用户）真正说过的有内容的原话、想法、情绪、日常琐事、人物互动、约定与没做完的事；我自己的回复次要，一笔带过即可；',
+    '1. 优先原样保留对方（用户）真正说过的有内容的原话、想法、情绪、日常琐事、人物互动、约定与没做完的事；我自己的回复中涉及关键判断、纠错/认错、承诺或重要回应的也一并保留，仅略去寒暄与重复客套；',
     '2. 略去纯操作短口令与冗长工具细节，每条尽量带上日期或场景，保持第一人称「我」的客观备忘风格，严格控制在字数上限以内。',
   ].join('\n'),
 })
@@ -46,7 +46,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   workdirs: [],
   thresholdChars: 70000,
   keepRecentTurns: 8,
-  maxSummaryChars: 900,
+  maxSummaryChars: 4000,
+  replyMaxChars: 300,
+  replySentenceLimit: 2,
   assistantName: '',
   userName: '',
   summaryPrompt: DEFAULT_SUMMARY_PROMPT,
@@ -59,7 +61,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   rollupMinTombstones: 12,
   rollupKeepRecentTombstones: 8,
   rollupBatchSize: 8,
-  rollupMaxSummaryChars: 1600,
+  rollupMaxSummaryChars: 5000,
   ignoreSourceKinds: [],
   debug: false,
 })
@@ -257,6 +259,13 @@ export function normalizeConfig(raw = {}) {
     thresholdChars: toFiniteInt(src.thresholdChars, DEFAULT_CONFIG.thresholdChars, 100),
     keepRecentTurns: toFiniteInt(src.keepRecentTurns, DEFAULT_CONFIG.keepRecentTurns, 0),
     maxSummaryChars: toFiniteInt(src.maxSummaryChars, DEFAULT_CONFIG.maxSummaryChars, 100),
+    replyMaxChars: toFiniteInt(src.replyMaxChars, DEFAULT_CONFIG.replyMaxChars, 40, 2000),
+    replySentenceLimit: toFiniteInt(
+      src.replySentenceLimit,
+      DEFAULT_CONFIG.replySentenceLimit,
+      1,
+      10
+    ),
     assistantName:
       typeof src.assistantName === 'string'
         ? src.assistantName.trim().slice(0, 40)
@@ -299,7 +308,7 @@ export function normalizeConfig(raw = {}) {
       src.rollupMaxSummaryChars,
       DEFAULT_CONFIG.rollupMaxSummaryChars,
       300,
-      4000
+      16000
     ),
     ignoreSourceKinds: normalizeIgnoreSourceKinds(src.ignoreSourceKinds),
     debug: typeof src.debug === 'boolean' ? src.debug : DEFAULT_CONFIG.debug,
@@ -334,6 +343,8 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
     : [
         'useLlm',
         'maxSummaryChars',
+        'replyMaxChars',
+        'replySentenceLimit',
         'rollupMaxSummaryChars',
         'compactProfile',
         'includeToolDigest',
@@ -359,7 +370,7 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
     {
       level: 'P2',
       scope: 'length',
-      rule: '字数硬上限（maxSummaryChars / rollupMaxSummaryChars）：模型与本地规则均生效，且是 useLlm: false 下控制本地摘要信息量的核心旋钮。',
+      rule: '字数硬上限（maxSummaryChars / replyMaxChars / replySentenceLimit / rollupMaxSummaryChars）：总字数上限对模型与本地规则均生效；replyMaxChars 与 replySentenceLimit 控制本地规则与回退兜底时的单条回复保留额度。',
     },
     {
       level: 'P3',
@@ -382,11 +393,11 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
   if (!config.useLlm) {
     if (isCustomSummaryPrompt) {
       warnings.push(
-        '当前为仅本地规则模式（useLlm: false），自定义 summaryPrompt 不会生效；调整本地摘要内容请修改 maxSummaryChars、compactProfile 或 includeToolDigest，或开启 useLlm: true。'
+        '当前为仅本地规则模式（useLlm: false），自定义 summaryPrompt 不会生效；调整本地摘要内容请修改 maxSummaryChars、replyMaxChars、replySentenceLimit、compactProfile 或 includeToolDigest，或开启 useLlm: true。'
       )
     } else {
       warnings.push(
-        '当前为仅本地规则模式（useLlm: false）：summaryPrompt、折后锚点补漏与摘要模型路由项不生效，本地摘要由 maxSummaryChars、compactProfile、includeToolDigest 与唤醒过滤控制。'
+        '当前为仅本地规则模式（useLlm: false）：summaryPrompt、折后锚点补漏与摘要模型路由项不生效，本地摘要由 maxSummaryChars、replyMaxChars、replySentenceLimit、compactProfile、includeToolDigest 与唤醒过滤控制。'
       )
     }
   }

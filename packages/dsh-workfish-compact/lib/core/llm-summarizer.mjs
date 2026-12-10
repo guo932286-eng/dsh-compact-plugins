@@ -217,7 +217,7 @@ export function createHostLlmSummarizer({
   sessionId,
   log,
 } = {}) {
-  return async ({ run, prompt, maxSummaryChars = 600, isRollup = false }) => {
+  return async ({ run, prompt, maxSummaryChars = 4000, isRollup = false }) => {
     if (config?.useLlm === false) return null
     if (!llm || (typeof llm.prepareCall !== 'function' && typeof llm.stream !== 'function')) {
       return null
@@ -237,7 +237,7 @@ export function createHostLlmSummarizer({
     const profile = config?.compactProfile || 'hybrid'
     const transcriptBudget = profile === 'companion' ? 12000 : 16000
     const transcript = rollupMode
-      ? formatRollupRunForLlm(run, 15000, config?.userName || '')
+      ? formatRollupRunForLlm(run, 24000, config?.userName || '')
       : formatRunForLlm(run, transcriptBudget, config)
     if (transcript.trim().length < 20) {
       return null
@@ -273,11 +273,11 @@ export function createHostLlmSummarizer({
           ]
         : profile === 'companion'
           ? [
-              `- 优先原样保留${userRef}真正说过的有内容的原话、想法、情绪与约定；我自己的回复次要，一笔带过即可；`,
+              `- 优先原样保留${userRef}真正说过的有内容的原话、想法、情绪与约定；我自己的回复中涉及关键判断、纠错/认错、承诺或重要回应的也一并保留，仅略去寒暄与客套；`,
               '- 略去或合并「试试」「查」「继续」「看看」「好了」「？」这类纯操作短口令，以及冗长工具参数与报错堆栈；',
             ]
           : [
-              `- 【对话与约定】优先原样保留${userRef}真正说过的有内容的原话、需求、情绪、日常细节、明确拍板的决定与未完待办；`,
+              `- 【对话与约定】优先原样保留${userRef}真正说过的有内容的原话、需求、情绪、日常细节、明确拍板的决定与未完待办，并保留我自己给出的关键结论、判断、纠错/认错与承诺；`,
               '- 【改动与工程锚点】如本段涉及写代码、改配置、排障或运行命令，务必保留改动过的文件路径/符号、关键命令与验证结果（通过/失败及根因）、commit/版本号等硬锚点；若本段仅为日常闲聊，无需硬写工程区；',
               '- 略去「试试」「继续」「好的」等纯短口令与重复试错废日志；',
             ]
@@ -323,7 +323,7 @@ export function createHostLlmSummarizer({
           endFence,
         ].join('\n')
 
-    const maxTokens = Math.min(4096, Math.max(800, Math.ceil(maxSummaryChars * 2.5)))
+    const maxTokens = Math.min(8192, Math.max(800, Math.ceil(maxSummaryChars * 2.5)))
     const messages = [
       {
         id: randomUUID(),

@@ -39,7 +39,11 @@ export function runSelfCheck(ctx = null, options = {}) {
     Number.isFinite(config.keepRecentTurns) &&
     config.keepRecentTurns >= 0 &&
     Number.isFinite(config.maxSummaryChars) &&
-    config.maxSummaryChars >= 100
+    config.maxSummaryChars >= 100 &&
+    Number.isFinite(config.replyMaxChars) &&
+    config.replyMaxChars >= 40 &&
+    Number.isFinite(config.replySentenceLimit) &&
+    config.replySentenceLimit >= 1
   checks.push({
     id: 'config_and_priority',
     label: '配置加载与优先级仲裁',
@@ -47,7 +51,7 @@ export function runSelfCheck(ctx = null, options = {}) {
     detail: corruption
       ? `配置文件损坏，已隔离备份至 ${path.basename(corruption.backupPath)}`
       : configOk
-        ? `${effectiveMode === 'llm' ? '模型+本地兜底' : '纯本地规则'} | 阈值=${config.thresholdChars} | 保留=${config.keepRecentTurns}轮 | 上限=${config.maxSummaryChars}字`
+        ? `${effectiveMode === 'llm' ? '模型+本地兜底' : '纯本地规则'} | 阈值=${config.thresholdChars} | 保留=${config.keepRecentTurns}轮 | 上限=${config.maxSummaryChars}字 | 回复=${config.replyMaxChars}字/${config.replySentenceLimit}句`
         : '核心数值参数超出有效范围',
   })
 

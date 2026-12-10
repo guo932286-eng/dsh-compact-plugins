@@ -212,6 +212,10 @@ function buildConfigPatch(body = {}) {
   if (keepRecentTurns !== undefined) patch.keepRecentTurns = keepRecentTurns
   const maxSummaryChars = toOptNumber(body.maxSummaryChars)
   if (maxSummaryChars !== undefined) patch.maxSummaryChars = maxSummaryChars
+  const replyMaxChars = toOptNumber(body.replyMaxChars)
+  if (replyMaxChars !== undefined) patch.replyMaxChars = replyMaxChars
+  const replySentenceLimit = toOptNumber(body.replySentenceLimit)
+  if (replySentenceLimit !== undefined) patch.replySentenceLimit = replySentenceLimit
   const maxRunsPerTurn = toOptNumber(body.maxRunsPerTurn)
   if (maxRunsPerTurn !== undefined) patch.maxRunsPerTurn = maxRunsPerTurn
   const llmTimeoutMs = toOptNumber(body.llmTimeoutMs)
