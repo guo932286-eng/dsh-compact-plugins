@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-10（v1.0.3）
+
+### `dsh-companion-compact` v0.1.6 & `dsh-workfish-compact` v0.1.3
+- **版本升级便于平滑覆盖安装**：两款插件版本号同步升至 `0.1.6` / `0.1.3`，包含 `v1.0.2` 全部加固及工具鱼版「零报错回执误判修复」（过滤 `{"failed":0}`、`"error":null`、`0 failed`、`fail 0` 等成功回执，仅对非零失败记入报错），并同步更新仓库文档与 GitHub / Gitee 双镜像下载直链。
+
 ## 2026-12-10（v1.0.2）
 
 ### `dsh-companion-compact` v0.1.5 & `dsh-workfish-compact` v0.1.2

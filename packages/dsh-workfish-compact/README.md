@@ -25,14 +25,14 @@
 
 ## 快速安装
 
-从下方任意镜像下载 `dsh-workfish-compact-0.1.2.tgz`：
+从下方任意镜像下载 `dsh-workfish-compact-0.1.3.tgz`：
 - **国内免梯子直链（Gitee 发行版）**：https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases
 - **GitHub Releases**：https://github.com/guo932286-eng/dsh-compact-plugins/releases
 
 下载后安装并重启 DSH 即可：
 
 ```sh
-dsh plugin --profile web add ./dsh-workfish-compact-0.1.2.tgz
+dsh plugin --profile web add ./dsh-workfish-compact-0.1.3.tgz
 ```
 
 - **网页端设置页**：进入 DSH 设置 →「**工具鱼记忆压缩**」，支持总开关、自动/仅手动模式切换、`hybrid / work / companion` 风格切换、会话检视与选区预览/压缩、一键回查原话、二级合拢参数与调试日志。

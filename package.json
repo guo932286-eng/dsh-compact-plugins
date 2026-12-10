@@ -1,7 +1,7 @@
 {
   "name": "dsh-compact-plugins",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.0.3",
   "type": "module",
   "description": "DSH 0.2.x 长对话非破坏性记忆压缩插件套件（纯陪伴通用版 dsh-companion-compact + 工具鱼双轨通用版 dsh-workfish-compact）",
   "license": "MIT",
