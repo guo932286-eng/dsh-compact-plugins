@@ -1,7 +1,11 @@
+import path from 'node:path'
 import zlib from 'node:zlib'
 import {
+  getConfigCorruptionState,
   loadConfig,
+  maskDisplayPath,
   resolveConfigPath,
+  resolveDshHome,
   resolveSummaryConfigPriority,
 } from './config.mjs'
 import {
@@ -16,28 +20,36 @@ import { decompressZstdBufferResilient } from './zstd.mjs'
  */
 export function runSelfCheck(ctx = null, options = {}) {
   const startedAt = Date.now()
-  const configPath = resolveConfigPath(ctx, options)
+  const dshHome = resolveDshHome(ctx, options?.dshHome)
+  const configPath = resolveConfigPath(ctx, { ...options, dshHome })
   const config = loadConfig(configPath)
+  const corruption = getConfigCorruptionState(configPath)
   const priority = resolveSummaryConfigPriority(config)
   const effectiveMode = priority.mode
   const checks = []
   const warnings = [...(priority.warnings || [])]
+  if (corruption) {
+    warnings.push(`配置文件已损坏并已备份为 ${path.basename(corruption.backupPath)}`)
+  }
 
   // 1. 配置与生效链路检查
   const configOk =
+    !corruption &&
     Number.isFinite(config.thresholdChars) &&
-    config.thresholdChars >= 1000 &&
+    config.thresholdChars >= 100 &&
     Number.isFinite(config.keepRecentTurns) &&
-    config.keepRecentTurns >= 1 &&
+    config.keepRecentTurns >= 0 &&
     Number.isFinite(config.maxSummaryChars) &&
     config.maxSummaryChars >= 100
   checks.push({
     id: 'config_and_priority',
     label: '配置加载与优先级仲裁',
     ok: configOk,
-    detail: configOk
-      ? `${effectiveMode === 'llm' ? '模型+本地兜底' : '纯本地规则'} | 档位=${config.compactProfile} | 阈值=${config.thresholdChars} | 保留=${config.keepRecentTurns}轮 | 上限=${config.maxSummaryChars}字`
-      : '核心数值参数超出有效范围',
+    detail: corruption
+      ? `配置文件损坏，已隔离备份至 ${path.basename(corruption.backupPath)}`
+      : configOk
+        ? `${effectiveMode === 'llm' ? '模型+本地兜底' : '纯本地规则'} | 档位=${config.compactProfile} | 阈值=${config.thresholdChars} | 保留=${config.keepRecentTurns}轮 | 上限=${config.maxSummaryChars}字`
+        : '核心数值参数超出有效范围',
   })
 
   // 2. 多帧 .zstd 解压检查
@@ -255,7 +267,7 @@ export function runSelfCheck(ctx = null, options = {}) {
     total,
     durationMs,
     effectiveMode,
-    configPath,
+    configPath: maskDisplayPath(configPath, dshHome),
     summary: ok
       ? `${passed}/${total} 项自检通过（${effectiveMode === 'llm' ? '模型+本地兜底' : '纯本地规则'}，三档分化 / 多帧 .zstd / 信号防误报正常）`
       : `${passed}/${total} 项自检通过，存在 ${total - passed} 项异常，请查看明细`,

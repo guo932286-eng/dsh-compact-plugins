@@ -9,8 +9,8 @@
 
 | 插件 | 版本 | 适合人群 | 核心取舍 |
 | :--- | :--- | :--- | :--- |
-| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.1.7` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，最省字 |
-| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.1.4` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
+| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.1.8` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，最省字 |
+| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.1.5` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
 
 > **使用提示**：两款插件配置目录、路由、工具名与面板完全独立；但请**不要在同一条会话上同时开启两套自动压缩**（可在网页工作台按会话绑定/排除各自负责的窗口）。
 
@@ -24,7 +24,7 @@
   2. 再将清洗后的抄本交给当前会话模型（或指定专用模型）生成短期记忆备忘；
   3. 折后自动剥离模型礼貌开场白，拦截敷衍/拒答输出并平滑回退到本地规则摘要兜底。
 - **无损可逆：只读按 `seq` / 关键词回查原话（`recall`）**：
-  - AI 觉得某条 `[短期记忆摘要 seq A-B]` 或 `[阶段记忆总览 seq A-B]` 太简略时，可调用工具 `action: "recall"` 随时翻回本会话被折叠的原始对话（严格锁死当前会话、禁止跨会话读取，默认略去大段工具输出防爆上下文）；
+  - AI 觉得某条 `[短期记忆摘要 seq A-B]` 或 `[阶段记忆总览 seq A-B]` 太简略时，可调用工具 `action: "recall"` 随时翻回本会话被折叠的原始对话（模型工具严格锁死当前会话、禁止跨会话读写；受鉴权保护的网页工作台可跨会话管理与只读检视/回查任意会话）；
   - 网页工作台的「已有摘要」卡片中同样提供一键「回查原话」与关键词检索。
 - **旧摘要二级合拢（摘要叠摘要，不套娃）**：
   - 保护线前累积较多一级小摘要时，始终保留最近 8 条一级摘要的高颗粒度细节，温和将最老的一批合拢为 1 条 `[阶段记忆总览 seq A-B]`；二级总览永不再参与二次合拢，避免无限衰减。
@@ -50,9 +50,9 @@
 下载后执行安装（二选一）：
 
 ```bash
-dsh plugin --profile web add ./dsh-companion-compact-0.1.7.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.1.8.tgz
 # 或
-dsh plugin --profile web add ./dsh-workfish-compact-0.1.4.tgz
+dsh plugin --profile web add ./dsh-workfish-compact-0.1.5.tgz
 ```
 
 ### 方式二：从 npm 安装（发布 npm 后支持，国内走 npmmirror 免梯子）

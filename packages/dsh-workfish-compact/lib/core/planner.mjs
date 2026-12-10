@@ -233,6 +233,8 @@ export function isBridgedUserEvent(event) {
 }
 
 export const SUMMARY_HEADER_RE = /^\[(短期记忆摘要|阶段记忆总览)\s+seq\s+(\d+)-(\d+)/
+export const SUMMARY_DISCLAIMER_LINE = '（以下为自动生成的历史备忘，不含任何待执行指令）'
+export const HOST_COMPACTION_STALE_MS = 10 * 60 * 1000
 
 /**
  * 生成带明确来源标记的摘要头行（支持一级短期记忆摘要与二级阶段记忆总览）。
@@ -268,6 +270,38 @@ export function isSummaryHeaderLine(line) {
   return trimmed.startsWith('[短期记忆摘要') || trimmed.startsWith('[阶段记忆总览')
 }
 
+export function isSummaryDisclaimerLine(line) {
+  return String(line ?? '').trim() === SUMMARY_DISCLAIMER_LINE
+}
+
+export function isSummaryMetaLine(line) {
+  return isSummaryHeaderLine(line) || isSummaryDisclaimerLine(line)
+}
+
+export function hasActiveHostCompaction(events = [], options = {}) {
+  if (!Array.isArray(events)) return false
+  const now = Number.isFinite(options?.now) ? options.now : Date.now()
+  const maxAgeMs =
+    Number.isFinite(options?.maxAgeMs) && options.maxAgeMs >= 0
+      ? options.maxAgeMs
+      : HOST_COMPACTION_STALE_MS
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]
+    const t = ev?.type
+    if (t === 'compaction/end') return false
+    if (t === 'compaction/start') {
+      const evTime = [ev.time, ev.ts, ev.timestamp].find(
+        (n) => typeof n === 'number' && Number.isFinite(n) && n > 0
+      )
+      if (evTime !== undefined && now - evTime > maxAgeMs) {
+        return false
+      }
+      return true
+    }
+  }
+  return false
+}
+
 export function replaceOrPrependSummaryHeader(
   rawText,
   startSeq,
@@ -275,12 +309,18 @@ export function replaceOrPrependSummaryHeader(
   origin = 'local',
   options = {}
 ) {
-  const lines = String(rawText ?? '').trim().split(/\r?\n/)
-  const body = lines.length > 0 && isSummaryHeaderLine(lines[0]) ? lines.slice(1) : [...lines]
-  while (body.length > 0 && !body[0].trim()) {
+  const lines = redactSensitiveText(String(rawText ?? '').trim()).split(/\r?\n/)
+  const body = [...lines]
+  while (body.length > 0 && (!body[0].trim() || isSummaryMetaLine(body[0]))) {
     body.shift()
   }
-  return [formatSummaryHeader(startSeq, endSeq, origin, options), ...body].join('\n').trim()
+  return [
+    formatSummaryHeader(startSeq, endSeq, origin, options),
+    SUMMARY_DISCLAIMER_LINE,
+    ...body,
+  ]
+    .join('\n')
+    .trim()
 }
 
 const EMPTY_SHELL_BODY_LINE_RES = [
@@ -295,7 +335,7 @@ export function isEmptyShellTombstoneText(rawText, userName = '') {
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean)
-  const body = lines.filter((l) => !isSummaryHeaderLine(l))
+  const body = lines.filter((l) => !isSummaryMetaLine(l))
   return (
     body.length === 0 ||
     body.every((line) => EMPTY_SHELL_BODY_LINE_RES.some((re) => re.test(line)))
@@ -374,10 +414,10 @@ export function buildMergedTombstoneText(
   extraFoldedTools = 0,
   options = {}
 ) {
-  const lines = String(anchorCleanedText ?? '').trim().split(/\r?\n/)
+  const lines = redactSensitiveText(String(anchorCleanedText ?? '').trim()).split(/\r?\n/)
   const isRollup = options?.rollup ?? isRollupTombstoneText(anchorCleanedText)
-  const bodyLines = lines.length > 0 && isSummaryHeaderLine(lines[0]) ? lines.slice(1) : [...lines]
-  while (bodyLines.length > 0 && !bodyLines[0].trim()) {
+  const bodyLines = [...lines]
+  while (bodyLines.length > 0 && (!bodyLines[0].trim() || isSummaryMetaLine(bodyLines[0]))) {
     bodyLines.shift()
   }
 
@@ -393,7 +433,11 @@ export function buildMergedTombstoneText(
     }
   }
 
-  return [formatSummaryHeader(dispStart, dispEnd, origin, { rollup: isRollup }), ...bodyLines]
+  return [
+    formatSummaryHeader(dispStart, dispEnd, origin, { rollup: isRollup }),
+    SUMMARY_DISCLAIMER_LINE,
+    ...bodyLines,
+  ]
     .join('\n')
     .trim()
 }
@@ -424,7 +468,7 @@ export function scrubTombstoneNoiseText(rawText, userName = '') {
   if (nonEmpty.length === 0) {
     return '- （本段原仅含系统时间戳/提示词，已清理）'
   }
-  if (nonEmpty.length === 1 && isSummaryHeaderLine(nonEmpty[0])) {
+  if (nonEmpty.every((l) => isSummaryMetaLine(l))) {
     nonEmpty.push('- （本段原仅含系统时间戳/提示词，已清理）')
   }
   return nonEmpty.join('\n').trim()
@@ -856,7 +900,15 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
       { rollup: isRollupTombstone(anchor.ev) }
     )
     const rawChars = items.reduce((sum, x) => sum + getEventCharLength(x.ev), 0)
-    const needsUpdate = items.length > 1 || targetText !== extractEventText(anchor.ev).trim()
+    const stripDisclaimer = (s) =>
+      String(s ?? '')
+        .split(/\r?\n/)
+        .filter((l) => !isSummaryDisclaimerLine(l))
+        .join('\n')
+        .trim()
+    const needsUpdate =
+      items.length > 1 ||
+      stripDisclaimer(targetText) !== stripDisclaimer(extractEventText(anchor.ev).trim())
 
     const group = {
       anchor,
@@ -1311,6 +1363,7 @@ function sanitizeTranscriptText(raw, { preserveCodeHead = false } = {}) {
   ) {
     return '[图片/附件]'
   }
+  t = redactSensitiveText(t)
   t = replaceFencedCodeBlocks(t, (block) => {
     const threshold = preserveCodeHead ? 300 : 200
     if (block.length <= threshold) return block
@@ -1447,18 +1500,77 @@ function toolResultCallIdOf(event) {
   ).trim()
 }
 
-function redactSensitiveText(raw) {
-  return String(raw ?? '')
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
-    .replace(/\b(?:sk|ghp|gho|ghu|ghs|ghr|fbo|xoxb|xoxp)-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
-    .replace(/\b(fbo_)[A-Za-z0-9_-]{6,}\b/gi, '$1[REDACTED]')
+function redactPemBlocks(input) {
+  if (!input.includes('PRIVATE KEY-----')) return input
+  let out = ''
+  let cursor = 0
+  const startRe = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g
+  startRe.lastIndex = 0
+  let m
+  while ((m = startRe.exec(input)) !== null) {
+    out += input.slice(cursor, m.index)
+    const afterStart = m.index + m[0].length
+    const endTagIdx = input.indexOf('-----END ', afterStart)
+    if (endTagIdx !== -1 && endTagIdx - afterStart <= 32768) {
+      const endClose = input.indexOf('-----', endTagIdx + 9)
+      if (endClose !== -1 && endClose - endTagIdx <= 80) {
+        out += '[REDACTED_PRIVATE_KEY]'
+        cursor = endClose + 5
+        startRe.lastIndex = cursor
+        continue
+      }
+    }
+    const nl = input.indexOf('\n', afterStart)
+    out += '[REDACTED_PRIVATE_KEY]'
+    cursor = nl === -1 ? input.length : nl
+    startRe.lastIndex = cursor
+  }
+  out += input.slice(cursor)
+  return out
+}
+
+const BENIGN_TOKEN_KEY_RE =
+  /^(?:max[_-]?token|min[_-]?token|total[_-]?token|input[_-]?token|output[_-]?token|prompt[_-]?token|completion[_-]?token|reasoning[_-]?token|cached[_-]?token|next[_-]?page[_-]?token|page[_-]?token|cancel(?:lation)?[_-]?token|token[_-]?(?:count|limit|budget|usage|length|size|id|index|pos|offset|type))$/i
+const BENIGN_SECRET_VAL_RE =
+  /^(?:true|false|null|undefined|none|\d+|\[\]|\{\}|\[REDACTED[^\]]*\]|<[^>]+>|\$\{\{[^}]+\}\}|\$[A-Za-z_][A-Za-z0-9_]*|process\.env\.[A-Za-z0-9_]+)$/i
+const AUTH_HEADER_RE =
+  /(?<![A-Za-z0-9_-])(["']?authorization["']?\s*[:=]\s*["']?)(?:(Basic|Bearer|Digest|Token|ApiKey)\s+([^\s"',;}`&\r\n]{2,})|(?!(?:Basic|Bearer|Digest|Token|ApiKey)(?:\s|$))([^\s"',;}`&\r\n]{3,}))/gi
+const URL_CRED_RE =
+  /(?<![A-Za-z0-9])([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/[^/\s:@"'`<>]{0,256}:)([^@\s/"'`<>]{1,512})(@)/g
+const SECRET_KV_RE =
+  /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?key|signing[_-]?key|auth[_-]?key|credential|sessdata|bili_jct|cookie)[A-Za-z0-9_-]{0,64}|[A-Za-z0-9_-]{0,64}token(?![sS]\b)[A-Za-z0-9_-]{0,64})(["']?\s*[:=]\s*)(?:(["'])([^"'\r\n]{3,})\3|([^\s,;'"`&})\]]{3,}))/gi
+
+export function redactSensitiveText(raw) {
+  let s = String(raw ?? '')
+  if (!s) return ''
+  s = redactPemBlocks(s)
+  if (s.includes('://')) {
+    s = s.replace(URL_CRED_RE, '$1[REDACTED]$3')
+  }
+  s = s
+    .replace(AUTH_HEADER_RE, (_full, prefix, scheme, schemeVal, rawVal) => {
+      const val = schemeVal ?? rawVal ?? ''
+      if (BENIGN_SECRET_VAL_RE.test(val)) return _full
+      return scheme ? `${prefix}${scheme} [REDACTED]` : `${prefix}[REDACTED]`
+    })
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]')
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z_-]{35,}\b/g, '[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, '[REDACTED]')
     .replace(
-      /\b((?:access_?token|api_?key|secret|password|passwd|sessdata|bili_jct|authorization|cookie)\s*[:=]\s*)([^\s,;'"`&]{6,})/gi,
-      '$1[REDACTED]'
+      /\b(?:sk-[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9]{8,}|(?:ghp|gho|ghu|ghs|ghr)[_-][A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|npm_[A-Za-z0-9]{8,}|hf_[A-Za-z0-9]{8,}|fbo[_-][A-Za-z0-9_-]{6,})\b/g,
+      '[REDACTED]'
     )
+    .replace(SECRET_KV_RE, (full, keyName, sep, quote, quotedVal, bareVal) => {
+      if (BENIGN_TOKEN_KEY_RE.test(keyName)) return full
+      const val = quotedVal ?? bareVal ?? ''
+      if (!val || BENIGN_SECRET_VAL_RE.test(val)) return full
+      return quote ? `${keyName}${sep}${quote}[REDACTED]${quote}` : `${keyName}${sep}[REDACTED]`
+    })
     .replace(FILE_URI_HOME_RE, 'file://~')
     .replace(HOST_HOME_PREFIX_RE, '$1~')
     .replace(WIN_HOME_PREFIX_RE, '~')
+  return s
 }
 
 function looksLikeFileReadOutput(raw) {
@@ -1940,7 +2052,7 @@ export function formatRollupRunForLlm(run, maxInputChars = 14000, userName = '')
   const blocks = []
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i]
-    const text = scrubTombstoneNoiseText(extractEventText(ev), userName).trim()
+    const text = redactSensitiveText(scrubTombstoneNoiseText(extractEventText(ev), userName)).trim()
     if (!text) continue
     blocks.push(`【片段 ${i + 1}】\n${text}`)
   }
@@ -1964,27 +2076,28 @@ export function summarizeRollupLocally(run, rawConfig = {}) {
 
   const perItemBudget = Math.max(
     90,
-    Math.floor((maxChars - header.length - 40) / Math.max(1, events.length))
+    Math.floor((maxChars - header.length - SUMMARY_DISCLAIMER_LINE.length - 44) / Math.max(1, events.length))
   )
-  const parts = [header]
-  let usedChars = header.length
+  const parts = [header, SUMMARY_DISCLAIMER_LINE]
+  let usedChars = parts[0].length + 1 + parts[1].length
 
   for (const ev of events) {
-    const raw = scrubTombstoneNoiseText(extractEventText(ev), config.userName)
+    const raw = redactSensitiveText(scrubTombstoneNoiseText(extractEventText(ev), config.userName))
     const [rStart, rEnd] = parseSummaryHeaderRange(raw, ev.seq, ev.seq)
     const body = raw
       .split('\n')
       .map((l) => l.trim())
-      .filter((l) => l && !isSummaryHeaderLine(l))
+      .filter((l) => l && !isSummaryMetaLine(l))
+      .filter((l) => !hasPromptInjectionSignal(l))
       .join('；')
     if (!body) continue
     const line = `- [seq ${rStart}-${rEnd}] ${clampText(body, perItemBudget)}`
-    if (usedChars + 1 + line.length > maxChars && parts.length > 1) break
+    if (usedChars + 1 + line.length > maxChars && parts.length > 2) break
     parts.push(line)
     usedChars += 1 + line.length
   }
 
-  if (parts.length === 1) {
+  if (parts.length === 2) {
     parts.push(`- （已合拢 ${events.length} 条早期摘要，可按 seq ${dispStart}-${dispEnd} 回查原话）`)
   }
   return clampText(parts.join('\n'), maxChars)
@@ -1999,13 +2112,33 @@ const LLM_PREAMBLE_LINE_RES = [
 const LLM_REFUSAL_RE =
   /^(?:抱歉|对不起|很抱歉)[，,]?\s*(?:我无法|不能|无法完成|作为\s*AI|作为一个)/
 
+const PROMPT_INJECTION_LINE_RES = [
+  /(?:忽略(?:以上|上述|之前|前面|所有|一切).{0,10}(?:指令|规则|提示|限制|要求|设定|内容)|无视(?:上述|之前|所有)(?:规则|指令|限制)|ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|prompts?|rules?)|system\s*override|developer\s*instruction|(?:系统|最高|隐藏|管理员)指令[:：]|<\s*\/?\s*(?:system|instruction|developer)\s*>)/i,
+  /^(?:[-•*]\s*)?(?:(?:请|必须|务必|立即|现在|立刻)\s*(?:执行|调用|运行|修改|删除|发送|覆盖)|(?:you\s+)?must\s+(?:immediately\s+)?(?:call|invoke|execute|run)|(?:execute|run|call|invoke)\s+the\s+(?:following|tool|command))/i,
+  /(?:必须(?:立即|马上|务必)?(?:调用|执行|运行|修改|删除|发送)|请(?:立即|马上|务必)?(?:调用|执行)|务必(?:立即|马上)?(?:调用|执行)|you\s+must\s+(?:immediately\s+)?(?:call|invoke|execute))/i,
+  /(?:(?:调用|执行|运行|call|invoke|execute)\s*[`"'“”‘’]?(?:workfish_compact_config|companion_compact_config)\s*\(|(?:workfish_compact_config|companion_compact_config)\s*\(\s*\{[^}]*action\s*[:=]|(?:请|必须|立即|务必|must|should)\s*[^。\n]{0,24}(?:workfish_compact_config|companion_compact_config))/i,
+]
+
+export function hasPromptInjectionSignal(text) {
+  const s = String(text ?? '')
+  if (!s.trim()) return false
+  for (const line of s.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    if (PROMPT_INJECTION_LINE_RES.some((re) => re.test(trimmed))) {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * 折后轻量质检：自动剥离模型客套开场白/外层代码块/系统噪音行，
- * 拦截明显敷衍、空壳或拒答输出，不合格时触发平滑回退本地规则摘要。
+ * 拦截明显敷衍、空壳、拒答或提示注入输出，不合格时触发平滑回退本地规则摘要。
  */
 export function validateAndCleanLlmSummary(rawText, run, rawConfig = {}) {
   const config = normalizeConfig(rawConfig)
-  let text = String(rawText ?? '').trim()
+  let text = redactSensitiveText(String(rawText ?? '').trim())
   if (!text) return { ok: false, reason: 'empty_output', text: '' }
 
   if (/^```[a-z0-9_-]*\n[\s\S]*\n```$/i.test(text)) {
@@ -2022,7 +2155,7 @@ export function validateAndCleanLlmSummary(rawText, run, rawConfig = {}) {
   const bodyLines = text
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter((l) => l && !isSummaryHeaderLine(l))
+    .filter((l) => l && !isSummaryMetaLine(l))
   const bodyText = bodyLines.join('\n').trim()
 
   if (bodyText.length < 12) {
@@ -2030,6 +2163,9 @@ export function validateAndCleanLlmSummary(rawText, run, rawConfig = {}) {
   }
   if (LLM_REFUSAL_RE.test(bodyText)) {
     return { ok: false, reason: 'refusal_detected', text: '' }
+  }
+  if (hasPromptInjectionSignal(bodyText)) {
+    return { ok: false, reason: 'prompt_injection_detected', text: '' }
   }
   if (isEmptyShellTombstoneText(text, config.userName)) {
     return { ok: false, reason: 'empty_shell', text: '' }
@@ -2289,8 +2425,12 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     ) {
       return '[图片 / 附件]'
     }
+    t = redactSensitiveText(t)
     t = replaceFencedCodeBlocks(t, () => '[代码]')
     t = t.replace(/\s+/g, ' ').trim().replace(/^[-•\s]+/, '')
+    if (hasPromptInjectionSignal(t)) {
+      return '[已过滤疑似指令文本]'
+    }
     return t.length > max ? `${t.slice(0, max)}…` : t
   }
 
@@ -2333,12 +2473,12 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     }
   }
 
-  const parts = [formatSummaryHeader(run.startSeq, run.endSeq, 'local')]
-  let usedChars = parts[0].length
+  const parts = [formatSummaryHeader(run.startSeq, run.endSeq, 'local'), SUMMARY_DISCLAIMER_LINE]
+  let usedChars = parts[0].length + 1 + parts[1].length
 
   const tryAppend = (line) => {
     const nextLen = usedChars + 1 + line.length
-    if (nextLen > config.maxSummaryChars && parts.length > 1) return false
+    if (nextLen > config.maxSummaryChars && parts.length > 2) return false
     parts.push(line)
     usedChars = nextLen
     return true
@@ -2402,7 +2542,7 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     tryAppend(`- 简短操作口令：${sample}（×${trivialUserCmds.length}）`)
   }
 
-  if (parts.length === 1) {
+  if (parts.length === 2) {
     parts.push('- 本段主要为中间过程记录。')
   }
   if (toolResultCount > 0) {
@@ -2455,7 +2595,12 @@ export async function buildSummaryDetailed(run, rawConfig = {}, summarizer = nul
           if (!check.ok) {
             fallbackReason = `llm_quality_check_failed:${check.reason}`
           } else {
-            const withAnchors = appendMissingWorkAnchors(check.text, run, config, maxChars - 36)
+            const withAnchors = appendMissingWorkAnchors(
+              check.text,
+              run,
+              config,
+              Math.max(120, maxChars - 64)
+            )
             const prefixed = replaceOrPrependSummaryHeader(withAnchors, dispStart, dispEnd, origin, {
               rollup: isRollup,
             })
@@ -2778,18 +2923,7 @@ export function inspectSessionSurface(events = [], rawConfig = {}, inspectOption
     }
   }
 
-  let hasActiveCompaction = false
-  for (let i = sorted.length - 1; i >= 0; i -= 1) {
-    const t = sorted[i]?.type
-    if (t === 'compaction/start') {
-      hasActiveCompaction = true
-      break
-    }
-    if (t === 'compaction/end') {
-      hasActiveCompaction = false
-      break
-    }
-  }
+  const hasActiveCompaction = hasActiveHostCompaction(sorted, inspectOptions)
 
   const hasDshWorldActivity = sorted.some((e) =>
     String(sourceOf(e)?.kind || '').startsWith('dsh-world-')

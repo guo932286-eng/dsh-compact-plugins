@@ -10,6 +10,7 @@ import {
   discoverCompanionSessions,
   getDefaultPromptForProfile,
   loadConfig,
+  maskDisplayPath,
   matchTargetSession,
   normalizeDirForCompare,
   normalizeDirPath,
@@ -21,13 +22,103 @@ import {
   saveConfig,
   unbindSessionInConfig,
 } from './core/config.mjs'
-import { inspectSessionSurface, recallRawEvents } from './core/planner.mjs'
+import { inspectSessionSurface, recallRawEvents, redactSensitiveText } from './core/planner.mjs'
+import {
+  getInFlightSet,
+  readSessionFileEvents,
+  resolveSessionEvents,
+  runCompactionForSession,
+} from './core/runtime.mjs'
 import { runSelfCheck } from './core/self-check.mjs'
 import { listSessions, makeSessionAlias } from './core/sessions.mjs'
-import { readSessionFileEvents, resolveSessionEvents, runCompactionForSession } from './index.js'
 
 export const API_PREFIX = '/workfish-compact/api'
 const MAX_BODY = 64 * 1024
+const PREVIEW_RATE_WINDOW_MS = 10_000
+const PREVIEW_RATE_MAX = 3
+const fallbackPreviewBuckets = new Map()
+
+function getHeader(req, name) {
+  const headers = req?.headers
+  if (!headers || typeof headers !== 'object') return ''
+  const direct = headers[name]
+  if (direct !== undefined) {
+    return Array.isArray(direct) ? String(direct[0] ?? '') : String(direct ?? '')
+  }
+  const target = String(name).toLowerCase()
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k).toLowerCase() === target) {
+      return Array.isArray(v) ? String(v[0] ?? '') : String(v ?? '')
+    }
+  }
+  return ''
+}
+
+function hasJsonContentType(req) {
+  const raw = getHeader(req, 'content-type')
+  if (!raw) return false
+  const mediaType = raw.split(';')[0].trim().toLowerCase()
+  return mediaType === 'application/json'
+}
+
+function validateCsrfHeaders(req) {
+  const secFetchSite = getHeader(req, 'sec-fetch-site').trim().toLowerCase()
+  if (secFetchSite === 'cross-site') {
+    return { ok: false, code: 'cross-site-blocked', error: '禁止跨站请求访问本地管理接口' }
+  }
+  const origin = getHeader(req, 'origin').trim()
+  if (origin) {
+    if (origin.toLowerCase() === 'null') {
+      return { ok: false, code: 'origin-mismatch', error: '禁止空 Origin 访问本地管理接口' }
+    }
+    const host = getHeader(req, 'host').trim().toLowerCase()
+    if (!host) {
+      return { ok: false, code: 'origin-mismatch', error: '请求来源（Origin）与服务主机不一致' }
+    }
+    try {
+      const parsedOrigin = new URL(origin)
+      if (parsedOrigin.host.toLowerCase() !== host) {
+        return { ok: false, code: 'origin-mismatch', error: '请求来源（Origin）与服务主机不一致' }
+      }
+    } catch {
+      return { ok: false, code: 'origin-mismatch', error: '请求来源（Origin）格式无效' }
+    }
+  }
+  return { ok: true }
+}
+
+function checkPreviewRateLimit(sid, options = {}) {
+  const buckets =
+    options?.previewBuckets instanceof Map ? options.previewBuckets : fallbackPreviewBuckets
+  const windowMs =
+    Number.isFinite(options?.previewRateWindowMs) && options.previewRateWindowMs > 0
+      ? options.previewRateWindowMs
+      : PREVIEW_RATE_WINDOW_MS
+  const maxCount =
+    Number.isFinite(options?.previewRateMax) && options.previewRateMax >= 1
+      ? Math.floor(options.previewRateMax)
+      : PREVIEW_RATE_MAX
+  const now = Date.now()
+  const existing = buckets.get(sid) || []
+  const recent = existing.filter((ts) => now - ts < windowMs)
+  if (recent.length >= maxCount) {
+    buckets.set(sid, recent)
+    return { allowed: false }
+  }
+  recent.push(now)
+  buckets.set(sid, recent)
+  return { allowed: true }
+}
+
+function handleConfigMutationError(err) {
+  if (err?.code === 'CONFIG_CORRUPTED') {
+    return errResult(409, 'config-corrupted', err.message)
+  }
+  if (err?.code === 'CONFIG_LOCK_BUSY') {
+    return errResult(409, 'config-lock-busy', err.message)
+  }
+  throw err
+}
 
 function safeGet(ctx, key) {
   try {
@@ -191,6 +282,10 @@ async function collectStatus(ctx, options = {}) {
     listError = String(err?.message ?? err).slice(0, 160)
   }
 
+  const maskedSessions = Array.isArray(sessions)
+    ? sessions.map((row) => ({ ...row, cwd: maskDisplayPath(row.cwd, dshHome) }))
+    : []
+
   return {
     now: new Date().toISOString(),
     config,
@@ -198,9 +293,9 @@ async function collectStatus(ctx, options = {}) {
     defaultSummaryPrompt: DEFAULT_SUMMARY_PROMPT,
     profilePrompts: PROFILE_PROMPTS,
     autoDetected: discovery.summary,
-    sessions,
+    sessions: maskedSessions,
     listError,
-    configPath,
+    configPath: maskDisplayPath(configPath, dshHome),
   }
 }
 
@@ -299,7 +394,14 @@ async function loadReadOnlySessionSnapshot(ctx, rawSessionId, options = {}) {
   const live = findLiveSession(ctx, rawSessionId)
   let events = null
   if (live) {
-    events = await resolveSessionEvents(ctx, live, rawSessionId, options?.getEvents, dshHome)
+    events = await resolveSessionEvents(
+      ctx,
+      live,
+      rawSessionId,
+      options?.getEvents,
+      dshHome,
+      options
+    )
   } else {
     if (typeof options?.getEvents === 'function') {
       events = await options.getEvents(null, rawSessionId)
@@ -322,7 +424,7 @@ async function loadReadOnlySessionSnapshot(ctx, rawSessionId, options = {}) {
     }
     if (!Array.isArray(events) || events.length === 0) {
       for (const id of candidateSessionIds(rawSessionId)) {
-        const disk = readSessionFileEvents(id, dshHome)
+        const disk = readSessionFileEvents(id, dshHome, { ...options, ctx })
         if (Array.isArray(disk) && disk.length > 0) {
           events = disk
           break
@@ -384,23 +486,24 @@ async function buildInspectionPayload(ctx, rawSessionId, options = {}, params = 
     shortId: sid,
     alias: makeSessionAlias(effectiveId),
     title,
-    cwd,
+    cwd: maskDisplayPath(cwd, dshHome),
     isLive: Boolean(live),
-    inFlight: Boolean(options?.inFlightSessions?.has?.(sid)),
+    inFlight: getInFlightSet(options).has(sid),
     hasEvents: events.length > 0,
     match,
     ...inspection,
   }
 }
 
-function readLogTail(logPath, maxBytes = 64 * 1024, maxLines = 80) {
+function readLogTail(logPath, maxBytes = 64 * 1024, maxLines = 80, dshHome = '') {
+  const displayLogPath = maskDisplayPath(logPath, dshHome)
   if (!logPath || !fs.existsSync(logPath)) {
-    return { exists: false, logPath, lines: [] }
+    return { exists: false, logPath: displayLogPath, lines: [] }
   }
   const st = fs.statSync(logPath)
   const size = Number(st.size || 0)
   if (size <= 0) {
-    return { exists: true, logPath, lines: [] }
+    return { exists: true, logPath: displayLogPath, lines: [] }
   }
   const readSize = Math.min(size, maxBytes)
   const start = size - readSize
@@ -420,7 +523,8 @@ function readLogTail(logPath, maxBytes = 64 * 1024, maxLines = 80) {
     .split(/\r?\n/)
     .filter((l) => l.trim().length > 0)
     .slice(-maxLines)
-  return { exists: true, logPath, lines }
+    .map((l) => redactSensitiveText(l))
+  return { exists: true, logPath: displayLogPath, lines }
 }
 
 const ROUTES = [
@@ -437,7 +541,11 @@ const ROUTES = [
     async run({ ctx, body, options }) {
       const configPath = resolveConfigPath(ctx, options)
       const patch = buildConfigPatch(body)
-      saveConfig(patch, configPath)
+      try {
+        saveConfig(patch, configPath)
+      } catch (err) {
+        return handleConfigMutationError(err)
+      }
       return collectStatus(ctx, options)
     },
   },
@@ -451,14 +559,18 @@ const ROUTES = [
       }
       const op = String(body?.op ?? '').trim()
       const configPath = resolveConfigPath(ctx, options)
-      if (op === 'bind') {
-        bindSessionInConfig(sid, configPath)
-      } else if (op === 'unbind') {
-        unbindSessionInConfig(sid, configPath, { addToExclude: true })
-      } else if (op === 'reset') {
-        clearSessionOverrideInConfig(sid, configPath)
-      } else {
-        return errResult(400, 'bad-op', `不支持的会话操作: ${op || '空'}`)
+      try {
+        if (op === 'bind') {
+          bindSessionInConfig(sid, configPath)
+        } else if (op === 'unbind') {
+          unbindSessionInConfig(sid, configPath, { addToExclude: true })
+        } else if (op === 'reset') {
+          clearSessionOverrideInConfig(sid, configPath)
+        } else {
+          return errResult(400, 'bad-op', `不支持的会话操作: ${op || '空'}`)
+        }
+      } catch (err) {
+        return handleConfigMutationError(err)
       }
       return collectStatus(ctx, options)
     },
@@ -529,33 +641,48 @@ const ROUTES = [
       if (!sid) {
         return errResult(400, 'missing-session-id', '缺少有效的 sessionId')
       }
+      const inFlight = getInFlightSet(options)
+      if (inFlight.has(sid)) {
+        return errResult(409, 'compaction-in-flight', '该会话正在执行压缩，请稍后再试。')
+      }
+      const rate = checkPreviewRateLimit(sid, options)
+      if (!rate.allowed) {
+        return errResult(429, 'rate-limited', '预览请求过于频繁，请稍后再试')
+      }
       const keepRecentTurns = parseOptInt(body?.keepRecentTurns)
       const seqStart = parseOptInt(body?.seqStart)
       const seqEnd = parseOptInt(body?.seqEnd)
       const selectedRanges = parseSelectedRanges(body?.selectedRanges)
       const useLlm = typeof body?.useLlm === 'boolean' ? body.useLlm : undefined
 
-      const { live, events } = await loadReadOnlySessionSnapshot(ctx, rawSid, options)
-      if (events.length === 0) {
-        return errResult(404, 'session-events-not-found', '未读取到该会话的对话记录')
-      }
+      inFlight.add(sid)
+      let res
+      try {
+        const { live, events } = await loadReadOnlySessionSnapshot(ctx, rawSid, options)
+        if (events.length === 0) {
+          return errResult(404, 'session-events-not-found', '未读取到该会话的对话记录')
+        }
 
-      const readOnlySession = live || { id: rawSid, header: { id: rawSid } }
-      const res = await runCompactionForSession(ctx, readOnlySession, {
-        ...options,
-        llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
-        getEvents: async () => events,
-        dryRun: true,
-        manualTrigger: true,
-        ignoreThreshold: true,
-        forceRun: true,
-        maxRunsLimit: 10,
-        keepRecentTurns,
-        useLlm,
-        selectedRanges,
-        seqStart,
-        seqEnd,
-      })
+        const readOnlySession = live || { id: rawSid, header: { id: rawSid } }
+        res = await runCompactionForSession(ctx, readOnlySession, {
+          ...options,
+          inFlightSessions: inFlight,
+          llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
+          getEvents: async () => events,
+          dryRun: true,
+          manualTrigger: true,
+          ignoreThreshold: true,
+          forceRun: true,
+          maxRunsLimit: 10,
+          keepRecentTurns,
+          useLlm,
+          selectedRanges,
+          seqStart,
+          seqEnd,
+        })
+      } finally {
+        inFlight.delete(sid)
+      }
       const previews = Array.isArray(res.previews) ? res.previews : []
       const totalRawChars = previews.reduce((sum, p) => sum + Number(p.rawChars || 0), 0)
       const totalSummaryChars = previews.reduce((sum, p) => sum + Number(p.summaryChars || 0), 0)
@@ -599,14 +726,11 @@ const ROUTES = [
           '该会话已被排除（excludeSessionIds），请先取消排除或绑定后再执行压缩。'
         )
       }
-      if (options?.inFlightSessions?.has?.(sid)) {
+      const inFlight = getInFlightSet(options)
+      if (inFlight.has(sid)) {
         return errResult(409, 'compaction-in-flight', '该会话正在执行压缩，请稍后刷新查看。')
       }
-
-      const acquired = await acquireWritableSession(ctx, rawSid, options)
-      if (!acquired.session) {
-        return errResult(409, 'session-not-writable', acquired.error)
-      }
+      inFlight.add(sid)
 
       const keepRecentTurns = parseOptInt(body?.keepRecentTurns)
       const seqStart = parseOptInt(body?.seqStart)
@@ -615,11 +739,17 @@ const ROUTES = [
       const useLlm = typeof body?.useLlm === 'boolean' ? body.useLlm : undefined
       const force = body?.force !== false
 
-      options?.inFlightSessions?.add?.(sid)
       let res
       try {
+        const acquired = await acquireWritableSession(ctx, rawSid, options)
+        if (!acquired.session) {
+          return errResult(409, 'session-not-writable', acquired.error)
+        }
+
         res = await runCompactionForSession(ctx, acquired.session, {
           ...options,
+          inFlightSessions: inFlight,
+          lockHeldByCaller: true,
           llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
           manualTrigger: true,
           ignoreThreshold: force,
@@ -631,7 +761,7 @@ const ROUTES = [
           seqEnd,
         })
       } finally {
-        options?.inFlightSessions?.delete?.(sid)
+        inFlight.delete(sid)
       }
 
       const inspection = await buildInspectionPayload(ctx, rawSid, options, {
@@ -674,19 +804,23 @@ const ROUTES = [
         return errResult(400, 'invalid-workdir', '工作区目录路径无效')
       }
       const op = String(body?.op ?? '').trim()
-      const configPath = resolveConfigPath(ctx, options)
-      const current = loadConfig(configPath)
-      const normCmp = normalizeDirForCompare(normDir)
-      if (op === 'add') {
-        const exists = current.workdirs.some((d) => normalizeDirForCompare(d) === normCmp)
-        if (!exists) {
-          saveConfig({ workdirs: [...current.workdirs, normDir] }, configPath)
-        }
-      } else if (op === 'remove') {
-        const next = current.workdirs.filter((d) => normalizeDirForCompare(d) !== normCmp)
-        saveConfig({ workdirs: next }, configPath)
-      } else {
+      if (op !== 'add' && op !== 'remove') {
         return errResult(400, 'bad-op', `不支持的目录操作: ${op || '空'}`)
+      }
+      const configPath = resolveConfigPath(ctx, options)
+      const normCmp = normalizeDirForCompare(normDir)
+      try {
+        saveConfig((current) => {
+          if (op === 'add') {
+            const exists = current.workdirs.some((d) => normalizeDirForCompare(d) === normCmp)
+            return exists ? {} : { workdirs: [...current.workdirs, normDir] }
+          }
+          return {
+            workdirs: current.workdirs.filter((d) => normalizeDirForCompare(d) !== normCmp),
+          }
+        }, configPath)
+      } catch (err) {
+        return handleConfigMutationError(err)
       }
       return collectStatus(ctx, options)
     },
@@ -695,8 +829,9 @@ const ROUTES = [
     method: 'GET',
     pattern: /^\/logs$/,
     async run({ ctx, options }) {
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
       const logPath = path.join(resolveStateDir(ctx, options), 'debug.log')
-      return readLogTail(logPath)
+      return readLogTail(logPath, 64 * 1024, 80, dshHome)
     },
   },
   {
@@ -706,11 +841,12 @@ const ROUTES = [
       if (body?.confirm !== true) {
         return errResult(409, 'confirm-required', '清空调试日志需要 confirm: true 确认')
       }
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
       const logPath = path.join(resolveStateDir(ctx, options), 'debug.log')
       if (fs.existsSync(logPath)) {
         fs.writeFileSync(logPath, '', 'utf8')
       }
-      return { cleared: true, logPath }
+      return { cleared: true, logPath: maskDisplayPath(logPath, dshHome) }
     },
   },
   {
@@ -740,8 +876,20 @@ async function dispatch(req, res, ctx, options = {}) {
     return send(res, 404, { ok: false, code: 'not-found', error: '没有这个接口' })
   }
 
+  const csrfCheck = validateCsrfHeaders(req)
+  if (!csrfCheck.ok) {
+    return send(res, 403, csrfCheck)
+  }
+
   let body = {}
   if (method === 'POST') {
+    if (!hasJsonContentType(req)) {
+      return send(res, 415, {
+        ok: false,
+        code: 'unsupported-media-type',
+        error: 'Content-Type 必须为 application/json',
+      })
+    }
     try {
       body = await readJson(req)
     } catch (err) {
@@ -783,30 +931,35 @@ function makeGuarded(ctx) {
           error: 'connection service unavailable',
         })
       }
-      if (typeof conn.requestRejection === 'function') {
-        let rejection
-        try {
-          rejection = conn.requestRejection(req)
-        } catch {
-          return send(res, 503, {
-            ok: false,
-            code: 'trust-check-failed',
-            error: 'trust check failed',
-          })
-        }
-        if (rejection) {
-          const code =
-            typeof rejection === 'number'
-              ? rejection
-              : Number(rejection?.status) >= 400
-                ? Number(rejection.status)
-                : 403
-          return send(res, code, {
-            ok: false,
-            code: code === 401 ? 'unauthenticated' : 'rejected',
-            error: code === 401 ? 'unauthorized' : 'forbidden',
-          })
-        }
+      if (typeof conn.requestRejection !== 'function') {
+        return send(res, 503, {
+          ok: false,
+          code: 'trust-check-unavailable',
+          error: 'host requestRejection unavailable',
+        })
+      }
+      let rejection
+      try {
+        rejection = conn.requestRejection(req)
+      } catch {
+        return send(res, 503, {
+          ok: false,
+          code: 'trust-check-failed',
+          error: 'trust check failed',
+        })
+      }
+      if (rejection) {
+        const code =
+          typeof rejection === 'number'
+            ? rejection
+            : Number(rejection?.status) >= 400
+              ? Number(rejection.status)
+              : 403
+        return send(res, code, {
+          ok: false,
+          code: code === 401 ? 'unauthenticated' : 'rejected',
+          error: code === 401 ? 'unauthorized' : 'forbidden',
+        })
       }
       try {
         await handler(req, res)
@@ -820,7 +973,12 @@ function makeGuarded(ctx) {
 }
 
 export function createHandler(ctx, options = {}) {
-  return makeGuarded(ctx)((req, res) => dispatch(req, res, ctx, options))
+  const effectiveOptions = {
+    ...options,
+    inFlightSessions: getInFlightSet(options),
+    previewBuckets: options?.previewBuckets instanceof Map ? options.previewBuckets : new Map(),
+  }
+  return makeGuarded(ctx)((req, res) => dispatch(req, res, ctx, effectiveOptions))
 }
 
 export function registerWebApi(ctx, options = {}) {

@@ -1,64 +1,64 @@
-import fs from 'node:fs'
 import path from 'node:path'
-import zlib from 'node:zlib'
 import {
-  TARGET_MODES,
   bindSessionInConfig,
   discoverCompanionSessions,
   isPathInside,
   loadConfig,
   matchTargetSession,
-  normalizeConfig,
   normalizeDirForCompare,
   normalizeDirPath,
   normalizeSid,
   resolveConfigPath,
-  resolveDebugLogPath,
   resolveDshHome,
   resolveSummaryConfigPriority,
   saveConfig,
   unbindSessionInConfig,
 } from './core/config.mjs'
-import { createHostLlmSummarizer } from './core/llm-summarizer.mjs'
 import { createNativePanel } from './core/native-panel.mjs'
+import { planCompaction, recallRawEvents } from './core/planner.mjs'
 import {
-  buildSummaryDetailed,
-  buildTombstoneEvent,
-  planCompaction,
-  recallRawEvents,
-  selectRunsForRange,
-} from './core/planner.mjs'
+  expandSeqRanges,
+  getInFlightSet,
+  hasActiveHostCompaction,
+  isRunStillOnSurface,
+  logWarn,
+  readSessionFileEvents,
+  resolveSessionCwd,
+  resolveSessionEvents,
+  resolveSessionId,
+  runCompactionForSession,
+} from './core/runtime.mjs'
 import { runSelfCheck } from './core/self-check.mjs'
-import { decompressZstdBufferResilient, scanCompleteZstdFrames } from './core/zstd.mjs'
+import {
+  decompressZstdBufferDetailed,
+  decompressZstdBufferResilient,
+  scanCompleteZstdFrames,
+} from './core/zstd.mjs'
 import { registerWebApi } from './web-api.mjs'
 
-export { decompressZstdBufferResilient, runSelfCheck, scanCompleteZstdFrames }
+export {
+  decompressZstdBufferDetailed,
+  decompressZstdBufferResilient,
+  expandSeqRanges,
+  hasActiveHostCompaction,
+  isRunStillOnSurface,
+  readSessionFileEvents,
+  resolveSessionEvents,
+  runCompactionForSession,
+  runSelfCheck,
+  scanCompleteZstdFrames,
+}
 
 export const name = 'dsh-companion-compact'
 
-const MAX_DEBUG_LOG_BYTES = 2 * 1024 * 1024
-const MAX_NOISE_RUNS_PER_TURN = 45
 const MANUAL_COMPACT_TTL_MS = 5 * 60 * 1000
-
-function createLogger(debugLogPath) {
-  return (msg) => {
-    if (!debugLogPath) return
-    try {
-      fs.mkdirSync(path.dirname(debugLogPath), { recursive: true })
-      try {
-        const st = fs.statSync(debugLogPath)
-        if (st.size >= MAX_DEBUG_LOG_BYTES) {
-          fs.renameSync(debugLogPath, `${debugLogPath}.1`)
-        }
-      } catch {
-        // 日志文件尚不存在时不需轮转
-      }
-      fs.appendFileSync(debugLogPath, `${new Date().toISOString()} ${msg}\n`)
-    } catch {
-      // 日志写入失败不影响主流程
-    }
-  }
-}
+const RESTRICTED_TOOL_CONFIG_KEYS = Object.freeze([
+  'targetMode',
+  'summaryPrompt',
+  'summarizationProvider',
+  'summarizationModel',
+  'ignoreSourceKinds',
+])
 
 export const COMPANION_COMPACT_CONFIG_SCHEMA = Object.freeze({
   type: 'object',
@@ -91,11 +91,6 @@ export const COMPANION_COMPACT_CONFIG_SCHEMA = Object.freeze({
       type: 'string',
       description: '可选：工作区目录路径（留空时自动取当前对话目录）。',
     },
-    targetMode: {
-      type: 'string',
-      enum: TARGET_MODES,
-      description: '匹配模式：auto（自动识别养鱼插件+绑定）/ manual（仅手动绑定）/ all（全部会话）。',
-    },
     autoDetectPlugins: {
       type: 'boolean',
       description: '是否自动识别 dsh-fish / dsh-dafeiyu-life / bili-whale / dsh-perch 主会话（默认 true）。',
@@ -125,23 +120,10 @@ export const COMPANION_COMPACT_CONFIG_SCHEMA = Object.freeze({
       type: 'string',
       description: '可选：对用户（主人）的称呼，如「主人」「老大」。',
     },
-    summaryPrompt: {
-      type: 'string',
-      description:
-        '自定义摘要提示词（仅在 useLlm: true 模型模式下生效，优先级高于内置默认风格；useLlm: false 本地规则模式不读取此项，请改调 maxSummaryChars）。',
-    },
     useLlm: {
       type: 'boolean',
       description:
         '摘要路径总控开关：是否启用原生模型生成摘要（默认 true；设为 false 时直接走本地规则，summaryPrompt 与模型路由项不生效，本地摘要信息量改由 maxSummaryChars 控制）。',
-    },
-    summarizationProvider: {
-      type: 'string',
-      description: '可选（仅 useLlm: true 生效）：指定摘要专用 provider（优先级高于当前会话模型，留空则自动复用会话模型）。',
-    },
-    summarizationModel: {
-      type: 'string',
-      description: '可选（仅 useLlm: true 生效）：指定摘要专用 model（优先级高于当前会话模型，留空则自动复用会话模型）。',
     },
     maxRunsPerTurn: {
       type: 'integer',
@@ -166,12 +148,6 @@ export const COMPANION_COMPACT_CONFIG_SCHEMA = Object.freeze({
     rollupMaxSummaryChars: {
       type: 'integer',
       description: '单条阶段记忆总览的最大字数（默认 1400，范围 300 到 4000）。',
-    },
-    ignoreSourceKinds: {
-      type: 'array',
-      items: { type: 'string' },
-      description:
-        '可选：额外忽略的唤醒来源列表（过滤优先级最高，优先于 bridge: true 默认放行与内置规则；支持 kind 精确/末尾 * 通配及 rpc:前缀*，禁止 user）。',
     },
     debug: {
       type: 'boolean',
@@ -332,140 +308,6 @@ export const COMPANION_COMPACT_OUTPUT_SCHEMA = Object.freeze({
   },
 })
 
-function expandSeqRanges(raw) {
-  if (!Array.isArray(raw)) return undefined
-  const expanded = []
-  for (const item of raw) {
-    if (typeof item === 'number') {
-      expanded.push(item)
-    } else if (Array.isArray(item) && item.length === 2) {
-      const [start, end] = item
-      if (typeof start === 'number' && typeof end === 'number' && end >= start) {
-        for (let s = start; s <= end; s += 1) {
-          expanded.push(s)
-        }
-      }
-    }
-  }
-  return expanded
-}
-
-export function readSessionFileEvents(sessionId, dshHome) {
-  try {
-    if (!sessionId || !dshHome) return null
-    const sid = normalizeSid(sessionId)
-    if (!/^[0-9a-zA-Z-]+$/.test(sid)) return null
-    if (typeof zlib.zstdDecompressSync !== 'function') return null
-
-    const sessionsRoot = path.join(dshHome, 'sessions')
-    if (!fs.existsSync(sessionsRoot)) return null
-
-    const candidateFiles = [
-      path.join(sessionsRoot, `session-${sid}`, 'session.v4.jsonl.zstd'),
-      path.join(sessionsRoot, sid, 'session.v4.jsonl.zstd'),
-    ]
-    const entries = fs.readdirSync(sessionsRoot, { withFileTypes: true })
-    for (const entry of entries) {
-      if (!entry.isDirectory() && !entry.isSymbolicLink?.()) continue
-      candidateFiles.push(path.join(sessionsRoot, entry.name, `session-${sid}`, 'session.v4.jsonl.zstd'))
-      candidateFiles.push(path.join(sessionsRoot, entry.name, sid, 'session.v4.jsonl.zstd'))
-    }
-
-    let targetFile = null
-    for (const candidate of candidateFiles) {
-      if (fs.existsSync(candidate)) {
-        targetFile = candidate
-        break
-      }
-    }
-    if (!targetFile) return null
-
-    const buf = fs.readFileSync(targetFile)
-    const text = decompressZstdBufferResilient(buf)
-    if (!text) return null
-    const events = []
-    for (const line of text.split('\n')) {
-      if (!line.trim()) continue
-      try {
-        const parsed = JSON.parse(line)
-        if (parsed && parsed.type !== 'session') {
-          if (parsed.sourceEventSeqs !== undefined) {
-            parsed.sourceEventSeqs = expandSeqRanges(parsed.sourceEventSeqs)
-          }
-          events.push(parsed)
-        }
-      } catch {
-        // 跳过坏行
-      }
-    }
-    return events.length ? events : null
-  } catch {
-    return null
-  }
-}
-
-function resolveSessionId(session, event) {
-  return session?.header?.id ?? session?.id ?? session?.sessionId ?? event?.sessionId ?? null
-}
-
-function resolveSessionCwd(session) {
-  const cwd = session?.header?.cwd ?? session?.cwd ?? ''
-  return typeof cwd === 'string' ? cwd.trim() : ''
-}
-
-export async function resolveSessionEvents(ctx, session, sessionId, customGetEvents, dshHome) {
-  if (typeof customGetEvents === 'function') {
-    return await customGetEvents(session, sessionId)
-  }
-
-  // 优先读取 DSH 0.2 原生 snapshotEvents（返回只读冻结快照，只做浅数组拷贝不修改原对象）
-  if (typeof session?.snapshotEvents === 'function') {
-    try {
-      const snap = session.snapshotEvents()
-      if (Array.isArray(snap) && snap.length > 0) {
-        return [...snap]
-      }
-    } catch {
-      // 回落到其余读取路径
-    }
-  }
-
-  if (Array.isArray(session?.log) && session.log.length > 0) {
-    const firstSeq = session.log[0]?.seq
-    if (firstSeq === 0) {
-      return [...session.log]
-    }
-    if (typeof firstSeq === 'number' && firstSeq > 0) {
-      const diskEvents = readSessionFileEvents(sessionId, dshHome)
-      if (Array.isArray(diskEvents) && diskEvents.length > 0) {
-        const prefix = diskEvents.filter((e) => typeof e?.seq === 'number' && e.seq < firstSeq)
-        return [...prefix, ...session.log]
-      }
-    }
-    return [...session.log]
-  }
-
-  if (typeof session?.getEvents === 'function') {
-    return await session.getEvents()
-  }
-  if (typeof session?.listEvents === 'function') {
-    return await session.listEvents()
-  }
-  if (Array.isArray(session?.events)) {
-    return session.events
-  }
-  if (typeof ctx?.sessions?.getEvents === 'function') {
-    return await ctx.sessions.getEvents(sessionId)
-  }
-
-  const fromFile = readSessionFileEvents(sessionId, dshHome)
-  if (Array.isArray(fromFile) && fromFile.length > 0) {
-    return fromFile
-  }
-
-  return null
-}
-
 export function createConfigToolDefinition({
   ctx = null,
   configPath = undefined,
@@ -538,13 +380,21 @@ export function createConfigToolDefinition({
       }
 
       if (action === 'on') {
-        const config = saveConfig({ enabled: true }, effConfigPath)
-        return { ok: true, action: 'on', config }
+        try {
+          const config = saveConfig({ enabled: true }, effConfigPath)
+          return { ok: true, action: 'on', config }
+        } catch (err) {
+          return { ok: false, action: 'on', error: err?.message ?? String(err) }
+        }
       }
 
       if (action === 'off') {
-        const config = saveConfig({ enabled: false }, effConfigPath)
-        return { ok: true, action: 'off', config }
+        try {
+          const config = saveConfig({ enabled: false }, effConfigPath)
+          return { ok: true, action: 'off', config }
+        } catch (err) {
+          return { ok: false, action: 'off', error: err?.message ?? String(err) }
+        }
       }
 
       if (action === 'bind') {
@@ -563,13 +413,17 @@ export function createConfigToolDefinition({
             error: '工具调用仅允许操作当前对话会话；跨会话管理请前往网页设置页操作。',
           }
         }
-        const config = bindSessionInConfig(normCallerSid, effConfigPath)
-        return {
-          ok: true,
-          action: 'bind',
-          currentSessionId: normCallerSid,
-          matched: true,
-          config,
+        try {
+          const config = bindSessionInConfig(normCallerSid, effConfigPath)
+          return {
+            ok: true,
+            action: 'bind',
+            currentSessionId: normCallerSid,
+            matched: true,
+            config,
+          }
+        } catch (err) {
+          return { ok: false, action: 'bind', error: err?.message ?? String(err) }
         }
       }
 
@@ -589,13 +443,17 @@ export function createConfigToolDefinition({
             error: '工具调用仅允许操作当前对话会话；跨会话管理请前往网页设置页操作。',
           }
         }
-        const config = unbindSessionInConfig(normCallerSid, effConfigPath, { addToExclude: true })
-        return {
-          ok: true,
-          action: 'unbind',
-          currentSessionId: normCallerSid,
-          matched: false,
-          config,
+        try {
+          const config = unbindSessionInConfig(normCallerSid, effConfigPath, { addToExclude: true })
+          return {
+            ok: true,
+            action: 'unbind',
+            currentSessionId: normCallerSid,
+            matched: false,
+            config,
+          }
+        } catch (err) {
+          return { ok: false, action: 'unbind', error: err?.message ?? String(err) }
         }
       }
 
@@ -619,13 +477,18 @@ export function createConfigToolDefinition({
             error: '工具调用仅允许操作当前会话所属的工作区目录；其他目录请前往网页设置页管理。',
           }
         }
-        const cur = loadConfig(effConfigPath)
-        const targetCmp = normalizeDirForCompare(normCallerDir)
-        const workdirs = cur.workdirs.some((d) => normalizeDirForCompare(d) === targetCmp)
-          ? cur.workdirs
-          : [...cur.workdirs, normCallerDir]
-        const config = saveConfig({ workdirs }, effConfigPath)
-        return { ok: true, action: 'bind_workdir', currentWorkdir: normCallerDir, config }
+        try {
+          const targetCmp = normalizeDirForCompare(normCallerDir)
+          const config = saveConfig((cur) => {
+            const workdirs = cur.workdirs.some((d) => normalizeDirForCompare(d) === targetCmp)
+              ? cur.workdirs
+              : [...cur.workdirs, normCallerDir]
+            return { workdirs }
+          }, effConfigPath)
+          return { ok: true, action: 'bind_workdir', currentWorkdir: normCallerDir, config }
+        } catch (err) {
+          return { ok: false, action: 'bind_workdir', error: err?.message ?? String(err) }
+        }
       }
 
       if (action === 'unbind_workdir') {
@@ -648,16 +511,28 @@ export function createConfigToolDefinition({
             error: '工具调用仅允许操作当前会话所属的工作区目录；其他目录请前往网页设置页管理。',
           }
         }
-        const cur = loadConfig(effConfigPath)
-        const targetCmp = normalizeDirForCompare(normCallerDir)
-        const workdirs = cur.workdirs.filter((d) => normalizeDirForCompare(d) !== targetCmp)
-        const config = saveConfig({ workdirs }, effConfigPath)
-        return { ok: true, action: 'unbind_workdir', currentWorkdir: normCallerDir, config }
+        try {
+          const targetCmp = normalizeDirForCompare(normCallerDir)
+          const config = saveConfig((cur) => {
+            const workdirs = cur.workdirs.filter((d) => normalizeDirForCompare(d) !== targetCmp)
+            return { workdirs }
+          }, effConfigPath)
+          return { ok: true, action: 'unbind_workdir', currentWorkdir: normCallerDir, config }
+        } catch (err) {
+          return { ok: false, action: 'unbind_workdir', error: err?.message ?? String(err) }
+        }
       }
 
       if (action === 'set') {
+        const blockedKeys = RESTRICTED_TOOL_CONFIG_KEYS.filter((k) => args?.[k] !== undefined)
+        if (blockedKeys.length > 0) {
+          return {
+            ok: false,
+            action: 'set',
+            error: `安全限制：模型工具禁止修改高敏感路由或提示词配置（${blockedKeys.join(' / ')}），请在 DSH 网页设置面板中修改。`,
+          }
+        }
         const patch = {}
-        if (args.targetMode !== undefined) patch.targetMode = args.targetMode
         if (args.autoDetectPlugins !== undefined) patch.autoDetectPlugins = args.autoDetectPlugins
         if (args.autoCompact !== undefined) patch.autoCompact = args.autoCompact
         if (args.thresholdChars !== undefined) patch.thresholdChars = args.thresholdChars
@@ -665,14 +540,7 @@ export function createConfigToolDefinition({
         if (args.maxSummaryChars !== undefined) patch.maxSummaryChars = args.maxSummaryChars
         if (args.assistantName !== undefined) patch.assistantName = args.assistantName
         if (args.userName !== undefined) patch.userName = args.userName
-        if (args.summaryPrompt !== undefined) patch.summaryPrompt = args.summaryPrompt
         if (args.useLlm !== undefined) patch.useLlm = args.useLlm
-        if (args.summarizationProvider !== undefined) {
-          patch.summarizationProvider = args.summarizationProvider
-        }
-        if (args.summarizationModel !== undefined) {
-          patch.summarizationModel = args.summarizationModel
-        }
         if (args.maxRunsPerTurn !== undefined) patch.maxRunsPerTurn = args.maxRunsPerTurn
         if (args.rollupEnabled !== undefined) patch.rollupEnabled = args.rollupEnabled
         if (args.rollupMinTombstones !== undefined) {
@@ -685,27 +553,21 @@ export function createConfigToolDefinition({
         if (args.rollupMaxSummaryChars !== undefined) {
           patch.rollupMaxSummaryChars = args.rollupMaxSummaryChars
         }
-        if (args.ignoreSourceKinds !== undefined) patch.ignoreSourceKinds = args.ignoreSourceKinds
         if (args.debug !== undefined) patch.debug = args.debug
 
-        const config = saveConfig(patch, effConfigPath)
-        const summaryPriority = resolveSummaryConfigPriority(config)
-        const warnings = [...summaryPriority.warnings]
-        if (
-          args.summaryPrompt !== undefined &&
-          !config.useLlm &&
-          !warnings.some((w) => w.includes('summaryPrompt'))
-        ) {
-          warnings.push(
-            '本次修改了 summaryPrompt，但当前 useLlm=false（仅本地规则模式），该提示词暂不会生效；请改调 maxSummaryChars 或开启 useLlm=true。'
-          )
-        }
-        return {
-          ok: true,
-          action: 'set',
-          config,
-          summaryPriority,
-          ...(warnings.length > 0 ? { warnings } : {}),
+        try {
+          const config = saveConfig(patch, effConfigPath)
+          const summaryPriority = resolveSummaryConfigPriority(config)
+          const warnings = [...summaryPriority.warnings]
+          return {
+            ok: true,
+            action: 'set',
+            config,
+            summaryPriority,
+            ...(warnings.length > 0 ? { warnings } : {}),
+          }
+        } catch (err) {
+          return { ok: false, action: 'set', error: err?.message ?? String(err) }
         }
       }
 
@@ -857,410 +719,16 @@ export function createConfigToolDefinition({
 
       return {
         ok: false,
-        error: `不支持的 action: ${String(action)}，请使用 status / on / off / bind / unbind / bind_workdir / unbind_workdir / set / compact_now。`,
+        error: `不支持的 action: ${String(action || '空')}（可选：${COMPANION_COMPACT_CONFIG_SCHEMA.properties.action.enum.join(' / ')}）。`,
       }
     },
-  }
-}
-
-function isRunStillOnSurface(session, run) {
-  const nodes = session?.surface?.nodes
-  if (!Array.isArray(nodes)) return true
-  const expected =
-    Array.isArray(run.surfaceNodes) && run.surfaceNodes.length > 0
-      ? run.surfaceNodes
-      : run.sourceEventSeqs
-  const startIdx = nodes.indexOf(run.startSeq)
-  const endIdx = nodes.indexOf(run.endSeq)
-  if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) {
-    return false
-  }
-  const slice = nodes.slice(startIdx, endIdx + 1)
-  if (slice.length !== expected.length) {
-    return false
-  }
-  for (let i = 0; i < slice.length; i += 1) {
-    if (slice[i] !== expected[i]) {
-      return false
-    }
-  }
-  return true
-}
-
-async function appendTombstoneToSession(ctx, session, sessionId, tombstone, customAppendEvent) {
-  if (typeof customAppendEvent === 'function') {
-    await customAppendEvent(session, tombstone, sessionId)
-    return { appended: true }
-  }
-  if (typeof session?.appendEvent === 'function') {
-    await session.appendEvent(tombstone)
-    return { appended: true }
-  }
-  if (typeof session?.append === 'function') {
-    // 兼容 DSH 0.2.x 原生三参签名 session.append('user/message', data, opts) 与单参 mock
-    if (session.append.length >= 2) {
-      await session.append(
-        tombstone.type,
-        {
-          id: tombstone.id,
-          role: 'user',
-          content: tombstone.content,
-          source: tombstone.source,
-        },
-        { surfaceOp: tombstone.surfaceOp, sourceEventSeqs: tombstone.sourceEventSeqs }
-      )
-    } else {
-      await session.append(tombstone)
-    }
-    return { appended: true }
-  }
-  if (typeof session?.controller?.appendEvent === 'function') {
-    await session.controller.appendEvent(tombstone)
-    return { appended: true }
-  }
-  if (typeof ctx?.sessions?.appendEvent === 'function') {
-    await ctx.sessions.appendEvent(sessionId, tombstone)
-    return { appended: true }
-  }
-  return {
-    appended: false,
-    reason: 'host_append_api_unavailable',
-  }
-}
-
-function logWarn(ctx, message) {
-  if (typeof ctx?.logger?.warn === 'function') {
-    ctx.logger.warn(message)
-  } else {
-    console.warn(`[${name}] ${message}`)
-  }
-}
-
-export function hasActiveHostCompaction(events = []) {
-  if (!Array.isArray(events)) return false
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const t = events[i]?.type
-    if (t === 'compaction/start') return true
-    if (t === 'compaction/end') return false
-  }
-  return false
-}
-
-export async function runCompactionForSession(ctx, session, options = {}) {
-  const dshHome = resolveDshHome(ctx, options.dshHome)
-  const configPath = resolveConfigPath(ctx, { configPath: options.configPath, dshHome })
-  const config = loadConfig(configPath)
-  const effectiveConfig = normalizeConfig({
-    ...config,
-    ...(Number.isFinite(options.keepRecentTurns)
-      ? { keepRecentTurns: Math.max(0, Math.floor(options.keepRecentTurns)) }
-      : {}),
-    ...(typeof options.useLlm === 'boolean' ? { useLlm: options.useLlm } : {}),
-  })
-  const dbg = createLogger(
-    resolveDebugLogPath(ctx, effectiveConfig, { ...options, configPath, dshHome })
-  )
-
-  if (!effectiveConfig.enabled && !options.forceRun) {
-    return { executed: false, reason: 'disabled', tombstones: [] }
-  }
-
-  const sessionId = resolveSessionId(session)
-  const cwd = resolveSessionCwd(session)
-  const normSid = normalizeSid(sessionId)
-  if (!normSid) {
-    return {
-      executed: false,
-      reason: 'not_target_session',
-      matchReason: 'missing_session_id',
-      tombstones: [],
-    }
-  }
-
-  let matchReason = 'forced'
-  if (!options.forceTargetMatch) {
-    if (options.manualTrigger) {
-      if (effectiveConfig.excludeSessionIds.includes(normSid)) {
-        dbg(`手动触发被拒：会话 ${normSid} 处于排除列表`)
-        return { executed: false, reason: 'not_target_session', matchReason: 'excluded', tombstones: [] }
-      }
-      if (
-        !effectiveConfig.sessionIds.includes(normSid) &&
-        cwd &&
-        isPathInside(cwd, path.join(dshHome, 'fishbowl-town'))
-      ) {
-        dbg(`手动触发跳过：会话 ${normSid} 为鱼缸小镇临时会话`)
-        return {
-          executed: false,
-          reason: 'not_target_session',
-          matchReason: 'ephemeral_town_session',
-          tombstones: [],
-        }
-      }
-      matchReason = 'manual_trigger'
-    } else {
-      const match = matchTargetSession(
-        { sessionId, cwd },
-        effectiveConfig,
-        {
-          ctx,
-          dshHome,
-          fishHomeDir: options.fishHomeDir,
-          perchHomeDir: options.perchHomeDir,
-          homeJsonPath: options.homeJsonPath,
-          lockJsonPath: options.lockJsonPath,
-        }
-      )
-      matchReason = match.reason
-      if (!match.matched) {
-        dbg(`跳过非目标会话 ${normSid} reason=${match.reason}`)
-        return { executed: false, reason: 'not_target_session', matchReason: match.reason, tombstones: [] }
-      }
-    }
-  }
-
-  const events = await resolveSessionEvents(ctx, session, sessionId, options.getEvents, dshHome)
-  dbg(`会话 ${normSid} 读到事件 ${Array.isArray(events) ? events.length : 'null'} 条`)
-  if (!Array.isArray(events) || events.length === 0) {
-    return { executed: false, reason: 'no_events', tombstones: [] }
-  }
-
-  if (!options.dryRun && hasActiveHostCompaction(events)) {
-    dbg(`跳过会话 ${normSid}：检测到宿主原生压缩正在进行（compaction/start 未闭合）`)
-    return { executed: false, reason: 'host_compaction_active', tombstones: [] }
-  }
-
-  const plan = planCompaction(events, effectiveConfig, {
-    ignoreThreshold: Boolean(options.ignoreThreshold),
-    ignoreDisabled: Boolean(options.forceRun),
-  })
-  dbg(
-    `计划: shouldCompact=${plan.shouldCompact} reason=${plan.reason} activeChars=${plan.activeChars ?? '-'} runs=${plan.runs?.length ?? 0} match=${matchReason}`
-  )
-  if (!plan.shouldCompact) {
-    return { executed: false, reason: plan.reason, plan, tombstones: [] }
-  }
-
-  const hasSelectionFilter =
-    options.selectedRanges !== undefined ||
-    Number.isFinite(options.seqStart) ||
-    Number.isFinite(options.seqEnd)
-  const selectedRuns = hasSelectionFilter
-    ? selectRunsForRange(
-        plan.runs,
-        {
-          selectedRanges: options.selectedRanges,
-          seqStart: options.seqStart,
-          seqEnd: options.seqEnd,
-        },
-        effectiveConfig
-      )
-    : plan.runs
-
-  if (hasSelectionFilter && selectedRuns.length === 0) {
-    return {
-      executed: false,
-      reason: 'selection_stale_or_empty',
-      plan,
-      tombstones: [],
-    }
-  }
-
-  const llm = options.llm ?? ctx?.llm ?? null
-  let effectiveSummarizer = null
-  if (typeof options.summarizer === 'function') {
-    effectiveSummarizer = options.summarizer
-  } else if (effectiveConfig.useLlm && llm) {
-    effectiveSummarizer = createHostLlmSummarizer({
-      llm,
-      session,
-      events,
-      config: effectiveConfig,
-      sessionId,
-      log: (msg) => dbg(msg),
-    })
-  }
-
-  const tombstones = []
-  const maxContentRuns = hasSelectionFilter
-    ? Number.isFinite(options.maxRunsLimit)
-      ? options.maxRunsLimit
-      : 20
-    : Number.isFinite(options.maxRunsPerTurn)
-      ? options.maxRunsPerTurn
-      : effectiveConfig.maxRunsPerTurn
-  const maxNoiseRuns = hasSelectionFilter
-    ? Math.max(MAX_NOISE_RUNS_PER_TURN, maxContentRuns)
-    : MAX_NOISE_RUNS_PER_TURN
-  const noiseRuns = selectedRuns
-    .filter((r) => r.kind === 'scrub' || r.kind === 'coalesce' || r.isNoiseOnly === true)
-    .slice(0, maxNoiseRuns)
-  const contentRuns = selectedRuns
-    .filter(
-      (r) =>
-        r.kind !== 'scrub' && r.kind !== 'coalesce' && r.kind !== 'rollup' && r.isNoiseOnly !== true
-    )
-    .slice(0, maxContentRuns)
-  const rollupRuns = selectedRuns
-    .filter((r) => r.kind === 'rollup')
-    .slice(0, hasSelectionFilter ? maxContentRuns : 1)
-  const runsToDo = [...noiseRuns, ...contentRuns, ...rollupRuns]
-  dbg(
-    `本轮处理 ${runsToDo.length}/${selectedRuns.length} 段（噪音/快照清理=${noiseRuns.length}, 对话摘要=${contentRuns.length}, 二级合拢=${rollupRuns.length}）`
-  )
-
-  if (options.dryRun) {
-    const previews = []
-    for (const run of runsToDo) {
-      let summaryResult
-      if (
-        (run.kind === 'coalesce' || run.kind === 'scrub') &&
-        typeof run.preservedSummaryText === 'string' &&
-        run.preservedSummaryText.trim().length > 0
-      ) {
-        summaryResult = {
-          text: run.preservedSummaryText.trim(),
-          summarizer: run.kind,
-          ...(run.origin ? { origin: run.origin } : {}),
-          ...(run.model ? { model: run.model } : {}),
-          ...(run.fallbackReason ? { fallbackReason: run.fallbackReason } : {}),
-        }
-      } else {
-        summaryResult = await buildSummaryDetailed(run, effectiveConfig, effectiveSummarizer)
-      }
-      previews.push({
-        startSeq: run.startSeq,
-        endSeq: run.endSeq,
-        kind: run.kind,
-        rawChars: run.rawChars,
-        summaryChars: summaryResult.text.length,
-        savedChars: Math.max(0, run.rawChars - summaryResult.text.length),
-        summarizer: summaryResult.summarizer || 'local',
-        origin: summaryResult.origin || 'local',
-        ...(summaryResult.model ? { model: summaryResult.model } : {}),
-        ...(summaryResult.fallbackReason ? { fallbackReason: summaryResult.fallbackReason } : {}),
-        wouldSkipNotShorter:
-          !(run.kind === 'coalesce' || run.kind === 'scrub') &&
-          summaryResult.text.length >= run.rawChars,
-        text: summaryResult.text,
-      })
-    }
-    return {
-      executed: false,
-      dryRun: true,
-      reason: 'dry_run',
-      plan,
-      previews,
-      tombstones: [],
-    }
-  }
-
-  for (const [i, run] of runsToDo.entries()) {
-    dbg(`第 ${i + 1}/${runsToDo.length} 段开始 seq ${run.startSeq}-${run.endSeq} (${run.kind})`)
-    let summaryResult
-    if (
-      (run.kind === 'coalesce' || run.kind === 'scrub') &&
-      typeof run.preservedSummaryText === 'string' &&
-      run.preservedSummaryText.trim().length > 0
-    ) {
-      summaryResult = {
-        text: run.preservedSummaryText.trim(),
-        summarizer: run.kind,
-        ...(run.origin ? { origin: run.origin } : {}),
-        ...(run.model ? { model: run.model } : {}),
-        ...(run.fallbackReason ? { fallbackReason: run.fallbackReason } : {}),
-      }
-    } else {
-      summaryResult = await buildSummaryDetailed(run, effectiveConfig, effectiveSummarizer)
-      if (summaryResult.text.length >= run.rawChars) {
-        dbg(
-          `跳过 seq ${run.startSeq}-${run.endSeq}：摘要(${summaryResult.text.length}字)未短于原文(${run.rawChars}字)`
-        )
-        continue
-      }
-    }
-
-    const tombstone = buildTombstoneEvent(run, summaryResult.text, {
-      summarizer: summaryResult.summarizer,
-      origin: summaryResult.origin,
-      model: summaryResult.model,
-      fallbackReason: summaryResult.fallbackReason,
-    })
-
-    let liveEvents = null
-    try {
-      if (typeof session?.snapshotEvents === 'function') {
-        liveEvents = session.snapshotEvents()
-      } else if (Array.isArray(session?.log)) {
-        liveEvents = session.log
-      }
-    } catch {
-      liveEvents = null
-    }
-    if (Array.isArray(liveEvents) && hasActiveHostCompaction(liveEvents)) {
-      dbg(`中止后续写入：异步摘要期间宿主启动了原生压缩（compaction/start）`)
-      return {
-        executed: tombstones.length > 0,
-        reason: tombstones.length > 0 ? 'compacted_partial' : 'host_compaction_active',
-        plan,
-        tombstones,
-      }
-    }
-
-    if (!isRunStillOnSurface(session, run)) {
-      dbg(`跳过 seq ${run.startSeq}-${run.endSeq}：异步摘要期间 surface 已发生变化`)
-      continue
-    }
-
-    let res
-    try {
-      res = await appendTombstoneToSession(ctx, session, sessionId, tombstone, options.appendEvent)
-    } catch (err) {
-      dbg(`写入 seq ${run.startSeq}-${run.endSeq} 冲突跳过: ${err?.message ?? String(err)}`)
-      continue
-    }
-
-    dbg(
-      `写入结果: appended=${res.appended} reason=${res.reason ?? '-'} 摘要器=${summaryResult.summarizer} 长度=${summaryResult.text.length}`
-    )
-    if (!res.appended) {
-      logWarn(
-        ctx,
-        '宿主未暴露会话事件写入接口（appendEvent），已优雅降级跳过写入，不影响主对话。'
-      )
-      return {
-        executed: tombstones.length > 0,
-        reason: res.reason,
-        plan,
-        tombstones,
-      }
-    }
-
-    tombstones.push(tombstone)
-    dbg(`第 ${i + 1} 段写入成功，摘要 ${summaryResult.text.length} 字`)
-  }
-
-  if (tombstones.length === 0) {
-    return {
-      executed: false,
-      reason: 'skipped_contended_or_changed',
-      plan,
-      tombstones,
-    }
-  }
-
-  return {
-    executed: true,
-    reason: runsToDo.length < selectedRuns.length ? 'compacted_partial' : 'compacted',
-    plan,
-    tombstones,
   }
 }
 
 export function apply(ctx, options = {}) {
   const pendingManualCompactions = new Map()
   const llmRef = { current: null }
-  const inFlightSessions = new Set()
+  const inFlightSessions = getInFlightSet(options)
 
   if (typeof ctx?.inject === 'function') {
     const toolDef = createConfigToolDefinition({
@@ -1356,6 +824,8 @@ export function apply(ctx, options = {}) {
         .then(() =>
           runCompactionForSession(ctx, session, {
             ...options,
+            inFlightSessions,
+            lockHeldByCaller: true,
             llm: options.llm ?? llmRef.current,
             ...(manual
               ? { manualTrigger: true, ignoreThreshold: Boolean(manual.force) }

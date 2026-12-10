@@ -59,7 +59,7 @@
 下载后执行：
 
 ```sh
-dsh plugin --profile web add ./dsh-companion-compact-0.1.7.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.1.8.tgz
 ```
 
 ### 方式二：从本地目录链接安装
@@ -88,7 +88,7 @@ dsh plugin --profile web add dsh-companion-compact
    - 支持直接开关总控与「切为仅手动 / 开启自动触发」、绑定/排除当前会话与切换常用档位。
 3. **对话工具 `companion_compact_config`**：在聊天里让助手操作**当前对话会话**
    - 支持 `action`: `status` / `on` / `off` / `bind` / `unbind` / `bind_workdir` / `unbind_workdir` / `set` / `compact_now` / `recall` / `self_check`；网页设置页与手机面板均支持「自检 2k / 2轮」快捷档位与「一键自检」（零 Token 只读验机）。
-   - **安全边界**：`compact_now`、`bind`、`unbind` 与 `bind_workdir` / `unbind_workdir` 严格锁定仅允许操作**当前对话会话及其所属工作区**，拒绝跨会话触发，并严格遵守 `excludeSessionIds` 与全局 `enabled` 总开关；跨会话统一管理请使用受鉴权保护的网页工作台。
+   - **安全边界**：模型可调用工具中的 `compact_now`、`recall`、`bind`、`unbind` 与 `bind_workdir` / `unbind_workdir` 严格锁定仅允许读写**当前对话会话及其所属工作区**，且 `set` 禁止模型改写 `targetMode`、`summaryPrompt`、`summarizationProvider`、`summarizationModel` 与 `ignoreSourceKinds`；跨会话统一管理、跨会话检视/回查与高敏感路由配置保留给受 `connection.requestRejection`、同源校验与 `Content-Type: application/json` 护栏保护的网页工作台。
    - *提示*：如果使用 `@ssamurias/dsh-fish` 且开启了 `tools.restrict: true`，需在 `tools.allow` 中放行 `companion_compact_config` 才能通过对话调用该工具（不放行也不影响自动压缩本身及网页/手机面板操作）。
 
 ---
@@ -101,29 +101,29 @@ dsh plugin --profile web add dsh-companion-compact
 |---|---|---|
 | `enabled` | `true` | 全局总开关（关闭后自动与手动写入均停止） |
 | `autoCompact` | `true` | 是否开启对话结束后的后台自动压缩（设为 `false` 即纯手动模式） |
-| `targetMode` | `"auto"` | `"auto"`（自动识别+绑定）/ `"manual"`（仅手动）/ `"all"`（全部会话） |
+| `targetMode` | `"auto"` | `"auto"`（自动识别+绑定）/ `"manual"`（仅手动）/ `"all"`（全部会话）；仅可在网页工作台或配置文件修改 |
 | `autoDetectPlugins` | `true` | 是否自动识别 dsh-fish / dsh-perch / dsh-dafeiyu-life / bili-whale |
 | `sessionIds` | `[]` | 手动绑定的会话 ID 列表 |
 | `excludeSessionIds` | `[]` | 明确排除的会话 ID 列表（优先级高于自动识别与手动直压） |
-| `workdirs` | `[]` | 绑定的工作区目录列表 |
-| `thresholdChars` | `60000` | 活跃上下文超过该字符数后触发折叠 |
-| `keepRecentTurns` | `8` | 严格保留最近多少轮原始对话不折叠 |
-| `maxSummaryChars` | `600` | 单条摘要的最大字数上限（模型与本地规则模式均生效，是 `useLlm: false` 时控制本地摘要信息量的核心旋钮） |
+| `workdirs` | `[]` | 绑定的工作区目录列表（支持 `~` 展开） |
+| `thresholdChars` | `60000` | 活跃上下文超过该字符数后触发折叠（最小 `100`） |
+| `keepRecentTurns` | `8` | 严格保留最近多少轮原始对话不折叠（最小 `0`） |
+| `maxSummaryChars` | `600` | 单条摘要的最大字数上限（模型与本地规则模式均生效，最小 `100`，是 `useLlm: false` 时控制本地摘要信息量的核心旋钮） |
 | `assistantName` | `""` | 可选：角色在内部抄本中的自称名称 |
 | `userName` | `""` | 可选：对用户的称呼 |
-| `summaryPrompt` | 内置中性提示词 | 自定义模型摘要指令（**仅 `useLlm: true` 时生效**，优先级高于内置默认风格；`useLlm: false` 本地规则模式不读取此项） |
+| `summaryPrompt` | 内置中性提示词 | 自定义模型摘要指令（上限 `2000` 字符，**仅 `useLlm: true` 生效**且需在网页端或配置文件中修改） |
 | `useLlm` | `true` | 摘要路径总控开关：是否优先使用模型生成摘要（设为 `false` 直接走本地规则并忽略 `summaryPrompt` 与指定模型项；开启但调用失败时自动回退本地规则） |
-| `summarizationProvider` | `""` | 可选（仅 `useLlm: true` 生效）：指定摘要专用 provider（优先级高于当前会话模型，留空自动跟随当前会话） |
-| `summarizationModel` | `""` | 可选（仅 `useLlm: true` 生效）：指定摘要专用 model（优先级高于当前会话模型，留空自动跟随当前会话） |
+| `summarizationProvider` | `""` | 可选（仅 `useLlm: true` 生效）：指定摘要专用 provider（仅可在网页端或配置文件修改，留空自动跟随当前会话） |
+| `summarizationModel` | `""` | 可选（仅 `useLlm: true` 生效）：指定摘要专用 model（仅可在网页端或配置文件修改，留空自动跟随当前会话） |
 | `maxRunsPerTurn` | `2` | 每轮最多连续生成多少条新对话摘要（1–10） |
-| `llmTimeoutMs` | `45000` | 单次模型摘要超时时间（毫秒） |
+| `llmTimeoutMs` | `45000` | 单次模型摘要硬超时时间（毫秒，超时后立即中断并回退本地规则） |
 | `rollupEnabled` | `true` | 是否开启旧摘要二级合拢（将较老的一批小摘要合拢为 1 条阶段记忆总览，且二级总览不再二次套娃） |
 | `rollupMinTombstones` | `12` | 保护线前至少累积多少条一级有效摘要才触发二级合拢（4–200） |
 | `rollupKeepRecentTombstones` | `8` | 始终保留最近多少条一级摘要不动，维持近期高颗粒度（0–100） |
 | `rollupBatchSize` | `8` | 单次二级合拢最多合并多少条最老一级摘要（3–20） |
 | `rollupMaxSummaryChars` | `1400` | 单条阶段记忆总览的最大字数（300–4000） |
-| `ignoreSourceKinds` | `[]` | 额外忽略的唤醒来源（**最高过滤优先级**，优先于 `bridge: true` 保底与内置规则；支持 `prefix*` 及 `rpc:prefix*` 通配） |
-| `debug` | `false` | 是否写入调试日志 `$DSH_HOME/companion-compact/debug.log`（超过 2 MB 自动轮转） |
+| `ignoreSourceKinds` | `[]` | 额外忽略的唤醒来源（**最高过滤优先级**，优先于 `bridge: true` 保底与内置规则；支持 `prefix*` 及 `rpc:prefix*` 通配；仅可在网页端或配置文件修改） |
+| `debug` | `false` | 是否写入调试日志 `$DSH_HOME/companion-compact/debug.log`（超过 2 MB 自动轮转，写入与读取均自动脱敏） |
 
 ### 摘要配置优先级说明
 

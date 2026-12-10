@@ -9,6 +9,7 @@ export const DEFAULT_SUMMARY_PROMPT = [
   '3. 每条尽量带上日期或场景，保持第一人称「我」的客观备忘录风格，不写评价、不替当事人下判断，严格控制在字数上限以内。',
 ].join('\n')
 
+export const MAX_SUMMARY_PROMPT_CHARS = 2000
 export const TARGET_MODES = Object.freeze(['auto', 'manual', 'all'])
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -69,6 +70,11 @@ function normalizeSidList(list) {
 export function normalizeDirPath(dir) {
   let s = String(dir ?? '').trim()
   if (!s) return ''
+  if (s === '~') {
+    s = os.homedir()
+  } else if (s.startsWith('~/') || s.startsWith('~\\')) {
+    s = path.join(os.homedir(), s.slice(2))
+  }
   if (!s.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(s)) {
     s = path.resolve(s)
   }
@@ -76,6 +82,35 @@ export function normalizeDirPath(dir) {
     s = s.replace(/[\\/]+$/, '')
   }
   return s
+}
+
+export function maskDisplayPath(rawPath, dshHome = '') {
+  const raw = String(rawPath ?? '').trim()
+  if (!raw) return ''
+  const norm = raw.replace(/\\/g, '/')
+  const normCmp = normalizeDirForCompare(raw)
+  if (typeof dshHome === 'string' && dshHome.trim()) {
+    const homeDir = path.resolve(dshHome.trim())
+    const homeCmp = normalizeDirForCompare(homeDir)
+    if (normCmp === homeCmp) return '$DSH_HOME'
+    if (normCmp.startsWith(`${homeCmp}/`)) {
+      const baseLen = homeDir.replace(/\\/g, '/').replace(/\/+$/, '').length
+      return `$DSH_HOME${norm.slice(baseLen)}`
+    }
+  }
+  const osHome = os.homedir()
+  if (osHome) {
+    const osHomeNorm = osHome.replace(/\\/g, '/').replace(/\/+$/, '')
+    const osHomeCmp = normalizeDirForCompare(osHome)
+    if (normCmp === osHomeCmp) return '~'
+    if (normCmp.startsWith(`${osHomeCmp}/`)) {
+      return `~${norm.slice(osHomeNorm.length)}`
+    }
+  }
+  return norm.replace(
+    /^(?:file:\/\/\/?)?(?:\/(?:r[o]ot|home\/[^/]+|Users\/[^/]+|storage\/emulated\/\d+)|[A-Za-z]:\/Users\/[^/]+)(?=\/|$)/i,
+    '~'
+  )
 }
 
 export function normalizeDirForCompare(p) {
@@ -120,6 +155,7 @@ function normalizeIgnoreSourceKinds(list) {
     if (!k || k.toLowerCase() === 'user' || seen.has(k)) continue
     seen.add(k)
     out.push(k)
+    if (out.length >= 50) break
   }
   return out
 }
@@ -195,16 +231,16 @@ export function normalizeConfig(raw = {}) {
         : DEFAULT_CONFIG.userName,
     summaryPrompt:
       typeof src.summaryPrompt === 'string' && src.summaryPrompt.trim().length > 0
-        ? src.summaryPrompt.trim()
+        ? src.summaryPrompt.trim().slice(0, MAX_SUMMARY_PROMPT_CHARS)
         : DEFAULT_CONFIG.summaryPrompt,
     useLlm: typeof src.useLlm === 'boolean' ? src.useLlm : DEFAULT_CONFIG.useLlm,
     summarizationProvider:
       typeof src.summarizationProvider === 'string'
-        ? src.summarizationProvider.trim()
+        ? src.summarizationProvider.trim().slice(0, 120)
         : DEFAULT_CONFIG.summarizationProvider,
     summarizationModel:
       typeof src.summarizationModel === 'string'
-        ? src.summarizationModel.trim()
+        ? src.summarizationModel.trim().slice(0, 120)
         : DEFAULT_CONFIG.summarizationModel,
     maxRunsPerTurn: toFiniteInt(src.maxRunsPerTurn, DEFAULT_CONFIG.maxRunsPerTurn, 1, 10),
     llmTimeoutMs: toFiniteInt(src.llmTimeoutMs, DEFAULT_CONFIG.llmTimeoutMs, 5000, 180000),
@@ -316,15 +352,62 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
   }
 }
 
-export function loadConfig(configPath = resolveConfigPath()) {
+const corruptedConfigMap = new Map()
+
+function parseConfigObjectSync(filePath) {
+  const rawText = fs.readFileSync(filePath, 'utf8')
+  const parsed = JSON.parse(rawText)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('配置文件根节点必须为 JSON 对象')
+  }
+  return parsed
+}
+
+function quarantineCorruptedConfigSync(configPath, err) {
+  const absPath = path.resolve(configPath)
+  const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+  const backupPath = `${configPath}.bad-${suffix}`
   try {
-    if (!configPath || !fs.existsSync(configPath)) {
-      return normalizeConfig()
+    if (fs.existsSync(configPath)) {
+      fs.renameSync(configPath, backupPath)
     }
-    const rawText = fs.readFileSync(configPath, 'utf8')
-    const parsed = JSON.parse(rawText)
-    return normalizeConfig(parsed)
   } catch {
+    // 忽略备份重命名异常
+  }
+  const errMsg = String(err?.message ?? err)
+  const info = { backupPath, error: errMsg, time: Date.now() }
+  corruptedConfigMap.set(absPath, info)
+  console.warn(`[compact-config] 配置文件损坏，已隔离备份至 ${path.basename(backupPath)}：${errMsg}`)
+  return info
+}
+
+export function getConfigCorruptionState(configPath = resolveConfigPath()) {
+  if (!configPath) return null
+  const absPath = path.resolve(configPath)
+  if (fs.existsSync(absPath)) {
+    try {
+      parseConfigObjectSync(absPath)
+      corruptedConfigMap.delete(absPath)
+      return null
+    } catch {
+      // 配置文件仍无效
+    }
+  }
+  return corruptedConfigMap.get(absPath) ?? null
+}
+
+export function loadConfig(configPath = resolveConfigPath()) {
+  if (!configPath) return normalizeConfig()
+  const absPath = path.resolve(configPath)
+  if (!fs.existsSync(absPath)) {
+    return normalizeConfig()
+  }
+  try {
+    const parsed = parseConfigObjectSync(absPath)
+    corruptedConfigMap.delete(absPath)
+    return normalizeConfig(parsed)
+  } catch (err) {
+    quarantineCorruptedConfigSync(absPath, err)
     return normalizeConfig()
   }
 }
@@ -338,11 +421,79 @@ function sleepSyncMs(ms) {
   }
 }
 
+function isPidDead(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (err) {
+    return err?.code === 'ESRCH'
+  }
+}
+
+function withConfigLockSync(configPath, fn) {
+  const absPath = path.resolve(configPath)
+  const lockPath = `${absPath}.lock`
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true })
+
+  let acquired = false
+  for (let attempt = 1; attempt <= 25; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600)
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, time: Date.now() }), 'utf8')
+      } finally {
+        fs.closeSync(fd)
+      }
+      acquired = true
+      break
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err
+      let cleared = false
+      try {
+        const st = fs.statSync(lockPath)
+        let ownerPid = 0
+        try {
+          const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
+          ownerPid = Number(meta?.pid) || 0
+        } catch {
+          // 忽略锁文件读取错误
+        }
+        if (Date.now() - st.mtimeMs > 10000 || (ownerPid > 0 && ownerPid !== process.pid && isPidDead(ownerPid))) {
+          fs.unlinkSync(lockPath)
+          cleared = true
+        }
+      } catch (statErr) {
+        if (statErr?.code === 'ENOENT') cleared = true
+      }
+      if (!cleared) {
+        sleepSyncMs(15 * Math.min(attempt, 6))
+      }
+    }
+  }
+
+  if (!acquired) {
+    const err = new Error('配置文件锁繁忙，请稍后重试')
+    err.code = 'CONFIG_LOCK_BUSY'
+    throw err
+  }
+
+  try {
+    return fn()
+  } finally {
+    try {
+      fs.unlinkSync(lockPath)
+    } catch {
+      // 忽略解锁异常
+    }
+  }
+}
+
 function atomicReplaceFileSync(tmpPath, targetPath) {
   const retryCodes = new Set(['EPERM', 'EBUSY', 'EACCES'])
   let lastErr = null
   try {
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
+    for (let attempt = 1; attempt <= 8; attempt += 1) {
       try {
         fs.renameSync(tmpPath, targetPath)
         return
@@ -353,15 +504,6 @@ function atomicReplaceFileSync(tmpPath, targetPath) {
         }
         sleepSyncMs(15 * attempt)
       }
-    }
-    if (lastErr && retryCodes.has(lastErr.code)) {
-      fs.copyFileSync(tmpPath, targetPath)
-      try {
-        fs.unlinkSync(tmpPath)
-      } catch {
-        // 忽略临时文件清理失败
-      }
-      return
     }
     if (lastErr) throw lastErr
   } catch (err) {
@@ -374,29 +516,80 @@ function atomicReplaceFileSync(tmpPath, targetPath) {
   }
 }
 
-export function saveConfig(patch = {}, configPath = resolveConfigPath()) {
-  const current = loadConfig(configPath)
-  const next = normalizeConfig({ ...current, ...(patch && typeof patch === 'object' ? patch : {}) })
+export function saveConfig(patchOrUpdater = {}, configPath = resolveConfigPath(), options = {}) {
+  const absPath = path.resolve(configPath)
+  return withConfigLockSync(absPath, () => {
+    let current
+    if (fs.existsSync(absPath)) {
+      try {
+        const parsed = parseConfigObjectSync(absPath)
+        corruptedConfigMap.delete(absPath)
+        current = normalizeConfig(parsed)
+      } catch (err) {
+        const info = quarantineCorruptedConfigSync(absPath, err)
+        if (options?.allowOverwriteCorrupted !== true) {
+          const corruptedErr = new Error(
+            `配置文件已损坏，拒绝静默覆盖（原文件已备份至 ${path.basename(info.backupPath)}）`
+          )
+          corruptedErr.code = 'CONFIG_CORRUPTED'
+          corruptedErr.backupPath = info.backupPath
+          throw corruptedErr
+        }
+        current = normalizeConfig()
+      }
+    } else if (corruptedConfigMap.has(absPath) && options?.allowOverwriteCorrupted !== true) {
+      const info = corruptedConfigMap.get(absPath)
+      const corruptedErr = new Error(
+        `上次读取配置文件失败并已备份至 ${path.basename(info.backupPath)}，拒绝覆盖写入默认值`
+      )
+      corruptedErr.code = 'CONFIG_CORRUPTED'
+      corruptedErr.backupPath = info.backupPath
+      throw corruptedErr
+    } else {
+      current = normalizeConfig()
+    }
 
-  const dir = path.dirname(configPath)
-  fs.mkdirSync(dir, { recursive: true })
+    const patch =
+      typeof patchOrUpdater === 'function' ? patchOrUpdater(current) : patchOrUpdater
+    const next = normalizeConfig({
+      ...current,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+    })
 
-  const tmpPath = `${configPath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
-  atomicReplaceFileSync(tmpPath, configPath)
+    const dir = path.dirname(absPath)
+    fs.mkdirSync(dir, { recursive: true })
 
-  return next
+    const tmpPath = `${absPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+    const fd = fs.openSync(tmpPath, 'wx', 0o600)
+    try {
+      fs.writeFileSync(fd, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+      try {
+        fs.fsyncSync(fd)
+      } catch {
+        // 部分虚拟文件系统可能不支持 fsync
+      }
+    } finally {
+      fs.closeSync(fd)
+    }
+    atomicReplaceFileSync(tmpPath, absPath)
+    corruptedConfigMap.delete(absPath)
+
+    return next
+  })
 }
 
 export function bindSessionInConfig(sessionId, configPath = resolveConfigPath()) {
   const sid = normalizeSid(sessionId)
   if (!sid) return loadConfig(configPath)
-  const current = loadConfig(configPath)
-  const sessionIds = current.sessionIds.includes(sid)
-    ? current.sessionIds
-    : [...current.sessionIds, sid]
-  const excludeSessionIds = current.excludeSessionIds.filter((id) => id !== sid)
-  return saveConfig({ sessionIds, excludeSessionIds }, configPath)
+  return saveConfig(
+    (current) => ({
+      sessionIds: current.sessionIds.includes(sid)
+        ? current.sessionIds
+        : [...current.sessionIds, sid],
+      excludeSessionIds: current.excludeSessionIds.filter((id) => id !== sid),
+    }),
+    configPath
+  )
 }
 
 export function unbindSessionInConfig(
@@ -406,24 +599,26 @@ export function unbindSessionInConfig(
 ) {
   const sid = normalizeSid(sessionId)
   if (!sid) return loadConfig(configPath)
-  const current = loadConfig(configPath)
-  const sessionIds = current.sessionIds.filter((id) => id !== sid)
-  const excludeSessionIds =
-    addToExclude && !current.excludeSessionIds.includes(sid)
-      ? [...current.excludeSessionIds, sid]
-      : current.excludeSessionIds
-  return saveConfig({ sessionIds, excludeSessionIds }, configPath)
+  return saveConfig(
+    (current) => ({
+      sessionIds: current.sessionIds.filter((id) => id !== sid),
+      excludeSessionIds:
+        addToExclude && !current.excludeSessionIds.includes(sid)
+          ? [...current.excludeSessionIds, sid]
+          : current.excludeSessionIds,
+    }),
+    configPath
+  )
 }
 
 export function clearSessionOverrideInConfig(sessionId, configPath = resolveConfigPath()) {
   const sid = normalizeSid(sessionId)
   if (!sid) return loadConfig(configPath)
-  const current = loadConfig(configPath)
   return saveConfig(
-    {
+    (current) => ({
       sessionIds: current.sessionIds.filter((id) => id !== sid),
       excludeSessionIds: current.excludeSessionIds.filter((id) => id !== sid),
-    },
+    }),
     configPath
   )
 }

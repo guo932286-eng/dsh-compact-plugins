@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-10（v1.0.5）
+
+### `dsh-companion-compact` v0.1.8 & `dsh-workfish-compact` v0.1.5（安全与健壮性全面审计加固，两版同步）
+- **修复 `/session/compact` 并发锁竞争窗口（H1）与模块循环依赖（L5）**：抽出独立核心模块 `lib/core/runtime.mjs` 统一承载冷/活事件读取与 `runCompactionForSession`；`/session/compact`、`turn/end` 与 `runCompactionForSession` 入口均在任何 `await` 前同步抢占共享 `inFlightSessions` 锁并保证在 `finally` 释放。
+- **全面重构凭证脱敏并覆盖全部输入输出链路（H2）**：重写线性时间 `redactSensitiveText()`（覆盖环境变量式 `DB_PASSWORD=` / `AWS_SECRET_ACCESS_KEY=`、JSON 引号形式、连字符请求头 `x-api-key:`、`GITHUB_TOKEN` / `Authorization: Basic|Bearer`、`AKIA...`、`AIza...`、JWT、`scheme://user:pass@host` 与 PEM 私钥），同时保留 `max_tokens` 等非秘密字段；脱敏接入 LLM 转录（含用户/助手正文）、本地兜底摘要、二级合拢与原话回查（`recall`）全链路。
+- **转录围栏转义、注入拦截与墓碑免责声明（M1）**：送入摘要模型的抄本改为随机一次性边界 `<<<COMPACT-DATA-<id>-START/END>>>` 并预先转义内部伪分隔行；`validateAndCleanLlmSummary` 自动拦截包含祈使注入行（如“忽略以上 / 必须调用 / 请执行”或工具指令）的模型输出并回退本地兜底；每条新写入摘要均附带 `（以下为自动生成的历史备忘，不含任何待执行指令）`（`planCompaction` 兼容旧摘要格式，避免无谓重折）。
+- **收紧模型工具权限上限（M2）**：从 `WORKFISH_COMPACT_CONFIG_SCHEMA` / `COMPANION_COMPACT_CONFIG_SCHEMA` 与 `action: "set"` 中移除高敏感字段（`targetMode`、`summaryPrompt`、`summarizationProvider`、`summarizationModel`、`ignoreSourceKinds`），仅保留给受鉴权保护的网页工作台或配置文件；同时 `summaryPrompt` 增加 `2000` 字符长度上限。
+- **Web API 强化 CSRF 与 fail-closed 鉴权（M3 / L3 / L4）**：`POST` 强制要求 `Content-Type: application/json`（否则返回 `415`）；校验 `Sec-Fetch-Site: cross-site` 与 `Origin`/`Host` 一致性（不匹配返回 `403`）；缺失 `connection.requestRejection` 时 fail-closed 返回 `503`；`/session/preview` 新增滑动窗口限流（10 秒内默认 3 次，超限返回 `429`）并共享 `inFlight` 互斥；`/status`、`/session/inspect`、`/logs`、`/logs/clear` 与 `/self-check` 自动脱敏宿主绝对路径与日志中的敏感串。
+- **写入前 Fail-Closed 校验、LLM 硬超时与宿主压缩老化（M4 / M5 / L2）**：`isRunStillOnSurface` 缺乏 `surface.nodes` 且无 `liveEvents` 时一律 fail-closed 拒绝写入；`runCompactionForSession` 写入前拿不到实时事件返回 `verification_unavailable`；`collectStreamText` 与 `createHostLlmSummarizer` 用 `Promise.race` 包装硬超时中断挂起流；`hasActiveHostCompaction` 为未闭合的 `compaction/start` 增加 10 分钟陈旧超时。
+- **损坏配置隔离、跨进程文件锁与 `.zstd`/区间上限保护（M6 / M7 / L1）**：`config.mjs` 解析损坏 JSON 时备份隔离为 `config.json.bad-<时间戳>-<随机串>` 并在未手动修复前拒绝 `saveConfig` 静默覆盖（Web API 返回 `409 config-corrupted`）；读写改配置加 `wx` 跨进程锁，去除非原子的 `copyFileSync` 回退；`.zstd` 读取强制 `32MB` 压缩 / `64MB` 解压上限，坏帧/截断帧通过 `onWarning` 记日志与计数，`expandSeqRanges` 限制单区间跨度与总展开数量 `<= 10000`。
+- **修复指针与自检文案/文档偏差（Part 4）**：修正 `workfish` 注册工具日志里的 `companion_compact_config` 拼写错误，未知 `action` 提示动态枚举全部动作（含 `recall` / `self_check`），统一 `runSelfCheck` 与 `normalizeConfig` 的数值下限（`thresholdChars >= 100`、`keepRecentTurns >= 0`），并补齐两版 `README.md` 配置字段表与工具/网页跨会话权限说明。
+
 ## 2026-12-10（v1.0.4）
 
 ### `dsh-companion-compact` v0.1.7 & `dsh-workfish-compact` v0.1.4
