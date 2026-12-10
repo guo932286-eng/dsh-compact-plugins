@@ -510,8 +510,9 @@ test('4. 工具鱼版：摘要配置优先级、useLlm=false 提示、profile �
   assert.equal(localPriority.isCustomSummaryPrompt, true)
   assert.ok(localPriority.activeControls.includes('maxSummaryChars'))
   assert.ok(localPriority.activeControls.includes('compactProfile'))
+  assert.ok(localPriority.activeControls.includes('includeToolDigest'))
   assert.ok(localPriority.inactiveControls.includes('summaryPrompt'))
-  assert.ok(localPriority.inactiveControls.includes('includeToolDigest'))
+  assert.equal(localPriority.inactiveControls.includes('includeToolDigest'), false)
   assert.ok(localPriority.warnings.some((w) => w.includes('summaryPrompt')))
 
   // 4. 工具 set 在 useLlm=false 修改 summaryPrompt 时透出 warnings 与 summaryPriority
@@ -558,4 +559,183 @@ test('4. 工具鱼版：摘要配置优先级、useLlm=false 提示、profile �
   )
 
   fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('5. 工具鱼版：不把源码当报错、脱敏用户目录与内部陪伴路径、includeToolDigest=false 全链路一致、bridge-<uuid> 与桥降权', () => {
+  // 1. 不把源码/只读检索结果误判为报错
+  const readSourceRes = summarizeToolResultSignal(
+    {
+      seq: 10,
+      type: 'tool/result',
+      content: [
+        'Showing lines 1-30 of 80',
+        "12: const err = new Error('fail')",
+        "13: throw new TypeError('token expired')",
+        '14: AssertionError: should not trigger from file read',
+      ].join('\n'),
+    },
+    { name: 'read_file', shortPath: 'src/auth.mjs', isRead: true, isWrite: false, isExec: false }
+  )
+  assert.equal(readSourceRes.kind, 'read')
+  assert.equal(readSourceRes.hasError, false)
+
+  const grepRes = summarizeToolResultSignal(
+    {
+      seq: 11,
+      type: 'tool/result',
+      content: 'Command exited with code 0\nsrc/a.mjs:5: Error: test\nsrc/b.mjs:9: throw new Error("boom")',
+    },
+    { name: 'run_command', command: 'grep -rn "Error" src/', isRead: false, isWrite: false, isExec: true }
+  )
+  assert.equal(grepRes.kind, 'read')
+  assert.equal(grepRes.hasError, false)
+
+  // 2. 排除伴生插件内部状态路径，且脱敏宿主个人目录前缀
+  const pathTestRun = {
+    kind: 'summarize',
+    startSeq: 1,
+    endSeq: 9,
+    rawChars: 2400,
+    events: [
+      { seq: 1, type: 'user/message', content: '帮我查下报错，顺便写今天日记。' },
+      {
+        seq: 2,
+        type: 'assistant/message',
+        content: [
+          { type: 'tool-call', id: 'w-diary', name: 'write_file', arguments: JSON.stringify({ Path: '/Users/alice/.dsh-fish/home/diary/2026-12-10.md' }) },
+          { type: 'tool-call', id: 'r-src', name: 'read_file', arguments: JSON.stringify({ Path: '/Users/alice/project/src/app.mjs' }) },
+          { type: 'tool-call', id: 'cmd-ro', name: 'run_command', arguments: JSON.stringify({ CommandLine: 'grep -rn "Error" /Users/alice/project/src/' }) },
+          { type: 'tool-call', id: 'cmd-fail', name: 'run_command', arguments: JSON.stringify({ CommandLine: 'node /Users/alice/project/src/app.mjs' }) },
+        ],
+      },
+      {
+        seq: 3,
+        type: 'tool/result',
+        data: { message: { role: 'tool', toolCallId: 'w-diary', content: 'Wrote /Users/alice/.dsh-fish/home/diary/2026-12-10.md' } },
+      },
+      {
+        seq: 4,
+        type: 'tool/result',
+        data: {
+          message: {
+            role: 'tool',
+            toolCallId: 'r-src',
+            content: "Showing lines 1-20 of 50\n12: const err = new Error('fail')\n13: throw new TypeError('token expired')",
+          },
+        },
+      },
+      {
+        seq: 5,
+        type: 'tool/result',
+        data: {
+          message: {
+            role: 'tool',
+            toolCallId: 'cmd-ro',
+            content: 'Command exited with code 0\nsrc/app.mjs:12: const err = new Error("fail")',
+          },
+        },
+      },
+      {
+        seq: 6,
+        type: 'tool/result',
+        data: {
+          message: {
+            role: 'tool',
+            toolCallId: 'cmd-fail',
+            content: 'Command exited with code 1\nError: ENOENT open /home/bob/app/index.js',
+          },
+        },
+      },
+    ],
+  }
+
+  const anchors = extractWorkAnchors(pathTestRun)
+  assert.equal(anchors.modifiedFiles.some((f) => f.includes('diary') || f.includes('.dsh-fish')), false)
+  assert.ok(anchors.commands.every((c) => !c.includes('/Users/alice')))
+  assert.ok(anchors.commands.some((c) => c.includes('~/project/src/app.mjs')))
+  assert.equal(anchors.errors.length, 1)
+  assert.equal(anchors.errors[0].includes('token expired'), false)
+  assert.equal(anchors.errors[0].includes('/home/bob'), false)
+  assert.match(anchors.errors[0], /~\/app\/index\.js/)
+
+  const transcript = formatRunForLlm(pathTestRun, 6000, { compactProfile: 'hybrid', includeToolDigest: true })
+  assert.match(transcript, /\[工具报错 run_command/)
+  assert.equal(transcript.includes('token expired'), false)
+  assert.equal(transcript.includes('Error: test'), false)
+  assert.equal(transcript.includes('/home/bob'), false)
+
+  // 3. includeToolDigest: false 在本地摘要与折后补漏路径上均生效
+  const workTurn = makeWorkTurn(1)
+  const workRun = { kind: 'summarize', startSeq: 2, endSeq: 9, rawChars: 3000, events: workTurn.slice(1, 9) }
+  const localNoDigest = summarizeRunLocally(workRun, {
+    useLlm: false,
+    compactProfile: 'hybrid',
+    includeToolDigest: false,
+    maxSummaryChars: 900,
+  })
+  assert.equal(localNoDigest.includes('[改动文件]'), false)
+  assert.equal(localNoDigest.includes('[命令]'), false)
+  assert.equal(localNoDigest.includes('[报错]'), false)
+
+  const postNoDigest = appendMissingWorkAnchors(
+    '- 对方让我排查登录重试问题。',
+    workRun,
+    { compactProfile: 'hybrid', includeToolDigest: false, appendMissingAnchors: true },
+    900
+  )
+  assert.equal(postNoDigest.includes('[工程锚点]'), false)
+
+  // 4. 泛化 bridge-<uuid> 唤醒识别与 bridge: true 降权
+  assert.equal(
+    isWakeSource({ kind: 'user', rpcId: 'bridge-550e8400-e29b-41d4-a716-446655440000' }),
+    true
+  )
+  assert.equal(
+    isWakeSource({
+      kind: 'plugin:qq',
+      bridge: true,
+      rpcId: 'bridge-550e8400-e29b-41d4-a716-446655440000',
+    }),
+    false
+  )
+  const bridgedRun = {
+    startSeq: 1,
+    endSeq: 4,
+    rawChars: 900,
+    events: [
+      {
+        seq: 1,
+        type: 'user/message',
+        data: {
+          content: [{ type: 'text', text: '桥唤醒噪音，不应进入摘要。' }],
+          source: { kind: 'user', rpcId: 'bridge-550e8400-e29b-41d4-a716-446655440000' },
+        },
+      },
+      {
+        seq: 2,
+        type: 'user/message',
+        data: {
+          content: [{ type: 'text', text: '群友贴过来的长段测试反馈信息，用于验证降权顺序。' }],
+          source: { kind: 'plugin:qq', bridge: true, rpcId: 'bridge-550e8400-e29b-41d4-a716-446655440000' },
+        },
+      },
+      {
+        seq: 3,
+        type: 'user/message',
+        data: {
+          content: [{ type: 'text', text: '今天先把工具鱼的报错误判修掉。' }],
+          source: { kind: 'user', clientTimeZone: 'Asia/Shanghai' },
+        },
+      },
+      { seq: 4, type: 'assistant/message', content: '好，这就动手修改判断顺序。' },
+    ],
+  }
+  const localBridged = summarizeRunLocally(bridgedRun, {
+    useLlm: false,
+    compactProfile: 'hybrid',
+    maxSummaryChars: 900,
+  })
+  assert.equal(localBridged.includes('桥唤醒噪音'), false)
+  assert.match(localBridged, /- 用户：今天先把工具鱼/)
+  assert.ok(localBridged.indexOf('- 回复：') < localBridged.indexOf('- 桥接：'))
 })

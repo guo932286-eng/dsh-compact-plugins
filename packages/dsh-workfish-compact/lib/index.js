@@ -87,7 +87,8 @@ export const WORKFISH_COMPACT_CONFIG_SCHEMA = Object.freeze({
     },
     includeToolDigest: {
       type: 'boolean',
-      description: '是否在抄本中提取工具调用与结果精华（改动文件、退出码、测试统计、报错首行；默认 true）。',
+      description:
+        '是否在模型抄本、本地摘要与折后工程锚点中保留工具调用/改动文件/报错精华（模型与本地规则均生效；设为 false 同时关闭本地工程锚点与折后补漏；默认 true）。',
     },
     appendMissingAnchors: {
       type: 'boolean',

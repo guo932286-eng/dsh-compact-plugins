@@ -1694,3 +1694,86 @@ test('13. 摘要配置优先级、useLlm=false 提示与跨对话桥唤醒排除
 
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })
+
+test('14. 泛化 bridge-<uuid> 唤醒识别与 bridge: true 外部聊天桥降权保留', () => {
+  // 1. 剥掉 bridge: true 的裸 bridge-<uuid> / <prefix>-bridge-<id>（且无 clientTimeZone）视为唤醒
+  assert.equal(
+    isWakeSource({ kind: 'user', rpcId: 'bridge-550e8400-e29b-41d4-a716-446655440000' }),
+    true
+  )
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'qq-bridge-42' }), true)
+  // DM / private / owner 或明确带 bridge: true 时不误判为唤醒
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'bridge-dm-42' }), false)
+  assert.equal(
+    isWakeSource({
+      kind: 'plugin:qq',
+      bridge: true,
+      rpcId: 'bridge-550e8400-e29b-41d4-a716-446655440000',
+    }),
+    false
+  )
+
+  const unflaggedBridgeWake = {
+    seq: 1,
+    type: 'user/message',
+    data: {
+      content: [{ type: 'text', text: '这条是剥了 bridge 标记但带 bridge-uuid 的桥唤醒噪音。' }],
+      source: { kind: 'user', rpcId: 'bridge-550e8400-e29b-41d4-a716-446655440000' },
+    },
+  }
+  const directOwner = {
+    seq: 2,
+    type: 'user/message',
+    data: {
+      content: [{ type: 'text', text: '周日中午一起吃火锅，记得买麻酱。' }],
+      source: { kind: 'user', clientTimeZone: 'Asia/Shanghai' },
+    },
+  }
+  const bridgedChat = {
+    seq: 3,
+    type: 'user/message',
+    data: {
+      content: [{ type: 'text', text: '群友苍玄发来一条很长的消息测试桥接降权是否把主人原话和回复保住。'.repeat(2) }],
+      source: { kind: 'plugin:qq', bridge: true, rpcId: 'bridge-550e8400-e29b-41d4-a716-446655440000' },
+    },
+  }
+  const assistantReply = {
+    seq: 4,
+    type: 'assistant/message',
+    content: '记好啦，周日中午吃火锅，会买芝麻酱。',
+  }
+
+  // LLM 抄本：排除裸 bridge-<uuid>，并对 bridge: true 显式标注 (桥接)
+  const transcript = formatRunForLlm(
+    { startSeq: 1, endSeq: 4, events: [unflaggedBridgeWake, directOwner, bridgedChat, assistantReply] },
+    4000,
+    DEFAULT_CONFIG
+  )
+  assert.equal(transcript.includes('剥了 bridge 标记'), false)
+  assert.match(transcript, /对方：周日中午一起吃火锅/)
+  assert.match(transcript, /对方\(桥接\)：群友苍玄/)
+
+  // 本地混合摘要：主人直发 + 助手回复排在桥接之前，空间不足时优先保住主人原话和回复
+  const mixedTight = summarizeRunLocally(
+    { startSeq: 1, endSeq: 4, rawChars: 800, events: [unflaggedBridgeWake, bridgedChat, directOwner, assistantReply] },
+    { ...DEFAULT_CONFIG, useLlm: false, maxSummaryChars: 130 }
+  )
+  assert.equal(mixedTight.includes('剥了 bridge 标记'), false)
+  assert.match(mixedTight, /- 用户：周日中午一起吃火锅/)
+  assert.match(mixedTight, /- 回复：记好啦/)
+  assert.equal(mixedTight.includes('- 桥接：'), false)
+
+  // 空间充足时仍可附带降权后的 `- 桥接：...`
+  const mixedLoose = summarizeRunLocally(
+    { startSeq: 1, endSeq: 4, rawChars: 800, events: [unflaggedBridgeWake, bridgedChat, directOwner, assistantReply] },
+    { ...DEFAULT_CONFIG, useLlm: false, maxSummaryChars: 600 }
+  )
+  assert.ok(mixedLoose.indexOf('- 回复：') < mixedLoose.indexOf('- 桥接：'))
+
+  // 纯桥接会话（无主人直发）时，桥接消息正常保留
+  const pureBridged = summarizeRunLocally(
+    { startSeq: 3, endSeq: 4, rawChars: 400, events: [bridgedChat, assistantReply] },
+    { ...DEFAULT_CONFIG, useLlm: false, maxSummaryChars: 600 }
+  )
+  assert.match(pureBridged, /- 桥接：群友苍玄/)
+})

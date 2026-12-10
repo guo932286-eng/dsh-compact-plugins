@@ -295,13 +295,19 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
         'llmTimeoutMs',
         'ignoreSourceKinds',
       ]
-    : ['useLlm', 'maxSummaryChars', 'rollupMaxSummaryChars', 'compactProfile', 'ignoreSourceKinds']
+    : [
+        'useLlm',
+        'maxSummaryChars',
+        'rollupMaxSummaryChars',
+        'compactProfile',
+        'includeToolDigest',
+        'ignoreSourceKinds',
+      ]
 
   const inactiveControls = config.useLlm
     ? []
     : [
         'summaryPrompt',
-        'includeToolDigest',
         'appendMissingAnchors',
         'summarizationProvider',
         'summarizationModel',
@@ -312,7 +318,7 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
     {
       level: 'P1',
       scope: 'mode',
-      rule: '路径总控（useLlm）：true 走模型生成摘要；false 直接走本地规则摘要并忽略 summaryPrompt、工具精华/补漏与模型路由项。',
+      rule: '路径总控（useLlm）：true 走模型生成摘要；false 直接走本地规则摘要并忽略 summaryPrompt、折后补漏与模型路由项（includeToolDigest 在两条路径下均控制是否附带工具/工程锚点）。',
     },
     {
       level: 'P2',
@@ -332,7 +338,7 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
     {
       level: 'P5',
       scope: 'filter',
-      rule: '唤醒与桥过滤优先级：用户显式 ignoreSourceKinds > 外部人类聊天桥（bridge: true）保底 > 内置自主唤醒与跨对话桥唤醒过滤。',
+      rule: '唤醒与桥过滤优先级：用户显式 ignoreSourceKinds > 外部人类聊天桥（bridge: true，降权保底保留） > 内置自主唤醒与跨对话桥唤醒过滤。',
     },
   ]
 
@@ -340,11 +346,11 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
   if (!config.useLlm) {
     if (isCustomSummaryPrompt) {
       warnings.push(
-        '当前为仅本地规则模式（useLlm: false），自定义 summaryPrompt 不会生效；调整本地摘要信息量请修改 maxSummaryChars（或 compactProfile），或开启 useLlm: true。'
+        '当前为仅本地规则模式（useLlm: false），自定义 summaryPrompt 不会生效；调整本地摘要内容请修改 maxSummaryChars、compactProfile 或 includeToolDigest，或开启 useLlm: true。'
       )
     } else {
       warnings.push(
-        '当前为仅本地规则模式（useLlm: false）：summaryPrompt、工具精华/锚点补漏与摘要模型路由项不生效，本地摘要信息量主要由 maxSummaryChars 与唤醒过滤控制。'
+        '当前为仅本地规则模式（useLlm: false）：summaryPrompt、折后锚点补漏与摘要模型路由项不生效，本地摘要由 maxSummaryChars、compactProfile、includeToolDigest 与唤醒过滤控制。'
       )
     }
   }

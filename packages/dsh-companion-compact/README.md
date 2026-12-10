@@ -51,10 +51,15 @@
 
 > 要求：DSH `>=0.2.0-rc.2 <0.3.0-0`，Node.js `>=22.15.0`（低版本 Node 22.0–22.14 会自动降级为仅压缩内存活跃事件，无法回读 `.zstd` 冷历史文件）。
 
-### 方式一：本地 `.tgz` 压缩包安装（群内分享最省事）
+### 方式一：下载 Release `.tgz` 离线包安装（推荐）
+
+- **国内免梯子直链（Gitee 发行版）**：https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases
+- **GitHub Releases**：https://github.com/guo932286-eng/dsh-compact-plugins/releases
+
+下载后执行：
 
 ```sh
-dsh plugin --profile web add ./dsh-companion-compact-0.1.2.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.1.5.tgz
 ```
 
 ### 方式二：从本地目录链接安装
@@ -63,12 +68,10 @@ dsh plugin --profile web add ./dsh-companion-compact-0.1.2.tgz
 dsh plugin --profile web add /path/to/dsh-companion-compact
 ```
 
-### 方式三：从 GitHub / npm 安装（发布后）
+### 方式三：从 npm 安装（发布 npm 后支持）
 
 ```sh
 dsh plugin --profile web add dsh-companion-compact
-# 或 GitHub 仓库：
-dsh plugin --profile web add github:<owner>/dsh-companion-compact
 ```
 
 安装完成后**重启一次 DSH 网页/桌面端或手机端引擎**即可生效。
@@ -128,7 +131,7 @@ dsh plugin --profile web add github:<owner>/dsh-companion-compact
 2. **P2 公共字数硬上限（`maxSummaryChars` / `rollupMaxSummaryChars`）**：模型与本地规则均生效，且是 `useLlm: false` 下唯一控制本地摘要信息量的字数旋钮。
 3. **P3 提示词优先级（仅 `useLlm: true`）**：`P0 硬约束（字数/人称/只输出正文）` > `P1 用户自定义 summaryPrompt` > `P2 内置默认风格`；自定义内容与内置风格冲突时一律以 `summaryPrompt` 为准。
 4. **P4 模型路由与回退（仅 `useLlm: true`）**：显式 `summarizationProvider/Model` > 当前会话模型 > 调用失败/超时/质检未过时自动回退本地规则。
-5. **P5 唤醒与桥过滤优先级**：用户显式 `ignoreSourceKinds` > 外部人类聊天桥（`bridge: true`，如 QQ/微信转发）保底放行 > 内置自主唤醒与跨对话桥唤醒（如 `[跨对话联动 · ...]` / `agy-bridge`）过滤。
+5. **P5 唤醒与桥过滤优先级**：用户显式 `ignoreSourceKinds` > 外部人类聊天桥（`bridge: true`，如 QQ/微信转发：本地摘要降权为 `- 桥接：...` 并排在主人直发发言与回复之后）保底保留 > 内置自主唤醒与跨对话桥唤醒（含 `[跨对话联动 · ...]`、`agy-bridge` 与未带 `clientTimeZone`/`bridge: true` 的泛化 `bridge-<uuid>`）过滤。
 
 ---
 

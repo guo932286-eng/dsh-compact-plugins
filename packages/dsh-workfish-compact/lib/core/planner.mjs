@@ -71,6 +71,8 @@ const DSH_FISH_WAKE_RPC_RE =
   /^(?:wake|boot|report|letter|sleep|nudge|probe|turn|sys|carry|outing|at|proactive|browse-review|compact|scaffold)[-_]/i
 // 跨对话/桥接自主唤醒 rpcId（不误伤真实聊天桥）
 const BRIDGE_WAKE_RPC_RE = /^(?:agy-bridge|local-agy-bridge|cross-session|bridge-wake)(?:[-_:]|$)/i
+const GENERIC_BRIDGE_WAKE_RPC_RE =
+  /^(?:[0-9a-z]+[-_:])?bridge[-_:](?!(?:dm|private|owner|human)(?:[-_:]|$))[0-9a-z][0-9a-z._:-]*$/i
 // 跨对话桥唤醒正文前缀（如 local-agy-bridge 注入的「[跨对话联动 · 第 1/5 轮 · 来自 ...]」）
 const BRIDGE_WAKE_TEXT_RE =
   /^\s*(?:\[跨对话联动(?:\s*[·•:\-]|\]|\s)|\[(?:BRIDGE[-_\s]?WAKE|CROSS[-_\s]?SESSION(?:[-_\s]?BRIDGE)?)(?:\s*[·•:\-]|\]|\s))/i
@@ -190,6 +192,7 @@ export function isWakeSource(sourceOrKind, ignoreSourceKinds = []) {
   if (rpcId) {
     if (BILI_WHALE_WAKE_RPC_RE.test(rpcId)) return true
     if (BRIDGE_WAKE_RPC_RE.test(rpcId)) return true
+    if (!src.clientTimeZone && GENERIC_BRIDGE_WAKE_RPC_RE.test(rpcId)) return true
     if (!src.clientTimeZone && DSH_FISH_WAKE_RPC_RE.test(rpcId)) return true
   }
 
@@ -219,6 +222,14 @@ export function isWakeUserEvent(event, ignoreSourceKinds = []) {
     return true
   }
   return false
+}
+
+/**
+ * 判断一条 user/message 事件是否来自外部人类聊天桥（source.bridge === true，需低于主人直发消息降权保留）。
+ */
+export function isBridgedUserEvent(event) {
+  if (!event || event.type !== 'user/message' || isOwnTombstone(event)) return false
+  return sourceOf(event)?.bridge === true
 }
 
 export const SUMMARY_HEADER_RE = /^\[(短期记忆摘要|阶段记忆总览)\s+seq\s+(\d+)-(\d+)/
@@ -1293,11 +1304,36 @@ const WRITE_TOOL_RE = /^(?:write|edit|patch|create|save|update|delete|remove|app
 const READ_TOOL_RE = /^(?:read|view|open|cat|list|ls|glob|find|grep|search|stat|inspect)/i
 const EXEC_TOOL_RE = /^(?:run_command|bash|sh|shell|exec|terminal|command|cmd|python|node)/i
 
+const HOST_HOME_PREFIX_RE =
+  /(^|[\s"'`(=:@])\/(?:r[o]ot|home\/[^/\s"'`):]+|Users\/[^/\s"'`):]+|sdcard|storage\/emulated\/\d+)(?=\/)/g
+const WIN_HOME_PREFIX_RE = /\b[A-Za-z]:\\Users\\[^\\\s"'`):]+(?=\\)/g
+const FILE_URI_HOME_RE =
+  /file:\/\/\/(?:r[o]ot|home\/[^/\s"'`):]+|Users\/[^/\s"'`):]+|sdcard|storage\/emulated\/\d+)(?=\/)/g
+const INTERNAL_COMPANION_PATH_RE =
+  /(?:^|\/)(?:\.dsh-fish|\.dsh-perch|\.dsh|fishbowl-town|bili-duty|bili-whale|agy-memory|agy-bili|agy-bridge|companion-compact|workfish-compact)(?:\/|$)/i
+
+function isInternalCompanionStatePath(rawPath) {
+  const norm = String(rawPath ?? '').trim().replace(/\\/g, '/')
+  if (!norm) return false
+  return INTERNAL_COMPANION_PATH_RE.test(norm)
+}
+
 function shortPathLabel(rawPath) {
-  const s = String(rawPath ?? '').trim().replace(/\\/g, '/')
+  let s = redactSensitiveText(String(rawPath ?? '').trim())
+    .replace(/\\/g, '/')
+    .replace(/^file:\/\/\/?/i, '')
+    .replace(/:\d+(?:-\d+)?$/, '')
   if (!s) return ''
+  s = s.replace(/^~\/+/, '')
   const parts = s.split('/').filter(Boolean)
-  if (parts.length <= 2) return s
+  while (
+    parts.length > 1 &&
+    /^(?:~|r[o]ot|home|Users|sdcard|storage|emulated|\d+|workspace|repo|projects)$/i.test(parts[0])
+  ) {
+    parts.shift()
+  }
+  if (parts.length === 0) return ''
+  if (parts.length <= 2) return parts.join('/')
   return parts.slice(-2).join('/')
 }
 
@@ -1346,7 +1382,10 @@ export function extractToolCallsInfo(event) {
       name: toolName,
       targetPath: typeof rawPath === 'string' ? rawPath.trim() : '',
       shortPath: shortPathLabel(rawPath),
-      command: typeof rawCmd === 'string' ? rawCmd.trim().replace(/\s+/g, ' ').slice(0, 110) : '',
+      command:
+        typeof rawCmd === 'string'
+          ? redactSensitiveText(rawCmd.trim().replace(/\s+/g, ' ')).slice(0, 110)
+          : '',
       isWrite,
       isRead,
       isExec,
@@ -1384,11 +1423,57 @@ function redactSensitiveText(raw) {
       /\b((?:access_?token|api_?key|secret|password|passwd|sessdata|bili_jct|authorization|cookie)\s*[:=]\s*)([^\s,;'"`&]{6,})/gi,
       '$1[REDACTED]'
     )
+    .replace(FILE_URI_HOME_RE, 'file://~')
+    .replace(HOST_HOME_PREFIX_RE, '$1~')
+    .replace(WIN_HOME_PREFIX_RE, '~')
+}
+
+function looksLikeFileReadOutput(raw) {
+  if (/^Showing lines \d+-\d+ of \d+\b/m.test(raw)) return true
+  const numberedLines = raw.split(/\r?\n/).filter((l) => /^\s*\d+\s*[:→|]\s/.test(l)).length
+  return numberedLines >= 3
+}
+
+function isReadOnlyExecCommand(cmd) {
+  const rawCmd = String(cmd ?? '').trim()
+  if (!rawCmd) return false
+  if (/(?:^|\s)(?:sed\s+-i|tee\b|rm\b|mv\b|cp\b)|(?<![2=])>>?(?!&)/.test(rawCmd)) return false
+  const segments = rawCmd
+    .split(/\s*(?:&&|\|\||;|\|)\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (segments.length === 0) return false
+  let hasMeaningful = false
+  for (const seg of segments) {
+    const cleaned = seg
+      .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*)*/, '')
+      .trim()
+    if (!cleaned || /^cd(?:\s+|$)/.test(cleaned)) continue
+    hasMeaningful = true
+    if (
+      !/^(?:cat|head|tail|sed|awk|grep|egrep|fgrep|rg|find|ls|tree|stat|wc|pwd|which|type|file|git\s+(?:status|log|diff|show|branch))\b/.test(
+        cleaned
+      )
+    ) {
+      return false
+    }
+  }
+  return hasMeaningful
+}
+
+function isLikelySourceCodeLine(line) {
+  return (
+    /^\s*(?:[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,8}:\d+(?::\d+)?:|\d+\s*[:→|])\s/.test(line) ||
+    /^(?:[+-]{1,3}\s|@@\s)/.test(line) ||
+    /^\s*(?:const|let|var|function|async\s+function|export\s+|import\s+|return\b|throw\s+new\b|if\s*\(|else\s+if\s*\(|}\s*catch\b|catch\s*\(|\/\/|\/\*|\*\s|class\s+|def\s+|assert\.|it\s*\(|test\s*\(|describe\s*\()/.test(
+      line
+    )
+  )
 }
 
 /**
  * 从 tool/result 正文中提取高价值工程信号（退出码、测试统计、报错首行、写入确认等），
- * 过滤掉冗长源码全文或大段无关输出，并对常见凭据/令牌做脱敏保护。
+ * 过滤掉冗长源码全文、只读检索命中或大段无关输出，并对凭据与宿主用户目录做脱敏保护。
  */
 export function summarizeToolResultSignal(event, callInfo = null, maxChars = 220) {
   const raw = redactSensitiveText(String(extractEventText(event) ?? '').trim())
@@ -1399,9 +1484,46 @@ export function summarizeToolResultSignal(event, callInfo = null, maxChars = 220
     .map((l) => l.trim())
     .filter(Boolean)
 
+  const explicitError = Boolean(event?.data?.isError || messageRecordOf(event)?.isError)
+  const hasNonZeroExit = /\bCommand exited with code [1-9]\d*\b/i.test(raw)
+  const isReadOutput = Boolean(
+    callInfo?.isRead ||
+      (!callInfo?.isWrite && !hasNonZeroExit && !explicitError && looksLikeFileReadOutput(raw))
+  )
+  if (isReadOutput) {
+    const readFailed =
+      explicitError ||
+      (!/^Showing lines \d+/i.test(lines[0] || '') &&
+        lines.length <= 6 &&
+        /^(?:Error:|Encountered error\b|ENOENT\b|EACCES\b|EPERM\b|Failed to read\b|No such file or directory\b)/i.test(
+          lines[0] || ''
+        ))
+    if (!readFailed) {
+      return {
+        kind: 'read',
+        hasError: false,
+        text: callInfo?.shortPath || callInfo?.name || '文件',
+      }
+    }
+  }
+
+  if (
+    callInfo?.isExec &&
+    !explicitError &&
+    /\bCommand exited with code 0\b/i.test(raw) &&
+    isReadOnlyExecCommand(callInfo.command)
+  ) {
+    return {
+      kind: 'read',
+      hasError: false,
+      text: callInfo.shortPath || '检索',
+    }
+  }
+
   const errorLines = []
   const signalLines = []
   for (const line of lines) {
+    if (isLikelySourceCodeLine(line)) continue
     if (ERROR_SIGNAL_RE.test(line)) {
       if (errorLines.length < 2) errorLines.push(line.slice(0, 140))
     } else if (SUCCESS_SIGNAL_RE.test(line)) {
@@ -1461,6 +1583,7 @@ export function extractWorkAnchors(run) {
   const commitSeen = new Set()
 
   const addFile = (p) => {
+    if (!p || isInternalCompanionStatePath(p)) return
     const label = shortPathLabel(p)
     if (!label || modifiedSeen.has(label) || modifiedFiles.length >= 8) return
     modifiedSeen.add(label)
@@ -1501,14 +1624,16 @@ export function extractWorkAnchors(run) {
       const callId = toolResultCallIdOf(ev)
       const callInfo = callId ? callById.get(callId) ?? null : null
       const raw = String(extractEventText(ev) ?? '')
-      for (const m of raw.matchAll(COMMIT_SHA_RE)) {
-        addCommit(m[1])
-      }
       const sig = summarizeToolResultSignal(ev, callInfo, 160)
+      if (sig.kind !== 'read') {
+        for (const m of raw.matchAll(COMMIT_SHA_RE)) {
+          addCommit(m[1])
+        }
+      }
       if (sig.hasError && sig.text) {
         addErr(sig.text)
       }
-      if (sig.kind === 'write') {
+      if (sig.kind === 'write' && !callInfo?.targetPath) {
         for (const m of raw.matchAll(FILE_PATH_INLINE_RE)) {
           if (m[1]) addFile(m[1])
         }
@@ -1534,6 +1659,7 @@ export function extractWorkAnchors(run) {
 export function appendMissingWorkAnchors(summaryText, run, rawConfig = {}, maxChars = 900) {
   const config = normalizeConfig(rawConfig)
   if (
+    config.includeToolDigest === false ||
     config.appendMissingAnchors === false ||
     config.compactProfile === 'companion' ||
     run?.kind === 'rollup'
@@ -1690,7 +1816,8 @@ export function formatRunForLlm(run, maxInputChars = undefined, rawConfig = {}) 
       hasSubstantiveUser = true
       flushToolResults()
       flushTrivialCmds()
-      lines.push(`${prefix}${userLabel}：${clampText(text, 1200)}`)
+      const speakerLabel = isBridgedUserEvent(event) ? `${userLabel}(桥接)` : userLabel
+      lines.push(`${prefix}${speakerLabel}：${clampText(text, 1200)}`)
     } else if (event.type === 'assistant/message') {
       const calls = extractToolCallsInfo(event)
       for (const c of calls) {
@@ -2103,6 +2230,7 @@ export function summarizeRunLocally(run, rawConfig = {}) {
   const userLabel = config.userName || '用户'
 
   const primaryUserLines = []
+  const bridgedUserLines = []
   const trivialUserCmds = []
   const secondaryLines = []
   let toolResultCount = 0
@@ -2127,11 +2255,14 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     if (event.type === 'user/message') {
       if (isMachineNoiseUserEvent(event)) continue
       if (isWakeUserEvent(event, config.ignoreSourceKinds)) continue
-      const t = clean(extractEventText(event), 220)
+      const bridged = isBridgedUserEvent(event)
+      const t = clean(extractEventText(event), bridged ? 110 : 220)
       if (!t || seen.has(t)) continue
       seen.add(t)
       if (isTrivialUserUtterance(t)) {
         trivialUserCmds.push(t)
+      } else if (bridged) {
+        bridgedUserLines.push(`- 桥接：${t}`)
       } else {
         primaryUserLines.push(`- ${userLabel}：${t}`)
       }
@@ -2160,13 +2291,13 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     return true
   }
 
-  // 第一优先级：用户真正说过的原话绝不被短口令或长回复挤掉
+  // 第一优先级：主人亲口说过的原话绝不被短口令、桥接转发或长回复挤掉
   for (const line of primaryUserLines) {
     if (!tryAppend(line)) break
   }
 
-  // 第二优先级（工具鱼干活锚点）：保留改动文件、关键命令与报错证据
-  if (config.compactProfile !== 'companion') {
+  // 第二优先级（工具鱼干活锚点）：保留改动文件、关键命令与报错证据（受 compactProfile 与 includeToolDigest 控制）
+  if (config.compactProfile !== 'companion' && config.includeToolDigest !== false) {
     const anchors = extractWorkAnchors(run)
     if (anchors.modifiedFiles.length > 0) {
       tryAppend(`- [改动文件] ${anchors.modifiedFiles.slice(0, 6).join(', ')}`)
@@ -2182,13 +2313,25 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     }
   }
 
-  // 第三优先级：空间有余时附带简短回复/备忘
-  for (const line of secondaryLines) {
-    if (!tryAppend(line)) break
+  // 第三优先级：空间有余时附带简短回复/备忘；有主人直发发言时桥接消息降权排在回复之后
+  if (primaryUserLines.length === 0) {
+    for (const line of bridgedUserLines) {
+      if (!tryAppend(line)) break
+    }
+    for (const line of secondaryLines) {
+      if (!tryAppend(line)) break
+    }
+  } else {
+    for (const line of secondaryLines) {
+      if (!tryAppend(line)) break
+    }
+    for (const line of bridgedUserLines) {
+      if (!tryAppend(line)) break
+    }
   }
 
-  // 第三优先级：仅当没有实质用户原话时，简记零散短口令
-  if (primaryUserLines.length === 0 && trivialUserCmds.length > 0) {
+  // 第四优先级：仅当没有实质用户/桥接原话时，简记零散短口令
+  if (primaryUserLines.length === 0 && bridgedUserLines.length === 0 && trivialUserCmds.length > 0) {
     const sample = [...new Set(trivialUserCmds)].slice(0, 4).join(' / ')
     tryAppend(`- 简短操作口令：${sample}（×${trivialUserCmds.length}）`)
   }

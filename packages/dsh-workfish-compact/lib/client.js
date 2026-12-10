@@ -1628,7 +1628,7 @@
                       onClick: () =>
                         setDraft({ ...draft, includeToolDigest: !draft.includeToolDigest }),
                     },
-                    '工具输出精华提取：' + (draft.includeToolDigest ? '开' : '关')
+                    '工具精华与工程锚点：' + (draft.includeToolDigest ? '开（模型/本地均生效）' : '关')
                   ),
                   h(
                     'button',
@@ -1667,7 +1667,7 @@
                   { className: 'dcc-banner' + (draft.useLlm ? '' : ' warn'), key: 'priority-hint' },
                   draft.useLlm
                     ? '摘要配置优先级：P1 路径总控（useLlm=开）> P2 字数硬上限（maxSummaryChars）> P3 用户自定义 summaryPrompt（冲突时压过 compactProfile 默认风格）> P4 指定摘要模型 > 会话模型 > 失败回退本地规则；唤醒过滤：ignoreSourceKinds > 人类聊天桥保底 > 内置唤醒/跨对话桥唤醒过滤。'
-                    : '注意（useLlm=关，仅本地规则模式）：下方摘要提示词（summaryPrompt）、工具精华/锚点补漏与指定模型项均不会生效！当前优先级：P1 useLlm=关 > P2 单条摘要上限（maxSummaryChars，本地摘要核心字数旋钮）> compactProfile（是否附带本地工程锚点）> P5 唤醒过滤（ignoreSourceKinds > 人类聊天桥保底 > 内置/跨对话桥唤醒过滤）。'
+                    : '注意（useLlm=关，仅本地规则模式）：下方摘要提示词（summaryPrompt）、折后锚点补漏与指定模型项均不会生效！当前优先级：P1 useLlm=关 > P2 单条摘要上限（maxSummaryChars）> compactProfile & includeToolDigest（共同决定本地是否附带工程锚点）> P5 唤醒过滤（ignoreSourceKinds > 人类聊天桥降权保底 > 内置/跨对话桥唤醒过滤）。'
                 ),
                 h('div', { className: 'dcc-field' + (draft.useLlm ? '' : ' muted'), key: 'pr' }, [
                   h(

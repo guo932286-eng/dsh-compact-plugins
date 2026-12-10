@@ -69,6 +69,8 @@ const DSH_FISH_WAKE_RPC_RE =
   /^(?:wake|boot|report|letter|sleep|nudge|probe|turn|sys|carry|outing|at|proactive|browse-review|compact|scaffold)[-_]/i
 // 跨对话/桥接自主唤醒 rpcId（不误伤真实聊天桥）
 const BRIDGE_WAKE_RPC_RE = /^(?:agy-bridge|local-agy-bridge|cross-session|bridge-wake)(?:[-_:]|$)/i
+const GENERIC_BRIDGE_WAKE_RPC_RE =
+  /^(?:[0-9a-z]+[-_:])?bridge[-_:](?!(?:dm|private|owner|human)(?:[-_:]|$))[0-9a-z][0-9a-z._:-]*$/i
 // 跨对话桥唤醒正文前缀（如 local-agy-bridge 注入的「[跨对话联动 · 第 1/5 轮 · 来自 ...]」）
 const BRIDGE_WAKE_TEXT_RE =
   /^\s*(?:\[跨对话联动(?:\s*[·•:\-]|\]|\s)|\[(?:BRIDGE[-_\s]?WAKE|CROSS[-_\s]?SESSION(?:[-_\s]?BRIDGE)?)(?:\s*[·•:\-]|\]|\s))/i
@@ -188,6 +190,7 @@ export function isWakeSource(sourceOrKind, ignoreSourceKinds = []) {
   if (rpcId) {
     if (BILI_WHALE_WAKE_RPC_RE.test(rpcId)) return true
     if (BRIDGE_WAKE_RPC_RE.test(rpcId)) return true
+    if (!src.clientTimeZone && GENERIC_BRIDGE_WAKE_RPC_RE.test(rpcId)) return true
     if (!src.clientTimeZone && DSH_FISH_WAKE_RPC_RE.test(rpcId)) return true
   }
 
@@ -217,6 +220,14 @@ export function isWakeUserEvent(event, ignoreSourceKinds = []) {
     return true
   }
   return false
+}
+
+/**
+ * 判断一条 user/message 事件是否来自外部人类聊天桥（source.bridge === true，需低于主人直发消息降权保留）。
+ */
+export function isBridgedUserEvent(event) {
+  if (!event || event.type !== 'user/message' || isOwnTombstone(event)) return false
+  return sourceOf(event)?.bridge === true
 }
 
 export const SUMMARY_HEADER_RE = /^\[(短期记忆摘要|阶段记忆总览)\s+seq\s+(\d+)-(\d+)/
@@ -1338,7 +1349,8 @@ export function formatRunForLlm(run, maxInputChars = 12000, rawConfig = {}) {
       hasSubstantiveUser = true
       flushToolResults()
       flushTrivialCmds()
-      lines.push(`${prefix}${userLabel}：${clampText(text, 1200)}`)
+      const speakerLabel = isBridgedUserEvent(event) ? `${userLabel}(桥接)` : userLabel
+      lines.push(`${prefix}${speakerLabel}：${clampText(text, 1200)}`)
     } else if (event.type === 'assistant/message') {
       const visible = sanitizeTranscriptText(extractAssistantText(event))
       if (!visible) {
@@ -1709,6 +1721,7 @@ export function summarizeRunLocally(run, rawConfig = {}) {
   const userLabel = config.userName || '用户'
 
   const primaryUserLines = []
+  const bridgedUserLines = []
   const trivialUserCmds = []
   const secondaryLines = []
   let toolResultCount = 0
@@ -1733,11 +1746,14 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     if (event.type === 'user/message') {
       if (isMachineNoiseUserEvent(event)) continue
       if (isWakeUserEvent(event, config.ignoreSourceKinds)) continue
-      const t = clean(extractEventText(event), 220)
+      const bridged = isBridgedUserEvent(event)
+      const t = clean(extractEventText(event), bridged ? 110 : 220)
       if (!t || seen.has(t)) continue
       seen.add(t)
       if (isTrivialUserUtterance(t)) {
         trivialUserCmds.push(t)
+      } else if (bridged) {
+        bridgedUserLines.push(`- 桥接：${t}`)
       } else {
         primaryUserLines.push(`- ${userLabel}：${t}`)
       }
@@ -1766,18 +1782,30 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     return true
   }
 
-  // 第一优先级：用户真正说过的原话绝不被短口令或长回复挤掉
+  // 第一优先级：主人亲口说过的原话绝不被短口令、桥接转发或长回复挤掉
   for (const line of primaryUserLines) {
     if (!tryAppend(line)) break
   }
 
-  // 第二优先级：空间有余时附带简短回复/备忘
-  for (const line of secondaryLines) {
-    if (!tryAppend(line)) break
+  // 第二优先级：空间有余时附带简短回复/备忘；有主人直发发言时桥接消息降权排在回复之后
+  if (primaryUserLines.length === 0) {
+    for (const line of bridgedUserLines) {
+      if (!tryAppend(line)) break
+    }
+    for (const line of secondaryLines) {
+      if (!tryAppend(line)) break
+    }
+  } else {
+    for (const line of secondaryLines) {
+      if (!tryAppend(line)) break
+    }
+    for (const line of bridgedUserLines) {
+      if (!tryAppend(line)) break
+    }
   }
 
-  // 第三优先级：仅当没有实质用户原话时，简记零散短口令
-  if (primaryUserLines.length === 0 && trivialUserCmds.length > 0) {
+  // 第三优先级：仅当没有实质用户/桥接原话时，简记零散短口令
+  if (primaryUserLines.length === 0 && bridgedUserLines.length === 0 && trivialUserCmds.length > 0) {
     const sample = [...new Set(trivialUserCmds)].slice(0, 4).join(' / ')
     tryAppend(`- 简短操作口令：${sample}（×${trivialUserCmds.length}）`)
   }
