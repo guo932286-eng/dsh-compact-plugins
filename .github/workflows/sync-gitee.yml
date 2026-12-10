@@ -1,0 +1,33 @@
+name: Sync to Gitee
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mirror main and tags to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: ${{ vars.GITEE_OWNER || 'guo-yuxuan123456' }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || 'dsh-compact-plugins' }}
+        run: |
+          if [ -z "${GITEE_TOKEN}" ]; then
+            echo "GITEE_TOKEN not configured; skipping Gitee mirror."
+            exit 0
+          fi
+          ASKPASS_SCRIPT=$(mktemp)
+          chmod 700 "${ASKPASS_SCRIPT}"
+          printf '#!/bin/sh\ncase "$1" in\n  *Username*) printf "%%s\\n" "${GITEE_OWNER}" ;;\n  *) printf "%%s\\n" "${GITEE_TOKEN}" ;;\nesac\n' > "${ASKPASS_SCRIPT}"
+          trap 'rm -f "${ASKPASS_SCRIPT}"' EXIT
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${ASKPASS_SCRIPT}" \
+            git push --force "https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" "HEAD:refs/heads/main" --tags

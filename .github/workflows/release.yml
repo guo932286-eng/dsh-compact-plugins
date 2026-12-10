@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.0.0)'
+        description: 'Release tag name (e.g. v1.0.1)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.0.1'
 
 permissions:
   contents: write
@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
@@ -92,3 +94,40 @@ jobs:
               --title "${RELEASE_TAG}：纯陪伴版 v${COMPANION_VER} + 工具鱼双轨版 v${WORKFISH_VER}" \
               --notes-file /tmp/release-notes.md
           fi
+
+      - name: Sync Git branches & tags to Gitee (optional)
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: ${{ vars.GITEE_OWNER || 'guo-yuxuan123456' }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || 'dsh-compact-plugins' }}
+        run: |
+          if [ -z "${GITEE_TOKEN}" ]; then
+            echo "GITEE_TOKEN not configured; skipping Gitee git sync."
+            exit 0
+          fi
+          ASKPASS_SCRIPT=$(mktemp)
+          chmod 700 "${ASKPASS_SCRIPT}"
+          printf '#!/bin/sh\ncase "$1" in\n  *Username*) printf "%%s\\n" "${GITEE_OWNER}" ;;\n  *) printf "%%s\\n" "${GITEE_TOKEN}" ;;\nesac\n' > "${ASKPASS_SCRIPT}"
+          trap 'rm -f "${ASKPASS_SCRIPT}"' EXIT
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${ASKPASS_SCRIPT}" \
+            git push --force "https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" "HEAD:refs/heads/main" --tags
+
+      - name: Sync Release & .tgz assets to Gitee (optional)
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: ${{ vars.GITEE_OWNER || 'guo-yuxuan123456' }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || 'dsh-compact-plugins' }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_NOTES_FILE: /tmp/release-notes.md
+        run: |
+          if [ -z "${GITEE_TOKEN}" ]; then
+            echo "GITEE_TOKEN not configured; skipping Gitee release sync."
+            exit 0
+          fi
+          COMPANION_VER=$(node -p "require('./packages/dsh-companion-compact/package.json').version")
+          WORKFISH_VER=$(node -p "require('./packages/dsh-workfish-compact/package.json').version")
+          export RELEASE_TITLE="${RELEASE_TAG}：纯陪伴版 v${COMPANION_VER} + 工具鱼双轨版 v${WORKFISH_VER}"
+          node scripts/sync-gitee-release.mjs \
+            "dist/dsh-companion-compact-${COMPANION_VER}.tgz" \
+            "dist/dsh-workfish-compact-${WORKFISH_VER}.tgz" \
+            "dist/SHA256SUMS.txt"
