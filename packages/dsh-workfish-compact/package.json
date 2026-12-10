@@ -3,6 +3,16 @@
   "version": "0.1.0",
   "description": "DSH 通用工具鱼（干活+陪伴双轨）长对话记忆压缩插件：支持工具输出精华提取、工程锚点自动抽取与折后补漏、按 seq/关键词只读回查原话、旧摘要二级合拢及网页完整工作台。",
   "license": "MIT",
+  "author": "guo932286-eng",
+  "homepage": "https://github.com/guo932286-eng/dsh-compact-plugins/tree/main/packages/dsh-workfish-compact#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/guo932286-eng/dsh-compact-plugins.git",
+    "directory": "packages/dsh-workfish-compact"
+  },
+  "bugs": {
+    "url": "https://github.com/guo932286-eng/dsh-compact-plugins/issues"
+  },
   "type": "module",
   "main": "lib/index.js",
   "exports": {
