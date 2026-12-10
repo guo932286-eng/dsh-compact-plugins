@@ -18,7 +18,7 @@
     "packages/*"
   ],
   "scripts": {
-    "test": "npm test --workspace=packages/dsh-companion-compact && npm test --workspace=packages/dsh-workfish-compact",
+    "test": "node --test packages/dsh-companion-compact/test/compact.test.mjs && node --test packages/dsh-workfish-compact/test/compact.test.mjs",
     "pack:all": "node scripts/pack-all.mjs"
   },
   "engines": {

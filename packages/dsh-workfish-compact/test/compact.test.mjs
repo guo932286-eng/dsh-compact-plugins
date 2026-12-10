@@ -388,7 +388,7 @@ test('3. 工具层 workfish_compact_config、只读 recall、Web API、二级合
 
   // 6. client.js 独立挂载为 dsh-workfish-compact（不与 dsh-companion-compact 冲突）
   const clientSrc = fs.readFileSync(
-    path.resolve(process.cwd(), 'lib/client.js'),
+    new URL('../lib/client.js', import.meta.url),
     'utf8'
   )
   const loaded = []

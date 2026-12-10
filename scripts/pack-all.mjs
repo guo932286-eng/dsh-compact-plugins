@@ -18,7 +18,7 @@ const checksumLines = []
 for (const dir of pkgDirs) {
   const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'))
   console.log(`\n==> Testing ${pkg.name}@${pkg.version}`)
-  execFileSync('npm', ['test'], { cwd: dir, stdio: 'inherit' })
+  execFileSync(process.execPath, ['--test', 'test/compact.test.mjs'], { cwd: dir, stdio: 'inherit' })
 
   console.log(`==> Packing ${pkg.name}@${pkg.version}`)
   execFileSync('npm', ['pack', '--pack-destination', distDir], { cwd: dir, stdio: 'inherit' })
