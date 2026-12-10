@@ -182,6 +182,20 @@ test('2. 折后工程锚点自动补漏 + 本地双轨兜底 + 纯工程执行�
   assert.match(localText, /\[改动文件\] src\/auth\.mjs/)
   assert.match(localText, /\[报错\]/)
 
+  // 报错行与命令中的敏感凭据应被自动脱敏
+  const secretErrSig = summarizeToolResultSignal(
+    {
+      seq: 99,
+      type: 'tool/result',
+      content: 'HTTP 401 Error: Authorization: Bearer secret_token_1234567890 api_key=sk-abcdef1234567890',
+    },
+    { name: 'run_command', isExec: true }
+  )
+  assert.equal(secretErrSig.hasError, true)
+  assert.equal(secretErrSig.text.includes('secret_token_1234567890'), false)
+  assert.equal(secretErrSig.text.includes('sk-abcdef1234567890'), false)
+  assert.match(secretErrSig.text, /\[REDACTED\]/)
+
   // 纯工程干活段（无聊天文字，仅有写文件和报错）：hybrid 模式应判为有实质内容，companion 判为无
   const pureWorkOnly = [events[5], events[6], events[7]]
   assert.equal(hasDialogueContent(pureWorkOnly, { compactProfile: 'hybrid' }), true)

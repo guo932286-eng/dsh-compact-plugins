@@ -1361,12 +1361,23 @@ function toolResultCallIdOf(event) {
   ).trim()
 }
 
+function redactSensitiveText(raw) {
+  return String(raw ?? '')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/\b(?:sk|ghp|gho|ghu|ghs|ghr|fbo|xoxb|xoxp)-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+    .replace(/\b(fbo_)[A-Za-z0-9_-]{6,}\b/gi, '$1[REDACTED]')
+    .replace(
+      /\b((?:access_?token|api_?key|secret|password|passwd|sessdata|bili_jct|authorization|cookie)\s*[:=]\s*)([^\s,;'"`&]{6,})/gi,
+      '$1[REDACTED]'
+    )
+}
+
 /**
  * 从 tool/result 正文中提取高价值工程信号（退出码、测试统计、报错首行、写入确认等），
- * 过滤掉冗长源码全文或大段无关输出。
+ * 过滤掉冗长源码全文或大段无关输出，并对常见凭据/令牌做脱敏保护。
  */
 export function summarizeToolResultSignal(event, callInfo = null, maxChars = 220) {
-  const raw = String(extractEventText(event) ?? '').trim()
+  const raw = redactSensitiveText(String(extractEventText(event) ?? '').trim())
   if (!raw) return { kind: 'empty', hasError: false, text: '' }
 
   const lines = raw
@@ -1443,14 +1454,14 @@ export function extractWorkAnchors(run) {
   }
 
   const addCmd = (c) => {
-    const s = String(c ?? '').trim().slice(0, 90)
+    const s = redactSensitiveText(String(c ?? '').trim()).slice(0, 90)
     if (!s || cmdSeen.has(s) || commands.length >= 4) return
     cmdSeen.add(s)
     commands.push(s)
   }
 
   const addErr = (e) => {
-    const s = String(e ?? '').trim().slice(0, 120)
+    const s = redactSensitiveText(String(e ?? '').trim()).slice(0, 120)
     if (!s || errSeen.has(s) || errors.length >= 3) return
     errSeen.add(s)
     errors.push(s)
@@ -1527,7 +1538,9 @@ export function appendMissingWorkAnchors(summaryText, run, rawConfig = {}, maxCh
   const missingCommits = anchors.commits.filter((c) => !lower.includes(c.toLowerCase()))
   const needsErrorHint =
     anchors.errors.length > 0 &&
-    !/(?:报错|错误|失败|error|fail|exception|修复|bug)/i.test(summaryText)
+    !/(?:报错|错误|失败|error|fail|exception|修复|修正|已解决|已调通|bug|fixed|resolved)/i.test(
+      summaryText
+    )
 
   const extras = []
   if (missingFiles.length > 0) {
