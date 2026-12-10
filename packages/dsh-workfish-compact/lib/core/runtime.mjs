@@ -22,7 +22,7 @@ import {
   redactSensitiveText,
   selectRunsForRange,
 } from './planner.mjs'
-import { readZstdFileBoundedSync } from './zstd.mjs'
+import { streamZstdFileLinesSync } from './zstd.mjs'
 
 export { hasActiveHostCompaction }
 
@@ -30,6 +30,24 @@ const MAX_DEBUG_LOG_BYTES = 2 * 1024 * 1024
 const MAX_NOISE_RUNS_PER_TURN = 45
 export const MAX_SEQ_SPAN = 10000
 export const MAX_EXPANDED_SEQS = 10000
+export const MAX_SESSION_EVENTS = 250_000
+
+const RELEVANT_EVENT_TYPES = Object.freeze(
+  new Set([
+    'system/message',
+    'developer/message',
+    'user/message',
+    'assistant/message',
+    'tool/result',
+    'tool/call',
+    'turn/start',
+    'turn/end',
+    'compaction/start',
+    'compaction/end',
+    'request/header',
+    'model/selection',
+  ])
+)
 
 const defaultInFlightSessions = new Set()
 
@@ -101,6 +119,65 @@ export function expandSeqRanges(raw) {
   return expanded
 }
 
+function slimParsedSessionEvent(parsed, maxSeqExclusive) {
+  if (!parsed || typeof parsed !== 'object' || parsed.type === 'session') {
+    return null
+  }
+  if (
+    Number.isFinite(maxSeqExclusive) &&
+    typeof parsed.seq === 'number' &&
+    parsed.seq >= maxSeqExclusive
+  ) {
+    return null
+  }
+  if (
+    typeof parsed.type === 'string' &&
+    parsed.surfaceOp === undefined &&
+    !RELEVANT_EVENT_TYPES.has(parsed.type)
+  ) {
+    return null
+  }
+  if (parsed.type === 'request/header') {
+    const cfg = parsed.data?.header?.config ?? parsed.data?.config
+    const slimCfg =
+      cfg && typeof cfg === 'object'
+        ? {
+            ...(cfg.provider !== undefined ? { provider: cfg.provider } : {}),
+            ...(cfg.model !== undefined ? { model: cfg.model } : {}),
+          }
+        : {}
+    return {
+      ...(typeof parsed.seq === 'number' ? { seq: parsed.seq } : {}),
+      type: 'request/header',
+      ...(parsed.time !== undefined ? { time: parsed.time } : {}),
+      data: { header: { config: slimCfg } },
+    }
+  }
+  if (parsed.type === 'assistant/message' && parsed.data && typeof parsed.data === 'object') {
+    delete parsed.data.stream
+    delete parsed.data.usage
+    delete parsed.data.providerMetadata
+    const content = parsed.data?.message?.content
+    if (Array.isArray(content)) {
+      for (const part of content) {
+        if (
+          part &&
+          (part.type === 'reasoning' ||
+            part.type === 'thinking' ||
+            part.type === 'redacted_thinking')
+        ) {
+          delete part.signature
+          delete part.providerMetadata
+        }
+      }
+    }
+  }
+  if (parsed.sourceEventSeqs !== undefined) {
+    parsed.sourceEventSeqs = expandSeqRanges(parsed.sourceEventSeqs)
+  }
+  return parsed
+}
+
 export function readSessionFileEvents(sessionId, dshHome, options = {}) {
   try {
     if (!sessionId || !dshHome) return null
@@ -131,32 +208,61 @@ export function readSessionFileEvents(sessionId, dshHome, options = {}) {
     }
     if (!targetFile) return null
 
-    const decoded = readZstdFileBoundedSync(targetFile, {
-      maxCompressedBytes: options?.maxCompressedBytes,
-      maxOutputBytes: options?.maxOutputBytes,
-      onWarning: (msg) => {
-        if (typeof options?.onWarning === 'function') {
-          options.onWarning(msg)
-        }
-        logWarn(options?.ctx, `读取会话 ${sid} 归档时出现异常：${msg}`)
-      },
-    })
-    const text = decoded.text
-    if (!text) return null
     const events = []
-    for (const line of text.split('\n')) {
-      if (!line.trim()) continue
-      try {
-        const parsed = JSON.parse(line)
-        if (parsed && parsed.type !== 'session') {
-          if (parsed.sourceEventSeqs !== undefined) {
-            parsed.sourceEventSeqs = expandSeqRanges(parsed.sourceEventSeqs)
+    let pendingFrameEvents = []
+    let eventCapExceeded = false
+    const maxSeqExclusive = Number.isFinite(options?.maxSeqExclusive)
+      ? options.maxSeqExclusive
+      : undefined
+
+    const stats = streamZstdFileLinesSync(
+      targetFile,
+      {
+        onLine: (line) => {
+          if (!line || !line.trim()) return true
+          try {
+            const parsed = JSON.parse(line)
+            const slimmed = slimParsedSessionEvent(parsed, maxSeqExclusive)
+            if (!slimmed) return true
+            if (events.length + pendingFrameEvents.length >= MAX_SESSION_EVENTS) {
+              eventCapExceeded = true
+              return false
+            }
+            pendingFrameEvents.push(slimmed)
+          } catch {
+            // 跳过坏行
           }
-          events.push(parsed)
-        }
-      } catch {
-        // 跳过坏行
+          return true
+        },
+        onFrameEnd: (ok) => {
+          if (ok && pendingFrameEvents.length > 0) {
+            for (const ev of pendingFrameEvents) {
+              events.push(ev)
+            }
+          }
+          pendingFrameEvents = []
+        },
+      },
+      {
+        maxCompressedBytes: options?.maxCompressedBytes,
+        maxOutputBytes: options?.maxOutputBytes,
+        onWarning: (msg) => {
+          if (typeof options?.onWarning === 'function') {
+            options.onWarning(msg)
+          }
+          logWarn(options?.ctx, `读取会话 ${sid} 归档时出现异常：${msg}`)
+        },
       }
+    )
+
+    if (eventCapExceeded) {
+      const capMsg = `会话事件数超过 ${MAX_SESSION_EVENTS} 条上限，已中止读取`
+      options?.onWarning?.(capMsg)
+      logWarn(options?.ctx, `读取会话 ${sid} 归档时出现异常：${capMsg}`)
+      return null
+    }
+    if (stats.bombDetected || stats.limitExceeded) {
+      return null
     }
     return events.length ? events : null
   } catch {
@@ -188,7 +294,11 @@ async function resolveLiveEventsOnly(ctx, session, sessionId, customGetEvents, d
       return [...session.log]
     }
     if (typeof firstSeq === 'number' && firstSeq > 0) {
-      const diskEvents = readSessionFileEvents(sessionId, dshHome, { ...options, ctx })
+      const diskEvents = readSessionFileEvents(sessionId, dshHome, {
+        ...options,
+        ctx,
+        maxSeqExclusive: firstSeq,
+      })
       if (Array.isArray(diskEvents) && diskEvents.length > 0) {
         const prefix = diskEvents.filter((e) => typeof e?.seq === 'number' && e.seq < firstSeq)
         return [...prefix, ...session.log]

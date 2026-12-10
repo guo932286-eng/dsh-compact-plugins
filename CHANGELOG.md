@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-10（v1.0.6）
+
+### `dsh-companion-compact` v0.1.9 & `dsh-workfish-compact` v0.1.6（超大/分叉长会话流式 `.zstd` 解码重构，两版同步）
+- **彻底解决超长会话与分叉会话（`> 64 MB` 未压缩 / `> 32 MB` 压缩）读不到历史的问题**：新增 `streamZstdFileLinesSync()`（按 `64 KB` 滑窗扫帧 + `512 KB` 输入 / `1 MB` 输出可复用块同步流式解压 + 逐行 JSONL 回调），解除原 `64 MB` 整档字符上限导致的“解压 `69.1 MB` 即被截断并返回 `null`（越长的会话越压不了）”死结，单行上限 `16 MB`、流式读取总上限放宽至 `2 GB`（压缩档 `256 MB`）且保留近乎恒定的极低峰值内存占用。
+- **读取时按行实时瘦身，砍掉冷日志里无用的体积膨胀**：`readSessionFileEvents()` 在流式解析 JSONL 时直接丢弃非 surface/非核心遥测事件（如 `step/start`、`step/end`、`agent/inbox/spliced`、`todo/write`）、将 `request/header` 仅保留 `provider`/`model`（剥离动辄百 KB 的工具目录）并清除 `assistant/message` 里的冗余 `data.stream` SSE 增量快照与 `usage`，同时将事件条数上限保护在 `250,000` 条。
+- **保留精确压缩炸弹防护**：在 `1 MB` 流式解压循环内实时监控压缩比，仅当累计输出超过 `64 MB` 且压缩膨胀率超过 `1000:1` 时立即判定为 zstd 炸弹并 fail-closed 中止告警（正常长会话通常为 `2:1`–`150:1`，不受任何误伤；显式传入 `maxOutputBytes` 仍严格按字节限额生效）。
+
 ## 2026-12-10（v1.0.5）
 
 ### `dsh-companion-compact` v0.1.8 & `dsh-workfish-compact` v0.1.5（安全与健壮性全面审计加固，两版同步）

@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -2387,6 +2388,165 @@ test('16. v0.1.8 安全与健壮性审计全面回归（H1-H2 / M1-M7 / L1-L4 / 
   const webCorrupt = await mockHttpCall(l4Handler, 'POST', '/companion-compact/api/config', { enabled: false })
   assert.equal(webCorrupt.status, 409)
   assert.equal(webCorrupt.json.code, 'config-corrupted')
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('17. v0.1.9 超大单帧分叉会话（>32MB 压缩 / >70MB 原文）流式读档、实时瘦身与真 Zstd 炸弹拦截', () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const longDir = path.join(dshHome, 'sessions', 'session-long-72mb')
+  fs.mkdirSync(longDir, { recursive: true })
+  const bigArchivePath = path.join(longDir, 'session.v4.jsonl.zstd')
+
+  const pool = Array.from({ length: 64 }, () => crypto.randomBytes(6144).toString('base64'))
+  const lines = []
+  let rawBytes = 0
+  let seq = 1
+  while (rawBytes < 84 * 1024 * 1024) {
+    const b1 = pool[seq & 63]
+    const b2 = pool[(seq * 13 + 7) & 63]
+    const batch = []
+    if (seq === 1 || seq % 150 === 1) {
+      batch.push(
+        JSON.stringify({
+          seq: seq++,
+          type: 'request/header',
+          data: {
+            header: {
+              config: { provider: 'deepseek', model: 'deepseek-chat' },
+              tools: `${b1}${b2}${b1}`,
+            },
+          },
+        })
+      )
+    }
+    batch.push(JSON.stringify({ seq: seq++, type: 'turn/start' }))
+    batch.push(JSON.stringify({ seq: seq++, type: 'step/start', data: { step: seq } }))
+    batch.push(
+      JSON.stringify({
+        seq: seq++,
+        type: 'user/message',
+        surfaceOp: 'append',
+        content: `用户第 ${seq} 轮日常与陪伴沟通 ${b1.slice(0, 600)}`,
+      })
+    )
+    batch.push(
+      JSON.stringify({
+        seq: seq++,
+        type: 'assistant/message',
+        surfaceOp: 'append',
+        data: {
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: `助手第 ${seq} 轮回复：${b2.slice(0, 600)}` }],
+          },
+          stream: [{ type: 'text-delta', index: 0, text: `${b1}${b2}` }],
+          usage: { inputTokens: 100, outputTokens: 50 },
+        },
+      })
+    )
+    batch.push(JSON.stringify({ seq: seq++, type: 'turn/end' }))
+    const chunkText = `${batch.join('\n')}\n`
+    rawBytes += Buffer.byteLength(chunkText)
+    lines.push(chunkText)
+  }
+
+  const headerFrame = zlib.zstdCompressSync(
+    Buffer.from(`${JSON.stringify({ type: 'session', id: 'long-72mb' })}\n`, 'utf8')
+  )
+  const giantSingleFrame = zlib.zstdCompressSync(Buffer.from(lines.join(''), 'utf8'), {
+    params: { [zlib.constants.ZSTD_c_compressionLevel]: 1 },
+  })
+  lines.length = 0
+
+  const lastSeqStart = seq
+  const tailEvents = [
+    { seq: seq++, type: 'turn/start' },
+    {
+      seq: seq++,
+      type: 'user/message',
+      surfaceOp: 'append',
+      content: '这是超过 70MB 之后最新追加的真实对话，必须能完整读到。',
+    },
+    {
+      seq: seq++,
+      type: 'assistant/message',
+      surfaceOp: 'append',
+      content: '收到，最新一轮已正常保留在表面上下文中。',
+    },
+    { seq: seq++, type: 'turn/end' },
+  ]
+  const lastSeq = seq - 1
+  const tailFrame = zlib.zstdCompressSync(
+    Buffer.from(`${tailEvents.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8')
+  )
+
+  const fd = fs.openSync(bigArchivePath, 'w')
+  try {
+    fs.writeSync(fd, headerFrame)
+    fs.writeSync(fd, giantSingleFrame)
+    fs.writeSync(fd, tailFrame)
+  } finally {
+    fs.closeSync(fd)
+  }
+
+  const stat = fs.statSync(bigArchivePath)
+  assert.ok(stat.size > 32 * 1024 * 1024, `expected > 32MB compressed, got ${stat.size}`)
+  assert.ok(rawBytes > 70 * 1024 * 1024, `expected > 70MB raw, got ${rawBytes}`)
+
+  const bigWarnings = []
+  const bigEvents = readSessionFileEvents('long-72mb', dshHome, {
+    onWarning: (w) => bigWarnings.push(w),
+  })
+  assert.ok(Array.isArray(bigEvents) && bigEvents.length > 0)
+  assert.deepEqual(bigWarnings, [])
+  assert.equal(bigEvents[0].seq, 1)
+  assert.equal(bigEvents[bigEvents.length - 1].seq, lastSeq)
+  assert.equal(
+    bigEvents.some((e) => e.type === 'step/start'),
+    false
+  )
+  const reqHeader = bigEvents.find((e) => e.type === 'request/header')
+  assert.equal(reqHeader?.data?.header?.config?.provider, 'deepseek')
+  assert.equal(reqHeader?.data?.header?.config?.model, 'deepseek-chat')
+  assert.equal(reqHeader?.data?.header?.tools, undefined)
+  const asstEvent = bigEvents.find((e) => e.type === 'assistant/message' && e.seq < lastSeqStart)
+  assert.equal(asstEvent?.data?.stream, undefined)
+  assert.equal(asstEvent?.data?.usage, undefined)
+  assert.ok(String(asstEvent?.data?.message?.content?.[0]?.text || '').includes('助手第'))
+
+  const plan = planCompaction(bigEvents, {
+    ...DEFAULT_CONFIG,
+    thresholdChars: 5000,
+    keepRecentTurns: 1,
+  })
+  assert.equal(plan.shouldCompact, true)
+  assert.ok(plan.runs.length > 0)
+
+  const recall = recallRawEvents(bigEvents, {
+    query: '70MB 之后最新追加',
+    config: DEFAULT_CONFIG,
+  })
+  assert.equal(recall.ok, true)
+  assert.match(recall.text, /这是超过 70MB 之后最新追加的真实对话/)
+
+  // 真实压缩炸弹（~8KB 压缩 -> 150MB 重复字符）：无需显式 maxOutputBytes 即被高膨胀率护栏快速熔断
+  const realBombDir = path.join(dshHome, 'sessions', 'session-real-zstd-bomb')
+  fs.mkdirSync(realBombDir, { recursive: true })
+  const bombPlain = Buffer.alloc(150 * 1024 * 1024, 0x61)
+  const bombComp = zlib.zstdCompressSync(bombPlain)
+  assert.ok(bombComp.length < 20 * 1024)
+  fs.writeFileSync(path.join(realBombDir, 'session.v4.jsonl.zstd'), bombComp)
+
+  const bombWarnings = []
+  const t0 = Date.now()
+  const bombRes = readSessionFileEvents('real-zstd-bomb', dshHome, {
+    onWarning: (w) => bombWarnings.push(w),
+  })
+  assert.ok(Date.now() - t0 < 500)
+  assert.equal(bombRes, null)
+  assert.equal(bombWarnings.some((w) => /膨胀率|炸弹/.test(w)), true)
 
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })

@@ -59,7 +59,7 @@
 下载后执行：
 
 ```sh
-dsh plugin --profile web add ./dsh-companion-compact-0.1.8.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.1.9.tgz
 ```
 
 ### 方式二：从本地目录链接安装

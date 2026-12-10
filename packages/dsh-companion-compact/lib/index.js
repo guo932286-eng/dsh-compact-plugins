@@ -33,6 +33,7 @@ import {
   decompressZstdBufferDetailed,
   decompressZstdBufferResilient,
   scanCompleteZstdFrames,
+  streamZstdFileLinesSync,
 } from './core/zstd.mjs'
 import { registerWebApi } from './web-api.mjs'
 
@@ -47,6 +48,7 @@ export {
   runCompactionForSession,
   runSelfCheck,
   scanCompleteZstdFrames,
+  streamZstdFileLinesSync,
 }
 
 export const name = 'dsh-companion-compact'

@@ -1,6 +1,6 @@
 {
   "name": "dsh-companion-compact",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "DSH 通用陪伴 / 养鱼长对话短期记忆压缩插件：基于 surfaceOp 原位非破坏性折叠早期过程，优先保留用户实质原话与日常细节，自动兼容 dsh-fish、dsh-dafeiyu-life、bili-whale 及任意自定义陪伴会话。",
   "license": "MIT",
   "author": "guo932286-eng",
