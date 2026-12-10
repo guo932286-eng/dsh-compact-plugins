@@ -1,0 +1,79 @@
+{
+  "name": "dsh-workfish-compact",
+  "version": "0.1.0",
+  "description": "DSH 通用工具鱼（干活+陪伴双轨）长对话记忆压缩插件：支持工具输出精华提取、工程锚点自动抽取与折后补漏、按 seq/关键词只读回查原话、旧摘要二级合拢及网页完整工作台。",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/compact.test.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-fish",
+    "workfish",
+    "companion",
+    "compact",
+    "memory",
+    "surfaceOp"
+  ],
+  "engines": {
+    "node": ">=22.15.0",
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
+    },
+    "compatibility": {
+      "dsh": ">=0.2.1-rc.2 <0.3.0-0",
+      "profiles": [
+        "web",
+        "desktop",
+        "headless"
+      ]
+    }
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "工具鱼压缩",
+      "en": "Workfish Compact"
+    },
+    "icon": "summary",
+    "contributes": {
+      "panels": [
+        {
+          "id": "workfish-compact",
+          "title": {
+            "zh": "工具鱼记忆压缩",
+            "en": "Workfish Compact"
+          },
+          "icon": "summary",
+          "placement": [
+            "session.tab",
+            "features",
+            "chat.panel"
+          ],
+          "presentation": "sheet"
+        }
+      ]
+    }
+  }
+}

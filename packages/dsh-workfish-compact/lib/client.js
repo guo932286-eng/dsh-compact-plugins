@@ -1,0 +1,1843 @@
+;(function boot() {
+  const loader = typeof window !== 'undefined' ? window.__ModuleLoader__ : null
+  if (!loader || typeof loader.load !== 'function') return
+
+  loader.load({
+    id: 'dsh-workfish-compact',
+    factory: (require) => {
+      const module = { exports: {} }
+      const exports = module.exports
+      Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' })
+
+      const React = require('react')
+      const { createElement: h, useCallback, useEffect, useMemo, useRef, useState } = React
+
+      const NS = 'dsh-workfish-compact'
+      const API = '/workfish-compact/api'
+      const STYLE_ID = 'dsh-workfish-compact-style'
+
+      const isObj = (v) => v != null && typeof v === 'object' && !Array.isArray(v)
+      const rangeKey = (r) => r.startSeq + '-' + r.endSeq
+
+      function ensureStyle() {
+        if (typeof document === 'undefined' || !document.head) return
+        if (document.getElementById(STYLE_ID)) return
+        const el = document.createElement('style')
+        el.id = STYLE_ID
+        el.textContent = [
+          '.dcc{--dcc-bg:#fff;--dcc-fg:#1c1f24;--dcc-muted:#6b7280;--dcc-line:#e5e7eb;--dcc-soft:#f6f7f9;--dcc-accent:#2f6fed;--dcc-warn:#b45309;--dcc-bad:#c0392b;--dcc-good:#137a4b;color:var(--dcc-fg);font-size:14px;line-height:1.5;display:flex;flex-direction:column;gap:12px;max-width:900px;padding:4px 2px 28px}',
+          '@media (prefers-color-scheme:dark){.dcc{--dcc-bg:#191c21;--dcc-fg:#e7e9ee;--dcc-muted:#9aa2b1;--dcc-line:#2c313a;--dcc-soft:#21262d;--dcc-accent:#7aa2ff;--dcc-warn:#f0b35b;--dcc-bad:#ff8a80;--dcc-good:#6fd6a3}}',
+          '.dcc-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}',
+          '.dcc-title{font-size:16px;font-weight:600}',
+          '.dcc-sub{color:var(--dcc-muted);font-size:12px;margin:0}',
+          '.dcc-card{background:var(--dcc-bg);border:1px solid var(--dcc-line);border-radius:12px;padding:14px 16px;box-shadow:0 1px 2px rgba(16,24,40,.04);display:flex;flex-direction:column;gap:10px}',
+          '.dcc-card h3{margin:0;font-size:13px;font-weight:600;color:var(--dcc-muted);letter-spacing:.02em}',
+          '.dcc-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+          '.dcc-between{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+          '.dcc-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px}',
+          '.dcc-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}',
+          '.dcc-stat{border:1px solid var(--dcc-line);background:var(--dcc-soft);border-radius:10px;padding:8px 10px}',
+          '.dcc-stat-k{font-size:11px;color:var(--dcc-muted)}',
+          '.dcc-stat-v{font-size:14px;font-weight:600;margin-top:2px}',
+          '.dcc-field{display:flex;flex-direction:column;gap:4px}',
+          '.dcc-field label{font-size:12px;color:var(--dcc-muted);font-weight:500}',
+          '.dcc-input,.dcc-select,.dcc-textarea{width:100%;box-sizing:border-box;border:1px solid var(--dcc-line);background:var(--dcc-soft);color:var(--dcc-fg);border-radius:8px;padding:7px 10px;font:inherit;font-size:13px}',
+          '.dcc-textarea{min-height:110px;resize:vertical;line-height:1.45}',
+          '.dcc-btn{border:1px solid var(--dcc-line);background:var(--dcc-soft);color:var(--dcc-fg);border-radius:8px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer;white-space:nowrap}',
+          '.dcc-btn:hover:not(:disabled){border-color:var(--dcc-accent)}',
+          '.dcc-btn.primary{background:var(--dcc-accent);border-color:var(--dcc-accent);color:#fff}',
+          '.dcc-btn.warn{color:var(--dcc-warn);border-color:rgba(180,83,9,.45)}',
+          '.dcc-btn.danger{color:var(--dcc-bad);border-color:rgba(192,57,43,.4)}',
+          '.dcc-btn:disabled{opacity:.55;cursor:not-allowed}',
+          '.dcc-btn.sm{padding:4px 9px;font-size:12px}',
+          '.dcc-btn.on{border-color:var(--dcc-accent);color:var(--dcc-accent);font-weight:600}',
+          '.dcc-pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;border:1px solid var(--dcc-line);background:var(--dcc-soft);border-radius:999px;padding:3px 10px}',
+          '.dcc-pill.good{color:var(--dcc-good);border-color:rgba(19,122,75,.4)}',
+          '.dcc-pill.warn{color:var(--dcc-warn);border-color:rgba(180,83,9,.4)}',
+          '.dcc-pill.bad{color:var(--dcc-bad);border-color:rgba(192,57,43,.4)}',
+          '.dcc-list{display:flex;flex-direction:column;gap:8px;max-height:340px;overflow:auto}',
+          '.dcc-item{display:flex;align-items:center;justify-content:space-between;gap:10px;border:1px solid var(--dcc-line);background:var(--dcc-soft);border-radius:10px;padding:9px 11px}',
+          '.dcc-item.selected{border-color:var(--dcc-accent);box-shadow:0 0 0 1px var(--dcc-accent) inset}',
+          '.dcc-item-main{min-width:0;flex:1 1 auto}',
+          '.dcc-item-title{font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+          '.dcc-item-meta{font-size:12px;color:var(--dcc-muted);word-break:break-all}',
+          '.dcc-run{border:1px solid var(--dcc-line);background:var(--dcc-soft);border-radius:10px;padding:9px 11px;display:flex;gap:10px;align-items:flex-start;cursor:pointer}',
+          '.dcc-run.checked{border-color:var(--dcc-accent);background:var(--dcc-bg)}',
+          '.dcc-run input[type="checkbox"]{margin-top:3px;flex:0 0 auto}',
+          '.dcc-run-body{min-width:0;flex:1 1 auto;display:flex;flex-direction:column;gap:4px}',
+          '.dcc-quote{font-size:12px;color:var(--dcc-fg);margin:0;padding-left:8px;border-left:2px solid var(--dcc-line);word-break:break-word}',
+          '.dcc-quote.muted{color:var(--dcc-muted)}',
+          '.dcc-banner{border:1px solid var(--dcc-line);background:var(--dcc-soft);border-radius:10px;padding:9px 12px;font-size:12.5px}',
+          '.dcc-banner.warn{border-color:rgba(180,83,9,.45);color:var(--dcc-warn);background:rgba(180,83,9,.07)}',
+          '.dcc-banner.good{border-color:rgba(19,122,75,.45);color:var(--dcc-good);background:rgba(19,122,75,.07)}',
+          '.dcc-confirm{border:1px dashed var(--dcc-warn);border-radius:10px;padding:10px 12px;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:rgba(180,83,9,.07)}',
+          '.dcc-pre{margin:0;padding:10px;border:1px solid var(--dcc-line);border-radius:8px;background:var(--dcc-soft);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word;max-height:240px;overflow:auto}',
+          '.dcc-note{font-size:12.5px;margin:0}',
+          '.dcc-note.ok{color:var(--dcc-good)}',
+          '.dcc-note.bad{color:var(--dcc-bad)}',
+          '@media (max-width:640px){.dcc-item{flex-direction:column;align-items:flex-start}.dcc-grid{grid-template-columns:1fr}.dcc-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}',
+        ].join('\n')
+        document.head.appendChild(el)
+      }
+
+      async function http(method, path, body) {
+        const init = {
+          method,
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+        }
+        if (body !== undefined) init.body = JSON.stringify(body)
+        const res = await globalThis.fetch(API + path, init)
+        let json = null
+        try {
+          json = await res.json()
+        } catch {
+          json = null
+        }
+        if (!res.ok || !isObj(json) || json.ok !== true) {
+          const error = new Error((isObj(json) && json.error) || 'HTTP ' + res.status)
+          error.status = res.status
+          error.code = isObj(json) ? json.code : ''
+          throw error
+        }
+        return json.data
+      }
+
+      function matchBadgeText(s) {
+        switch (s.matchReason) {
+          case 'bound_session':
+            return '已手动绑定'
+          case 'auto_detected':
+            return '自动识别 (' + (s.matchSources || []).join(', ') + ')'
+          case 'matched_workdir':
+            return '工作区目录命中'
+          case 'mode_all':
+            return '全部会话模式'
+          case 'excluded':
+            return '已排除'
+          case 'ephemeral_town_session':
+            return '临时小镇已跳过'
+          default:
+            return '未纳入'
+        }
+      }
+
+      function runKindLabel(run) {
+        if (run.kind === 'rollup') return '二级合拢'
+        if (run.kind === 'coalesce') return '摘要合并'
+        if (run.kind === 'scrub') return '噪音清洗'
+        if (run.isNoiseOnly || run.isProcessOnly) return '纯过程/唤醒'
+        return '对话摘要'
+      }
+
+      function optInt(str) {
+        const t = String(str ?? '').trim()
+        if (!t) return undefined
+        const n = Number(t)
+        return Number.isFinite(n) ? Math.floor(n) : undefined
+      }
+
+      function WorkfishCompactSection() {
+        ensureStyle()
+        const [data, setData] = useState(null)
+        const [busy, setBusy] = useState('')
+        const [err, setErr] = useState('')
+        const [note, setNote] = useState('')
+        const [workdirInput, setWorkdirInput] = useState('')
+        const [sessionSearch, setSessionSearch] = useState('')
+        const [sessionFilter, setSessionFilter] = useState('all')
+        const [draft, setDraft] = useState(null)
+
+        // 工作台状态
+        const [selectedSid, setSelectedSid] = useState('')
+        const [inspectData, setInspectData] = useState(null)
+        const [wbKeepTurns, setWbKeepTurns] = useState('')
+        const [wbSeqStart, setWbSeqStart] = useState('')
+        const [wbSeqEnd, setWbSeqEnd] = useState('')
+        const [wbModeLlm, setWbModeLlm] = useState('follow')
+        const [checkedMap, setCheckedMap] = useState({})
+        const [previewData, setPreviewData] = useState(null)
+        const [compactReceipt, setCompactReceipt] = useState(null)
+        const [confirmCompact, setConfirmCompact] = useState(false)
+        const [showSummaries, setShowSummaries] = useState(false)
+        const [expandedSummarySeq, setExpandedSummarySeq] = useState(null)
+        const [recallData, setRecallData] = useState(null)
+        const [recallQuery, setRecallQuery] = useState('')
+        const [recallIncludeTools, setRecallIncludeTools] = useState(false)
+
+        // 日志状态
+        const [showLogs, setShowLogs] = useState(false)
+        const [logData, setLogData] = useState(null)
+        const [confirmClearLog, setConfirmClearLog] = useState(false)
+
+        const alive = useRef(true)
+        const workbenchRef = useRef(null)
+        useEffect(() => {
+          alive.current = true
+          return () => {
+            alive.current = false
+          }
+        }, [])
+
+        const syncDraft = useCallback((nextData) => {
+          const cfg = nextData?.config
+          if (!cfg) return
+          setDraft({
+            compactProfile: cfg.compactProfile || 'hybrid',
+            includeToolDigest: cfg.includeToolDigest !== false,
+            appendMissingAnchors: cfg.appendMissingAnchors !== false,
+            thresholdChars: String(cfg.thresholdChars ?? 70000),
+            keepRecentTurns: String(cfg.keepRecentTurns ?? 8),
+            maxSummaryChars: String(cfg.maxSummaryChars ?? 900),
+            assistantName: cfg.assistantName ?? '',
+            userName: cfg.userName ?? '',
+            useLlm: cfg.useLlm !== false,
+            summarizationProvider: cfg.summarizationProvider ?? '',
+            summarizationModel: cfg.summarizationModel ?? '',
+            maxRunsPerTurn: String(cfg.maxRunsPerTurn ?? 2),
+            llmTimeoutMs: String(cfg.llmTimeoutMs ?? 45000),
+            rollupEnabled: cfg.rollupEnabled !== false,
+            rollupMinTombstones: String(cfg.rollupMinTombstones ?? 12),
+            rollupKeepRecentTombstones: String(cfg.rollupKeepRecentTombstones ?? 8),
+            rollupBatchSize: String(cfg.rollupBatchSize ?? 8),
+            rollupMaxSummaryChars: String(cfg.rollupMaxSummaryChars ?? 1400),
+            ignoreSourceKinds: Array.isArray(cfg.ignoreSourceKinds)
+              ? cfg.ignoreSourceKinds.join(', ')
+              : '',
+            debug: cfg.debug === true,
+            summaryPrompt: cfg.summaryPrompt ?? '',
+          })
+          setWbKeepTurns((prev) => (prev === '' ? String(cfg.keepRecentTurns ?? 8) : prev))
+        }, [])
+
+        const applyInspection = useCallback((nextInspect) => {
+          setInspectData(nextInspect)
+          const nextChecked = {}
+          const runs = Array.isArray(nextInspect?.candidateRuns) ? nextInspect.candidateRuns : []
+          for (const run of runs) {
+            nextChecked[rangeKey(run)] = true
+          }
+          setCheckedMap(nextChecked)
+        }, [])
+
+        const inspectSession = useCallback(
+          async (sid, overrides = {}) => {
+            if (!sid) return
+            setBusy('inspect')
+            setErr('')
+            setPreviewData(null)
+            setConfirmCompact(false)
+            try {
+              const params = new URLSearchParams()
+              params.set('sessionId', sid)
+              const keepVal =
+                overrides.keepTurns !== undefined ? overrides.keepTurns : optInt(wbKeepTurns)
+              const startVal =
+                overrides.seqStart !== undefined ? overrides.seqStart : optInt(wbSeqStart)
+              const endVal = overrides.seqEnd !== undefined ? overrides.seqEnd : optInt(wbSeqEnd)
+              if (keepVal !== undefined) params.set('keepRecentTurns', String(keepVal))
+              if (startVal !== undefined) params.set('seqStart', String(startVal))
+              if (endVal !== undefined) params.set('seqEnd', String(endVal))
+              const res = await http('GET', '/session/inspect?' + params.toString())
+              if (!alive.current) return
+              applyInspection(res)
+            } catch (e) {
+              if (alive.current) setErr(String(e?.message || e || '会话检视失败'))
+            } finally {
+              if (alive.current) setBusy('')
+            }
+          },
+          [applyInspection, wbKeepTurns, wbSeqStart, wbSeqEnd]
+        )
+
+        const refresh = useCallback(async () => {
+          setBusy('load')
+          setErr('')
+          try {
+            const next = await http('GET', '/status')
+            if (!alive.current) return
+            setData(next)
+            syncDraft(next)
+            const list = Array.isArray(next?.sessions) ? next.sessions : []
+            if (!selectedSid && list.length > 0) {
+              const firstSid = list[0].sessionId
+              setSelectedSid(firstSid)
+              setWbKeepTurns(String(next?.config?.keepRecentTurns ?? 8))
+              const ins = await http(
+                'GET',
+                '/session/inspect?sessionId=' + encodeURIComponent(firstSid)
+              )
+              if (alive.current) applyInspection(ins)
+            }
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '加载失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }, [applyInspection, selectedSid, syncDraft])
+
+        useEffect(() => {
+          refresh()
+        }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+        const runAction = async (label, path, body, okMsg) => {
+          setBusy(label)
+          setErr('')
+          setNote('')
+          try {
+            const next = await http('POST', path, body)
+            if (!alive.current) return
+            setData(next)
+            syncDraft(next)
+            if (okMsg) setNote(okMsg)
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '操作失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }
+
+        const selectAndInspect = async (sid) => {
+          setSelectedSid(sid)
+          setCompactReceipt(null)
+          setPreviewData(null)
+          setRecallData(null)
+          setConfirmCompact(false)
+          if (sid) {
+            await inspectSession(sid)
+            try {
+              workbenchRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+            } catch {
+              // ignore
+            }
+          } else {
+            setInspectData(null)
+          }
+        }
+
+        const runRecall = async ({ startSeq, endSeq, query, includeTools } = {}) => {
+          if (!selectedSid) return
+          setBusy('recall')
+          setErr('')
+          try {
+            const qs = ['sessionId=' + encodeURIComponent(selectedSid)]
+            if (Number.isFinite(startSeq) && Number.isFinite(endSeq)) {
+              qs.push('startSeq=' + startSeq, 'endSeq=' + endSeq)
+            } else if (typeof query === 'string' && query.trim()) {
+              qs.push('query=' + encodeURIComponent(query.trim()))
+            }
+            if (includeTools) qs.push('includeTools=true')
+            const res = await http('GET', '/session/recall?' + qs.join('&'))
+            if (alive.current) setRecallData(res)
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '回查原话失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }
+
+        const cfg = data?.config || {}
+        const auto = data?.autoDetected || {}
+        const sessions = Array.isArray(data?.sessions) ? data.sessions : []
+
+        const filteredSessions = useMemo(() => {
+          const q = sessionSearch.trim().toLowerCase()
+          return sessions.filter((s) => {
+            if (sessionFilter === 'matched' && !s.matched) return false
+            if (sessionFilter === 'unmatched' && s.matched) return false
+            if (!q) return true
+            const hay = [s.title, s.sessionId, s.alias, s.cwd, s.model, s.provider]
+              .filter(Boolean)
+              .join(' ')
+              .toLowerCase()
+            return hay.includes(q)
+          })
+        }, [sessions, sessionSearch, sessionFilter])
+
+        const candidateRuns = Array.isArray(inspectData?.candidateRuns)
+          ? inspectData.candidateRuns
+          : []
+        const selectedRuns = useMemo(
+          () => candidateRuns.filter((r) => Boolean(checkedMap[rangeKey(r)])),
+          [candidateRuns, checkedMap]
+        )
+        const selectedRawChars = useMemo(
+          () => selectedRuns.reduce((sum, r) => sum + Number(r.rawChars || 0), 0),
+          [selectedRuns]
+        )
+
+        const buildWorkbenchPayload = (extra = {}) => {
+          const useLlm =
+            wbModeLlm === 'llm' ? true : wbModeLlm === 'local' ? false : undefined
+          return {
+            sessionId: selectedSid,
+            selectedRanges: selectedRuns.map((r) => ({
+              startSeq: r.startSeq,
+              endSeq: r.endSeq,
+            })),
+            keepRecentTurns: optInt(wbKeepTurns),
+            seqStart: optInt(wbSeqStart),
+            seqEnd: optInt(wbSeqEnd),
+            ...(useLlm !== undefined ? { useLlm } : {}),
+            ...extra,
+          }
+        }
+
+        const handlePreview = async () => {
+          if (!selectedSid || selectedRuns.length === 0) return
+          setBusy('preview')
+          setErr('')
+          setNote('')
+          setCompactReceipt(null)
+          try {
+            const res = await http('POST', '/session/preview', buildWorkbenchPayload())
+            if (!alive.current) return
+            setPreviewData(res)
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '预览生成失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }
+
+        const handleCompactExecute = async () => {
+          if (!selectedSid || selectedRuns.length === 0) return
+          setBusy('compact')
+          setErr('')
+          setNote('')
+          try {
+            const res = await http(
+              'POST',
+              '/session/compact',
+              buildWorkbenchPayload({ force: true, confirm: true })
+            )
+            if (!alive.current) return
+            setConfirmCompact(false)
+            setPreviewData(null)
+            setCompactReceipt(res.result)
+            if (res.inspection) applyInspection(res.inspection)
+            if (res.status) {
+              setData(res.status)
+              syncDraft(res.status)
+            }
+            if (res.result?.executed) {
+              setNote('已写入 ' + (res.result.count || 0) + ' 条短期记忆摘要到该会话')
+            } else {
+              setNote('本次未写入：' + (res.result?.reason || '无需折叠'))
+            }
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '执行压缩失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }
+
+        const loadLogs = async () => {
+          setBusy('logs')
+          setErr('')
+          try {
+            const res = await http('GET', '/logs')
+            if (alive.current) setLogData(res)
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '读取日志失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }
+
+        const clearLogs = async () => {
+          setBusy('clear-logs')
+          setErr('')
+          try {
+            await http('POST', '/logs/clear', { confirm: true })
+            if (!alive.current) return
+            setConfirmClearLog(false)
+            setLogData((prev) => ({ ...(prev || {}), lines: [] }))
+            setNote('已清空调试日志')
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '清空日志失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }
+
+        const m = inspectData?.metrics || null
+        const existingSummaries = Array.isArray(inspectData?.existingSummaries)
+          ? inspectData.existingSummaries
+          : []
+        const isAutoOn = cfg.autoCompact !== false
+        const isMasterOn = cfg.enabled !== false
+
+        return h('div', { className: 'dcc' }, [
+          h('div', { className: 'dcc-head', key: 'head' }, [
+            h('div', { key: 't' }, [
+              h('div', { className: 'dcc-title', key: 'h' }, '工具鱼记忆压缩 · 干活+陪伴双轨工作台'),
+              h(
+                'p',
+                { className: 'dcc-sub', key: 's' },
+                '同时兼顾日常原话与工程干活：提取工具改动/报错精华、折后自动补齐漏掉的改动文件锚点、支持按 seq/关键词只读回查原话与旧摘要二级合拢。'
+              ),
+            ]),
+            h(
+              'button',
+              {
+                key: 'ref',
+                type: 'button',
+                className: 'dcc-btn',
+                disabled: Boolean(busy),
+                onClick: refresh,
+              },
+              busy === 'load' ? '刷新中…' : '刷新全局状态'
+            ),
+          ]),
+
+          // 1. 总开关、自动触发开关与匹配策略
+          h('div', { className: 'dcc-card', key: 'strategy' }, [
+            h('h3', { key: 'h3' }, '1. 总开关、自动触发与匹配策略'),
+            h('div', { className: 'dcc-row', key: 'toggles' }, [
+              h(
+                'button',
+                {
+                  key: 'en',
+                  type: 'button',
+                  className: 'dcc-btn ' + (isMasterOn ? 'primary' : ''),
+                  disabled: Boolean(busy),
+                  onClick: () =>
+                    runAction(
+                      'toggle',
+                      '/config',
+                      { enabled: !isMasterOn },
+                      isMasterOn ? '已停用记忆压缩总开关' : '已开启记忆压缩总开关'
+                    ),
+                },
+                isMasterOn ? '总开关：已开启' : '总开关：已停用'
+              ),
+              h(
+                'button',
+                {
+                  key: 'auto',
+                  type: 'button',
+                  className: 'dcc-btn ' + (isAutoOn ? 'on' : 'warn'),
+                  disabled: Boolean(busy),
+                  onClick: () =>
+                    runAction(
+                      'toggle-auto',
+                      '/config',
+                      { autoCompact: !isAutoOn },
+                      isAutoOn
+                        ? '已关闭后台自动压缩（切为纯手动操作模式）'
+                        : '已开启对话结束后的后台自动压缩'
+                    ),
+                },
+                isAutoOn
+                  ? '后台自动压缩：已开启（对话结束自动折叠）'
+                  : '后台自动压缩：已关闭（仅手动操作）'
+              ),
+              h(
+                'button',
+                {
+                  key: 'ad',
+                  type: 'button',
+                  className: 'dcc-btn',
+                  disabled: Boolean(busy),
+                  onClick: () =>
+                    runAction(
+                      'detect',
+                      '/config',
+                      { autoDetectPlugins: !(cfg.autoDetectPlugins !== false) },
+                      '已更新自动识别设置'
+                    ),
+                },
+                '自动识别养鱼插件：' + (cfg.autoDetectPlugins !== false ? '开' : '关')
+              ),
+              h('div', { className: 'dcc-field', key: 'prof', style: { minWidth: '215px' } }, [
+                h(
+                  'select',
+                  {
+                    className: 'dcc-select',
+                    value: cfg.compactProfile || 'hybrid',
+                    disabled: Boolean(busy),
+                    onChange: (e) =>
+                      runAction(
+                        'profile',
+                        '/config',
+                        { compactProfile: e.target.value },
+                        '已切换压缩风格档位'
+                      ),
+                  },
+                  [
+                    h('option', { value: 'hybrid', key: 'hy' }, '风格：干活+陪伴双轨（推荐）'),
+                    h('option', { value: 'work', key: 'wk' }, '风格：偏工程干活（判决/文件/报错）'),
+                    h('option', { value: 'companion', key: 'cp' }, '风格：偏日常陪伴（纯原话优先）'),
+                  ]
+                ),
+              ]),
+              h('div', { className: 'dcc-field', key: 'mode', style: { minWidth: '215px' } }, [
+                h(
+                  'select',
+                  {
+                    className: 'dcc-select',
+                    value: cfg.targetMode || 'auto',
+                    disabled: Boolean(busy),
+                    onChange: (e) =>
+                      runAction(
+                        'mode',
+                        '/config',
+                        { targetMode: e.target.value },
+                        '已切换匹配模式'
+                      ),
+                  },
+                  [
+                    h('option', { value: 'auto', key: 'auto' }, '自动识别陪伴插件 + 手动绑定'),
+                    h('option', { value: 'manual', key: 'manual' }, '仅手动绑定的会话与目录'),
+                    h('option', { value: 'all', key: 'all' }, '全部会话（自动跳过小镇临时房）'),
+                  ]
+                ),
+              ]),
+            ]),
+            !isAutoOn
+              ? h(
+                  'div',
+                  { className: 'dcc-banner warn', key: 'manual-tip' },
+                  '当前处于「纯手动操作模式」：任何对话结束都不会在后台自动触发压缩；你可以完全依靠下方「3. 会话检视与选区压缩工作台」或在当前对话里主动触发。'
+                )
+              : null,
+            h('div', { className: 'dcc-row', key: 'auto-summary' }, [
+              h(
+                'span',
+                { className: 'dcc-pill ' + ((auto.dshFish?.length || 0) > 0 ? 'good' : ''), key: 'f' },
+                'dsh-fish：' + (auto.dshFish?.length || 0)
+              ),
+              h(
+                'span',
+                { className: 'dcc-pill ' + ((auto.dafeiyuLife?.length || 0) > 0 ? 'good' : ''), key: 'd' },
+                'dafeiyu-life：' + (auto.dafeiyuLife?.length || 0)
+              ),
+              h(
+                'span',
+                { className: 'dcc-pill ' + ((auto.biliWhale?.length || 0) > 0 ? 'good' : ''), key: 'w' },
+                'bili-whale：' + (auto.biliWhale?.length || 0)
+              ),
+              h(
+                'span',
+                { className: 'dcc-pill ' + ((auto.dshPerch?.length || 0) > 0 ? 'good' : ''), key: 'p' },
+                'dsh-perch：' + (auto.dshPerch?.length || 0)
+              ),
+            ]),
+            data?.configPath
+              ? h('p', { className: 'dcc-sub', key: 'cfgp' }, '配置文件：' + data.configPath)
+              : null,
+          ]),
+
+          // 2. 会话列表与工作区目录管理
+          h('div', { className: 'dcc-card', key: 'bindings' }, [
+            h('h3', { key: 'h3' }, '2. 会话列表与工作区目录管理'),
+            h('div', { className: 'dcc-row', key: 'wd-add' }, [
+              h('input', {
+                key: 'wd-in',
+                className: 'dcc-input',
+                style: { flex: '1 1 240px' },
+                placeholder: '输入工作区目录路径（该目录下所有对话自动开启压缩）',
+                value: workdirInput,
+                onChange: (e) => setWorkdirInput(e.target.value),
+              }),
+              h(
+                'button',
+                {
+                  key: 'wd-btn',
+                  type: 'button',
+                  className: 'dcc-btn',
+                  disabled: Boolean(busy) || !workdirInput.trim(),
+                  onClick: () => {
+                    const dir = workdirInput.trim()
+                    setWorkdirInput('')
+                    runAction('wd-add', '/workdir', { op: 'add', workdir: dir }, '已添加绑定目录')
+                  },
+                },
+                '绑定目录'
+              ),
+            ]),
+            Array.isArray(cfg.workdirs) && cfg.workdirs.length > 0
+              ? h(
+                  'div',
+                  { className: 'dcc-row', key: 'wd-list' },
+                  cfg.workdirs.map((dir) =>
+                    h('span', { className: 'dcc-pill good', key: dir }, [
+                      h('span', { key: 't' }, dir),
+                      h(
+                        'button',
+                        {
+                          key: 'rm',
+                          type: 'button',
+                          className: 'dcc-btn sm danger',
+                          disabled: Boolean(busy),
+                          onClick: () =>
+                            runAction('wd-rm', '/workdir', { op: 'remove', workdir: dir }, '已移除目录'),
+                        },
+                        '移除'
+                      ),
+                    ])
+                  )
+                )
+              : h('p', { className: 'dcc-sub', key: 'wd-empty' }, '暂未绑定固定工作区目录。'),
+
+            h('div', { className: 'dcc-between', key: 's-filter' }, [
+              h('input', {
+                key: 'q',
+                className: 'dcc-input',
+                style: { flex: '1 1 220px', maxWidth: '380px' },
+                placeholder: '搜索会话标题 / ID / 目录 / 模型…',
+                value: sessionSearch,
+                onChange: (e) => setSessionSearch(e.target.value),
+              }),
+              h('div', { className: 'dcc-row', key: 'tabs' }, [
+                ['all', '全部 (' + sessions.length + ')'],
+                ['matched', '已纳入'],
+                ['unmatched', '未纳入'],
+              ].map(([key, label]) =>
+                h(
+                  'button',
+                  {
+                    key,
+                    type: 'button',
+                    className: 'dcc-btn sm ' + (sessionFilter === key ? 'on' : ''),
+                    onClick: () => setSessionFilter(key),
+                  },
+                  label
+                )
+              )),
+            ]),
+
+            filteredSessions.length === 0
+              ? h(
+                  'p',
+                  { className: 'dcc-sub', key: 'no-s' },
+                  data?.listError
+                    ? '会话列表读取失败：' + data.listError
+                    : sessions.length === 0
+                      ? '当前暂无未归档会话。'
+                      : '没有符合筛选条件的会话。'
+                )
+              : h(
+                  'div',
+                  { className: 'dcc-list', key: 's-list' },
+                  filteredSessions.map((s) =>
+                    h(
+                      'div',
+                      {
+                        className: 'dcc-item ' + (selectedSid === s.sessionId ? 'selected' : ''),
+                        key: s.sessionId,
+                      },
+                      [
+                        h('div', { className: 'dcc-item-main', key: 'm' }, [
+                          h(
+                            'div',
+                            { className: 'dcc-item-title', key: 'tt' },
+                            (s.title || '未命名会话') + ' (' + s.alias + ')'
+                          ),
+                          h(
+                            'div',
+                            { className: 'dcc-item-meta', key: 'mt' },
+                            [s.model || s.provider, s.cwd, matchBadgeText(s)].filter(Boolean).join(' · ')
+                          ),
+                        ]),
+                        h('div', { className: 'dcc-row', key: 'ops' }, [
+                          h(
+                            'button',
+                            {
+                              key: 'ins',
+                              type: 'button',
+                              className: 'dcc-btn sm ' + (selectedSid === s.sessionId ? 'on' : ''),
+                              disabled: Boolean(busy),
+                              onClick: () => selectAndInspect(s.sessionId),
+                            },
+                            '检视 / 选区压缩'
+                          ),
+                          !s.isExplicitlyBound
+                            ? h(
+                                'button',
+                                {
+                                  key: 'b',
+                                  type: 'button',
+                                  className: 'dcc-btn sm primary',
+                                  disabled: Boolean(busy),
+                                  onClick: () =>
+                                    runAction(
+                                      'bind',
+                                      '/session',
+                                      { op: 'bind', sessionId: s.sessionId },
+                                      '已绑定会话'
+                                    ),
+                                },
+                                '绑定'
+                              )
+                            : null,
+                          !s.isExplicitlyExcluded
+                            ? h(
+                                'button',
+                                {
+                                  key: 'u',
+                                  type: 'button',
+                                  className: 'dcc-btn sm danger',
+                                  disabled: Boolean(busy),
+                                  onClick: () =>
+                                    runAction(
+                                      'unbind',
+                                      '/session',
+                                      { op: 'unbind', sessionId: s.sessionId },
+                                      '已排除会话'
+                                    ),
+                                },
+                                '排除'
+                              )
+                            : null,
+                          s.isExplicitlyBound || s.isExplicitlyExcluded
+                            ? h(
+                                'button',
+                                {
+                                  key: 'r',
+                                  type: 'button',
+                                  className: 'dcc-btn sm',
+                                  disabled: Boolean(busy),
+                                  onClick: () =>
+                                    runAction(
+                                      'reset',
+                                      '/session',
+                                      { op: 'reset', sessionId: s.sessionId },
+                                      '已恢复自动规则'
+                                    ),
+                                },
+                                '恢复自动'
+                              )
+                            : null,
+                        ]),
+                      ]
+                    )
+                  )
+                ),
+          ]),
+
+          // 3. 会话检视与选区手动压缩工作台
+          h('div', { className: 'dcc-card', key: 'workbench', ref: workbenchRef }, [
+            h('div', { className: 'dcc-between', key: 'wb-head' }, [
+              h('h3', { key: 'h3' }, '3. 会话检视与选区手动压缩工作台'),
+              h('div', { className: 'dcc-row', key: 'wb-pick' }, [
+                h(
+                  'select',
+                  {
+                    className: 'dcc-select',
+                    style: { minWidth: '230px', maxWidth: '340px' },
+                    value: selectedSid,
+                    disabled: Boolean(busy),
+                    onChange: (e) => selectAndInspect(e.target.value),
+                  },
+                  [
+                    h('option', { value: '', key: '_empty' }, '— 选择要检视的会话 —'),
+                    ...sessions.map((s) =>
+                      h(
+                        'option',
+                        { value: s.sessionId, key: s.sessionId },
+                        (s.title || '未命名会话') + ' (' + s.alias + ')'
+                      )
+                    ),
+                  ]
+                ),
+                h(
+                  'button',
+                  {
+                    key: 'wb-ref',
+                    type: 'button',
+                    className: 'dcc-btn sm',
+                    disabled: Boolean(busy) || !selectedSid,
+                    onClick: () => inspectSession(selectedSid),
+                  },
+                  busy === 'inspect' ? '检视中…' : '刷新检视'
+                ),
+              ]),
+            ]),
+
+            !selectedSid
+              ? h('p', { className: 'dcc-sub', key: 'wb-none' }, '请在上方会话列表点击「检视 / 选区压缩」或从下拉框选择会话。')
+              : !inspectData
+                ? h('p', { className: 'dcc-sub', key: 'wb-loading' }, '正在读取会话表面状态…')
+                : [
+                    h('div', { className: 'dcc-row', key: 'wb-badges' }, [
+                      h(
+                        'span',
+                        { className: 'dcc-pill ' + (inspectData.isLive ? 'good' : ''), key: 'live' },
+                        inspectData.isLive ? '内存活跃会话' : '磁盘冷会话（.zstd 只读检视）'
+                      ),
+                      h(
+                        'span',
+                        { className: 'dcc-pill ' + (inspectData.match?.matched ? 'good' : ''), key: 'match' },
+                        matchBadgeText({
+                          matchReason: inspectData.match?.reason,
+                          matchSources: inspectData.match?.sources,
+                        })
+                      ),
+                      inspectData.inFlight
+                        ? h('span', { className: 'dcc-pill warn', key: 'fly' }, '压缩执行中')
+                        : null,
+                    ]),
+
+                    m
+                      ? h('div', { className: 'dcc-stats', key: 'stats' }, [
+                          h('div', { className: 'dcc-stat', key: 'chars' }, [
+                            h('div', { className: 'dcc-stat-k', key: 'k' }, '活跃上下文 / 阈值'),
+                            h(
+                              'div',
+                              { className: 'dcc-stat-v', key: 'v' },
+                              m.activeChars.toLocaleString() + ' / ' + m.thresholdChars.toLocaleString() + ' 字'
+                            ),
+                          ]),
+                          h('div', { className: 'dcc-stat', key: 'nodes' }, [
+                            h('div', { className: 'dcc-stat-k', key: 'k' }, '总事件 / 活跃节点'),
+                            h('div', { className: 'dcc-stat-v', key: 'v' }, m.totalEvents + ' 条 / ' + m.activeNodes + ' 个'),
+                          ]),
+                          h('div', { className: 'dcc-stat', key: 'turns' }, [
+                            h('div', { className: 'dcc-stat-k', key: 'k' }, '总轮数 / 保护线'),
+                            h(
+                              'div',
+                              { className: 'dcc-stat-v', key: 'v' },
+                              m.totalTurns + ' 轮 / 留近 ' + m.keepRecentTurns + ' 轮'
+                            ),
+                          ]),
+                          h('div', { className: 'dcc-stat', key: 'sum' }, [
+                            h('div', { className: 'dcc-stat-k', key: 'k' }, '已有摘要 / 候选片段'),
+                            h(
+                              'div',
+                              { className: 'dcc-stat-v', key: 'v' },
+                              m.existingSummaryCount + ' 条 / ' + m.candidateRunCount + ' 段'
+                            ),
+                          ]),
+                        ])
+                      : null,
+
+                    !isMasterOn
+                      ? h('div', { className: 'dcc-banner warn', key: 'w-off' }, '全局总开关已停用（enabled=false），仅可预览草稿；如需执行写入请先开启总开关。')
+                      : null,
+                    inspectData.match?.reason === 'excluded'
+                      ? h('div', { className: 'dcc-banner warn', key: 'w-ex' }, '该会话处于排除列表，无法执行压缩写入；如需压缩请先在上方点击「恢复自动」或「绑定」。')
+                      : null,
+                    m?.hasOpenTurn
+                      ? h('div', { className: 'dcc-banner', key: 'w-open' }, '检测到当前有一轮尚未结束的对话，已自动纳入末尾保护线，不会被折叠。')
+                      : null,
+                    m?.hasActiveCompaction
+                      ? h('div', { className: 'dcc-banner warn', key: 'w-hc' }, '宿主原生压缩（compaction/start）正在运行，此时写入将自动让路避免冲突。')
+                      : null,
+                    m?.hasDshWorldActivity
+                      ? h('div', { className: 'dcc-banner warn', key: 'w-world' }, '检测到 dsh-world 世界线活动（其自带免工具压缩引擎），不建议在同一会话重复混用两套压缩。')
+                      : null,
+
+                    h('div', { className: 'dcc-grid', key: 'wb-ctrl' }, [
+                      h('div', { className: 'dcc-field', key: 'kt' }, [
+                        h('label', null, '本次保留最近轮数（不改全局配置）'),
+                        h('input', {
+                          className: 'dcc-input',
+                          type: 'number',
+                          min: 0,
+                          value: wbKeepTurns,
+                          onChange: (e) => setWbKeepTurns(e.target.value),
+                        }),
+                      ]),
+                      h('div', { className: 'dcc-field', key: 'ss' }, [
+                        h('label', null, '自定义起始 seq（可选）'),
+                        h('input', {
+                          className: 'dcc-input',
+                          type: 'number',
+                          placeholder: '留空从最早开始',
+                          value: wbSeqStart,
+                          onChange: (e) => setWbSeqStart(e.target.value),
+                        }),
+                      ]),
+                      h('div', { className: 'dcc-field', key: 'se' }, [
+                        h('label', null, '自定义结束 seq（可选）'),
+                        h('input', {
+                          className: 'dcc-input',
+                          type: 'number',
+                          placeholder: '留空到保护线截止',
+                          value: wbSeqEnd,
+                          onChange: (e) => setWbSeqEnd(e.target.value),
+                        }),
+                      ]),
+                      h('div', { className: 'dcc-field', key: 'llm-m' }, [
+                        h('label', null, '本次摘要方式'),
+                        h(
+                          'select',
+                          {
+                            className: 'dcc-select',
+                            value: wbModeLlm,
+                            onChange: (e) => setWbModeLlm(e.target.value),
+                          },
+                          [
+                            h('option', { value: 'follow', key: 'follow' }, '跟随全局设置'),
+                            h('option', { value: 'llm', key: 'llm' }, '模型生成摘要 (LLM)'),
+                            h('option', { value: 'local', key: 'local' }, '仅本地规则（零额度）'),
+                          ]
+                        ),
+                      ]),
+                    ]),
+
+                    h('div', { className: 'dcc-row', key: 'wb-recalc' }, [
+                      h(
+                        'button',
+                        {
+                          key: 'rc',
+                          type: 'button',
+                          className: 'dcc-btn sm',
+                          disabled: Boolean(busy),
+                          onClick: () => inspectSession(selectedSid),
+                        },
+                        '按以上范围重算候选片段'
+                      ),
+                      wbSeqStart || wbSeqEnd
+                        ? h(
+                            'button',
+                            {
+                              key: 'clr',
+                              type: 'button',
+                              className: 'dcc-btn sm',
+                              disabled: Boolean(busy),
+                              onClick: () => {
+                                setWbSeqStart('')
+                                setWbSeqEnd('')
+                                inspectSession(selectedSid, { seqStart: undefined, seqEnd: undefined })
+                              },
+                            },
+                            '清空 seq 范围'
+                          )
+                        : null,
+                    ]),
+
+                    h('div', { className: 'dcc-between', key: 'sel-bar' }, [
+                      h('div', { className: 'dcc-row', key: 'sel-btns' }, [
+                        h(
+                          'button',
+                          {
+                            key: 'all',
+                            type: 'button',
+                            className: 'dcc-btn sm',
+                            disabled: candidateRuns.length === 0,
+                            onClick: () => {
+                              const next = {}
+                              for (const r of candidateRuns) next[rangeKey(r)] = true
+                              setCheckedMap(next)
+                            },
+                          },
+                          '全选'
+                        ),
+                        h(
+                          'button',
+                          {
+                            key: 'none',
+                            type: 'button',
+                            className: 'dcc-btn sm',
+                            disabled: candidateRuns.length === 0,
+                            onClick: () => setCheckedMap({}),
+                          },
+                          '全不选'
+                        ),
+                        h(
+                          'button',
+                          {
+                            key: 'dlg',
+                            type: 'button',
+                            className: 'dcc-btn sm',
+                            disabled: candidateRuns.length === 0,
+                            onClick: () => {
+                              const next = {}
+                              for (const r of candidateRuns) {
+                                if (r.kind === 'summarize' && !r.isNoiseOnly && !r.isProcessOnly) {
+                                  next[rangeKey(r)] = true
+                                }
+                              }
+                              setCheckedMap(next)
+                            },
+                          },
+                          '仅选对话段'
+                        ),
+                        h(
+                          'button',
+                          {
+                            key: 'maint',
+                            type: 'button',
+                            className: 'dcc-btn sm',
+                            disabled: candidateRuns.length === 0,
+                            onClick: () => {
+                              const next = {}
+                              for (const r of candidateRuns) {
+                                if (r.kind !== 'summarize' || r.isNoiseOnly || r.isProcessOnly) {
+                                  next[rangeKey(r)] = true
+                                }
+                              }
+                              setCheckedMap(next)
+                            },
+                          },
+                          '仅选噪音与合并维护段'
+                        ),
+                      ]),
+                      h(
+                        'span',
+                        { className: 'dcc-sub', key: 'cnt' },
+                        '已勾选 ' +
+                          selectedRuns.length +
+                          ' / ' +
+                          candidateRuns.length +
+                          ' 段 · 约 ' +
+                          selectedRawChars.toLocaleString() +
+                          ' 字'
+                      ),
+                    ]),
+
+                    candidateRuns.length === 0
+                      ? h(
+                          'p',
+                          { className: 'dcc-sub', key: 'no-runs' },
+                          inspectData.hasEvents
+                            ? '当前保护线前没有可折叠的候选片段（可调小「本次保留最近轮数」后点击重算）。'
+                            : '未能从内存或 .zstd 日志读取到该会话的事件记录。'
+                        )
+                      : h(
+                          'div',
+                          { className: 'dcc-list', key: 'run-list' },
+                          candidateRuns.map((r) => {
+                            const key = rangeKey(r)
+                            const isChecked = Boolean(checkedMap[key])
+                            const toggle = () =>
+                              setCheckedMap((prev) => ({ ...prev, [key]: !prev[key] }))
+                            return h(
+                              'div',
+                              {
+                                key: r.id,
+                                className: 'dcc-run ' + (isChecked ? 'checked' : ''),
+                                onClick: toggle,
+                              },
+                              [
+                                h('input', {
+                                  key: 'cb',
+                                  type: 'checkbox',
+                                  checked: isChecked,
+                                  onChange: toggle,
+                                  onClick: (e) => e.stopPropagation(),
+                                }),
+                                h('div', { className: 'dcc-run-body', key: 'bd' }, [
+                                  h('div', { className: 'dcc-between', key: 'top' }, [
+                                    h(
+                                      'strong',
+                                      { style: { fontSize: '13px' }, key: 'rg' },
+                                      runKindLabel(r) + ' · seq ' + r.startSeq + '-' + r.endSeq
+                                    ),
+                                    h(
+                                      'span',
+                                      { className: 'dcc-sub', key: 'mt' },
+                                      [
+                                        r.nodeCount + ' 节点',
+                                        r.rawChars.toLocaleString() + ' 字',
+                                        r.toolCount > 0 ? '工具×' + r.toolCount : '',
+                                        r.wakeCount > 0 ? '唤醒×' + r.wakeCount : '',
+                                        r.firstTime && r.lastTime
+                                          ? r.firstTime + ' ~ ' + r.lastTime
+                                          : r.firstTime || '',
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')
+                                    ),
+                                  ]),
+                                  ...(r.userQuotesPreview || []).map((q, idx) =>
+                                    h('p', { className: 'dcc-quote', key: 'uq' + idx }, '用户：' + q)
+                                  ),
+                                  ...(r.userQuotesPreview?.length === 0 && r.assistantPreview?.length > 0
+                                    ? r.assistantPreview.map((q, idx) =>
+                                        h('p', { className: 'dcc-quote muted', key: 'aq' + idx }, '回复：' + q)
+                                      )
+                                    : []),
+                                  r.workAnchors?.hasWorkSignals
+                                    ? h(
+                                        'p',
+                                        { className: 'dcc-quote muted', key: 'wa' },
+                                        '工程锚点：' +
+                                          [
+                                            r.workAnchors.modifiedFiles?.length
+                                              ? '改文件 ' + r.workAnchors.modifiedFiles.slice(0, 4).join(', ')
+                                              : '',
+                                            r.workAnchors.commands?.length
+                                              ? '命令×' + r.workAnchors.commands.length
+                                              : '',
+                                            r.workAnchors.errors?.length
+                                              ? '报错×' + r.workAnchors.errors.length
+                                              : '',
+                                          ]
+                                            .filter(Boolean)
+                                            .join(' · ')
+                                      )
+                                    : null,
+                                  r.preservedSummaryPreview
+                                    ? h(
+                                        'p',
+                                        { className: 'dcc-quote muted', key: 'ps' },
+                                        r.preservedSummaryPreview
+                                      )
+                                    : null,
+                                ])],
+                            )
+                          })
+                        ),
+
+                    h('div', { className: 'dcc-row', key: 'wb-actions' }, [
+                      h(
+                        'button',
+                        {
+                          key: 'pv',
+                          type: 'button',
+                          className: 'dcc-btn',
+                          disabled: Boolean(busy) || selectedRuns.length === 0,
+                          onClick: handlePreview,
+                        },
+                        busy === 'preview' ? '生成草稿中…' : '预览摘要草稿（不写入）'
+                      ),
+                      h(
+                        'button',
+                        {
+                          key: 'cp',
+                          type: 'button',
+                          className: 'dcc-btn primary',
+                          disabled:
+                            Boolean(busy) ||
+                            selectedRuns.length === 0 ||
+                            !isMasterOn ||
+                            inspectData.match?.reason === 'excluded',
+                          onClick: () => setConfirmCompact(true),
+                        },
+                        busy === 'compact' ? '正在压缩写入…' : '执行选区压缩'
+                      ),
+                      selectedRuns.length === 0 && candidateRuns.length > 0
+                        ? h('span', { className: 'dcc-sub', key: 'hint' }, '请至少勾选 1 个候选片段')
+                        : null,
+                    ]),
+
+                    confirmCompact
+                      ? h('div', { className: 'dcc-confirm', key: 'cf-box' }, [
+                          h(
+                            'span',
+                            { key: 'tx' },
+                            '确认将选中的 ' +
+                              selectedRuns.length +
+                              ' 个片段（约 ' +
+                              selectedRawChars.toLocaleString() +
+                              ' 字）原位折叠写入该会话？底层完整原文将始终保留。'
+                          ),
+                          h('div', { className: 'dcc-row', key: 'btns' }, [
+                            h(
+                              'button',
+                              {
+                                key: 'ok',
+                                type: 'button',
+                                className: 'dcc-btn sm primary',
+                                disabled: Boolean(busy),
+                                onClick: handleCompactExecute,
+                              },
+                              '确认写入'
+                            ),
+                            h(
+                              'button',
+                              {
+                                key: 'no',
+                                type: 'button',
+                                className: 'dcc-btn sm',
+                                onClick: () => setConfirmCompact(false),
+                              },
+                              '取消'
+                            ),
+                          ]),
+                        ])
+                      : null,
+
+                    previewData
+                      ? h('div', { className: 'dcc-card', key: 'pv-box', style: { padding: '10px 12px' } }, [
+                          h('div', { className: 'dcc-between', key: 'ph' }, [
+                            h('strong', { style: { fontSize: '13px' }, key: 't' }, '草稿预览（尚未写入）'),
+                            h(
+                              'span',
+                              { className: 'dcc-pill good', key: 'sv' },
+                              previewData.totalRawChars.toLocaleString() +
+                                ' → ' +
+                                previewData.totalSummaryChars.toLocaleString() +
+                                ' 字（预计节省 ' +
+                                previewData.savedChars.toLocaleString() +
+                                ' 字）'
+                            ),
+                          ]),
+                          ...(previewData.previews || []).map((p, idx) =>
+                            h('div', { key: 'pi' + idx, style: { display: 'flex', flexDirection: 'column', gap: '4px' } }, [
+                              h(
+                                'div',
+                                { className: 'dcc-sub', key: 'm' },
+                                'seq ' +
+                                  p.startSeq +
+                                  '-' +
+                                  p.endSeq +
+                                  ' · ' +
+                                  (p.origin === 'llm' ? '模型' : '本地兜底') +
+                                  (p.model ? ' (' + p.model + ')' : '') +
+                                  ' · ' +
+                                  p.rawChars +
+                                  '→' +
+                                  p.summaryChars +
+                                  ' 字' +
+                                  (p.wouldSkipNotShorter ? ' · 摘要未短于原文，正式写入时将跳过' : '') +
+                                  (p.fallbackReason ? ' · 回退原因: ' + p.fallbackReason : '')
+                              ),
+                              h('pre', { className: 'dcc-pre', key: 'tx' }, p.text),
+                            ])
+                          ),
+                        ])
+                      : null,
+
+                    compactReceipt && compactReceipt.tombstones?.length > 0
+                      ? h('div', { className: 'dcc-banner good', key: 'rcpt' }, [
+                          h(
+                            'div',
+                            { key: 'h', style: { fontWeight: 600, marginBottom: '6px' } },
+                            '本次已落盘 ' + compactReceipt.count + ' 条短期记忆摘要：'
+                          ),
+                          ...compactReceipt.tombstones.map((t, idx) =>
+                            h('pre', { className: 'dcc-pre', key: 'rt' + idx, style: { marginTop: '4px' } }, t.text)
+                          ),
+                        ])
+                      : null,
+
+                    h('div', { key: 'exist-wrap', style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, [
+                      h('div', { className: 'dcc-row', key: 'ex-bar' }, [
+                        h(
+                          'button',
+                          {
+                            key: 'ex-btn',
+                            type: 'button',
+                            className: 'dcc-btn sm',
+                            onClick: () => setShowSummaries((v) => !v),
+                          },
+                          (showSummaries ? '收起' : '查看') +
+                            '当前会话已有摘要（' +
+                            existingSummaries.length +
+                            ' 条）'
+                        ),
+                        h('input', {
+                          key: 'rq-in',
+                          className: 'dcc-input',
+                          style: { flex: '1 1 180px', minWidth: '140px' },
+                          placeholder: '按关键词只读检索历史原话…',
+                          value: recallQuery,
+                          onChange: (e) => setRecallQuery(e.target.value),
+                        }),
+                        h(
+                          'button',
+                          {
+                            key: 'rq-btn',
+                            type: 'button',
+                            className: 'dcc-btn sm',
+                            disabled: Boolean(busy) || !recallQuery.trim(),
+                            onClick: () =>
+                              runRecall({
+                                query: recallQuery.trim(),
+                                includeTools: recallIncludeTools,
+                              }),
+                          },
+                          busy === 'recall' ? '回查中…' : '检索原话'
+                        ),
+                        h(
+                          'button',
+                          {
+                            key: 'rq-tl',
+                            type: 'button',
+                            className: 'dcc-btn sm',
+                            onClick: () => setRecallIncludeTools((v) => !v),
+                          },
+                          '含工具返回：' + (recallIncludeTools ? '开' : '关')
+                        ),
+                      ]),
+                      recallData
+                        ? h('div', { className: 'dcc-item', key: 'recall-box', style: { flexDirection: 'column', alignItems: 'stretch' } }, [
+                            h('div', { className: 'dcc-between', key: 'rhd' }, [
+                              h(
+                                'span',
+                                { className: 'dcc-item-title', key: 'rtt' },
+                                recallData.mode === 'search'
+                                  ? '历史原话检索结果（命中 ' + recallData.matchedCount + ' 条）'
+                                  : '原话只读回查 seq ' +
+                                      recallData.startSeq +
+                                      '-' +
+                                      recallData.endSeq +
+                                      '（共 ' +
+                                      recallData.matchedCount +
+                                      ' 条）'
+                              ),
+                              h(
+                                'button',
+                                {
+                                  key: 'rcls',
+                                  type: 'button',
+                                  className: 'dcc-btn sm',
+                                  onClick: () => setRecallData(null),
+                                },
+                                '关闭回查'
+                              ),
+                            ]),
+                            h('pre', { className: 'dcc-pre', key: 'rbd' }, recallData.text || ''),
+                          ])
+                        : null,
+                      showSummaries
+                        ? existingSummaries.length === 0
+                          ? h('p', { className: 'dcc-sub', key: 'ex-0' }, '当前活跃视图中还没有短期记忆摘要节点。')
+                          : h(
+                              'div',
+                              { className: 'dcc-list', key: 'ex-list' },
+                              existingSummaries.map((es) => {
+                                const open = expandedSummarySeq === es.seq
+                                return h('div', { className: 'dcc-item', key: es.seq, style: { flexDirection: 'column', alignItems: 'stretch' } }, [
+                                  h('div', { className: 'dcc-between', key: 'hd' }, [
+                                    h(
+                                      'span',
+                                      { className: 'dcc-item-title', key: 'tt' },
+                                      (es.isRollup ? '[二级总览] ' : '') +
+                                        '节点 seq ' +
+                                        es.seq +
+                                        ' · 覆盖 ' +
+                                        es.range[0] +
+                                        '-' +
+                                        es.range[1] +
+                                        ' · ' +
+                                        (es.origin === 'llm' ? '模型' : '本地兜底') +
+                                        ' · ' +
+                                        es.chars +
+                                        ' 字'
+                                    ),
+                                    h('div', { className: 'dcc-row', key: 'acts', style: { gap: '6px' } }, [
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'rc',
+                                          type: 'button',
+                                          className: 'dcc-btn sm',
+                                          disabled: Boolean(busy),
+                                          onClick: () =>
+                                            runRecall({
+                                              startSeq: es.range[0],
+                                              endSeq: es.range[1],
+                                              includeTools: recallIncludeTools,
+                                            }),
+                                        },
+                                        '回查原话'
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'tg',
+                                          type: 'button',
+                                          className: 'dcc-btn sm',
+                                          onClick: () => setExpandedSummarySeq(open ? null : es.seq),
+                                        },
+                                        open ? '收起正文' : '展开正文'
+                                      ),
+                                    ]),
+                                  ]),
+                                  open
+                                    ? h('pre', { className: 'dcc-pre', key: 'bd' }, es.text)
+                                    : h('p', { className: 'dcc-item-meta', key: 'pv', style: { margin: 0 } }, es.text.slice(0, 120)),
+                                ])
+                              })
+                            )
+                        : null,
+                    ]),
+                  ],
+          ]),
+
+          // 4. 全局压缩参数、提示词与调试日志
+          draft
+            ? h('div', { className: 'dcc-card', key: 'params' }, [
+                h('h3', { key: 'h3' }, '4. 全局压缩参数、摘要提示词与调试日志'),
+                h('div', { className: 'dcc-row', key: 'presets' }, [
+                  h('span', { className: 'dcc-sub', key: 'lb' }, '快捷档位：'),
+                  [
+                    ['紧凑 50k / 6轮', 50000, 6],
+                    ['均衡 70k / 8轮', 70000, 8],
+                    ['宽松 100k / 12轮', 100000, 12],
+                  ].map(([label, tc, kr]) =>
+                    h(
+                      'button',
+                      {
+                        key: label,
+                        type: 'button',
+                        className:
+                          'dcc-btn sm ' +
+                          (cfg.thresholdChars === tc && cfg.keepRecentTurns === kr ? 'on' : ''),
+                        disabled: Boolean(busy),
+                        onClick: () =>
+                          runAction(
+                            'preset',
+                            '/config',
+                            { thresholdChars: tc, keepRecentTurns: kr },
+                            '已应用档位：' + label
+                          ),
+                      },
+                      label
+                    )
+                  ),
+                ]),
+                h('div', { className: 'dcc-grid', key: 'g1' }, [
+                  h('div', { className: 'dcc-field', key: 'tc' }, [
+                    h('label', null, '触发阈值（字符数）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.thresholdChars,
+                      onChange: (e) => setDraft({ ...draft, thresholdChars: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'kr' }, [
+                    h('label', null, '保留最近轮数'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.keepRecentTurns,
+                      onChange: (e) => setDraft({ ...draft, keepRecentTurns: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'ms' }, [
+                    h('label', null, '单条摘要上限（字）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.maxSummaryChars,
+                      onChange: (e) => setDraft({ ...draft, maxSummaryChars: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'mr' }, [
+                    h('label', null, '每轮最多压缩段数 (1-10)'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.maxRunsPerTurn,
+                      onChange: (e) => setDraft({ ...draft, maxRunsPerTurn: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'tm' }, [
+                    h('label', null, '单次摘要超时（毫秒）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.llmTimeoutMs,
+                      onChange: (e) => setDraft({ ...draft, llmTimeoutMs: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'an' }, [
+                    h('label', null, '角色自称（可选，如小鱼）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      value: draft.assistantName,
+                      onChange: (e) => setDraft({ ...draft, assistantName: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'un' }, [
+                    h('label', null, '对用户称呼（可选，如主人）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      value: draft.userName,
+                      onChange: (e) => setDraft({ ...draft, userName: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'sp' }, [
+                    h('label', null, '指定摘要 Provider（留空跟会话）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      value: draft.summarizationProvider,
+                      onChange: (e) => setDraft({ ...draft, summarizationProvider: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'sm' }, [
+                    h('label', null, '指定摘要 Model（留空跟会话）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      value: draft.summarizationModel,
+                      onChange: (e) => setDraft({ ...draft, summarizationModel: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'ig' }, [
+                    h('label', null, '额外忽略唤醒（逗号分隔）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      placeholder: '如 my-wake, custom-*, rpc:my-bot-*',
+                      value: draft.ignoreSourceKinds,
+                      onChange: (e) => setDraft({ ...draft, ignoreSourceKinds: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'rmin' }, [
+                    h('label', null, '二级合拢触发条数（≥4）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.rollupMinTombstones,
+                      onChange: (e) => setDraft({ ...draft, rollupMinTombstones: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'rkeep' }, [
+                    h('label', null, '二级合拢保留最近一级条数'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.rollupKeepRecentTombstones,
+                      onChange: (e) => setDraft({ ...draft, rollupKeepRecentTombstones: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'rbatch' }, [
+                    h('label', null, '单批合拢条数（3–20）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.rollupBatchSize,
+                      onChange: (e) => setDraft({ ...draft, rollupBatchSize: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'rmax' }, [
+                    h('label', null, '阶段总览字数上限'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.rollupMaxSummaryChars,
+                      onChange: (e) => setDraft({ ...draft, rollupMaxSummaryChars: e.target.value }),
+                    }),
+                  ]),
+                ]),
+                h('div', { className: 'dcc-row', key: 'flags' }, [
+                  h(
+                    'button',
+                    {
+                      key: 'ul',
+                      type: 'button',
+                      className: 'dcc-btn',
+                      onClick: () => setDraft({ ...draft, useLlm: !draft.useLlm }),
+                    },
+                    '模型生成摘要：' + (draft.useLlm ? '开' : '关（仅本地规则）')
+                  ),
+                  h(
+                    'button',
+                    {
+                      key: 'td',
+                      type: 'button',
+                      className: 'dcc-btn',
+                      onClick: () =>
+                        setDraft({ ...draft, includeToolDigest: !draft.includeToolDigest }),
+                    },
+                    '工具输出精华提取：' + (draft.includeToolDigest ? '开' : '关')
+                  ),
+                  h(
+                    'button',
+                    {
+                      key: 'aa',
+                      type: 'button',
+                      className: 'dcc-btn',
+                      onClick: () =>
+                        setDraft({ ...draft, appendMissingAnchors: !draft.appendMissingAnchors }),
+                    },
+                    '折后工程锚点补漏：' + (draft.appendMissingAnchors ? '开' : '关')
+                  ),
+                  h(
+                    'button',
+                    {
+                      key: 'ru',
+                      type: 'button',
+                      className: 'dcc-btn',
+                      onClick: () => setDraft({ ...draft, rollupEnabled: !draft.rollupEnabled }),
+                    },
+                    '旧摘要二级合拢：' + (draft.rollupEnabled ? '开' : '关')
+                  ),
+                  h(
+                    'button',
+                    {
+                      key: 'dbg',
+                      type: 'button',
+                      className: 'dcc-btn',
+                      onClick: () => setDraft({ ...draft, debug: !draft.debug }),
+                    },
+                    '调试日志：' + (draft.debug ? '开' : '关')
+                  ),
+                ]),
+                h('div', { className: 'dcc-field', key: 'pr' }, [
+                  h('label', null, '摘要提示词（summaryPrompt）'),
+                  h('textarea', {
+                    className: 'dcc-textarea',
+                    value: draft.summaryPrompt,
+                    onChange: (e) => setDraft({ ...draft, summaryPrompt: e.target.value }),
+                  }),
+                ]),
+                h('div', { className: 'dcc-row', key: 'save-row' }, [
+                  h(
+                    'button',
+                    {
+                      key: 'save',
+                      type: 'button',
+                      className: 'dcc-btn primary',
+                      disabled: Boolean(busy),
+                      onClick: () =>
+                        runAction(
+                          'save',
+                          '/config',
+                          {
+                            compactProfile: draft.compactProfile,
+                            includeToolDigest: draft.includeToolDigest,
+                            appendMissingAnchors: draft.appendMissingAnchors,
+                            thresholdChars: Number(draft.thresholdChars),
+                            keepRecentTurns: Number(draft.keepRecentTurns),
+                            maxSummaryChars: Number(draft.maxSummaryChars),
+                            assistantName: draft.assistantName,
+                            userName: draft.userName,
+                            useLlm: draft.useLlm,
+                            summarizationProvider: draft.summarizationProvider,
+                            summarizationModel: draft.summarizationModel,
+                            maxRunsPerTurn: Number(draft.maxRunsPerTurn),
+                            llmTimeoutMs: Number(draft.llmTimeoutMs),
+                            rollupEnabled: draft.rollupEnabled,
+                            rollupMinTombstones: Number(draft.rollupMinTombstones),
+                            rollupKeepRecentTombstones: Number(draft.rollupKeepRecentTombstones),
+                            rollupBatchSize: Number(draft.rollupBatchSize),
+                            rollupMaxSummaryChars: Number(draft.rollupMaxSummaryChars),
+                            ignoreSourceKinds: draft.ignoreSourceKinds,
+                            debug: draft.debug,
+                            summaryPrompt: draft.summaryPrompt,
+                          },
+                          '参数已保存并生效'
+                        ),
+                    },
+                    busy === 'save' ? '保存中…' : '保存参数'
+                  ),
+                  h(
+                    'button',
+                    {
+                      key: 'rst',
+                      type: 'button',
+                      className: 'dcc-btn',
+                      disabled: Boolean(busy),
+                      onClick: () =>
+                        runAction('reset-prompt', '/config', { resetPrompt: true }, '已恢复默认提示词'),
+                    },
+                    '恢复默认提示词'
+                  ),
+                  h(
+                    'button',
+                    {
+                      key: 'lg',
+                      type: 'button',
+                      className: 'dcc-btn',
+                      onClick: () => {
+                        const next = !showLogs
+                        setShowLogs(next)
+                        if (next && !logData) loadLogs()
+                      },
+                    },
+                    showLogs ? '收起调试日志' : '查看调试日志'
+                  ),
+                ]),
+
+                showLogs
+                  ? h('div', { key: 'log-box', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '4px' } }, [
+                      h('div', { className: 'dcc-between', key: 'lh' }, [
+                        h(
+                          'span',
+                          { className: 'dcc-sub', key: 'lp' },
+                          logData?.logPath ? '日志文件：' + logData.logPath : '调试日志'
+                        ),
+                        h('div', { className: 'dcc-row', key: 'lops' }, [
+                          h(
+                            'button',
+                            {
+                              key: 'lref',
+                              type: 'button',
+                              className: 'dcc-btn sm',
+                              disabled: Boolean(busy),
+                              onClick: loadLogs,
+                            },
+                            busy === 'logs' ? '读取中…' : '刷新日志'
+                          ),
+                          h(
+                            'button',
+                            {
+                              key: 'lclr',
+                              type: 'button',
+                              className: 'dcc-btn sm danger',
+                              disabled: Boolean(busy),
+                              onClick: () => setConfirmClearLog(true),
+                            },
+                            '清空日志'
+                          ),
+                        ]),
+                      ]),
+                      confirmClearLog
+                        ? h('div', { className: 'dcc-confirm', key: 'lcf' }, [
+                            h('span', { key: 'tx' }, '确认清空本地 debug.log 调试日志？'),
+                            h('div', { className: 'dcc-row', key: 'bs' }, [
+                              h(
+                                'button',
+                                {
+                                  key: 'ok',
+                                  type: 'button',
+                                  className: 'dcc-btn sm primary',
+                                  disabled: Boolean(busy),
+                                  onClick: clearLogs,
+                                },
+                                '确认清空'
+                              ),
+                              h(
+                                'button',
+                                {
+                                  key: 'no',
+                                  type: 'button',
+                                  className: 'dcc-btn sm',
+                                  onClick: () => setConfirmClearLog(false),
+                                },
+                                '取消'
+                              ),
+                            ]),
+                          ])
+                        : null,
+                      logData?.lines?.length > 0
+                        ? h('pre', { className: 'dcc-pre', key: 'lt' }, logData.lines.join('\n'))
+                        : h(
+                            'p',
+                            { className: 'dcc-sub', key: 'le' },
+                            logData?.exists === false
+                              ? '尚未生成 debug.log（需先开启「调试日志」开关并触发压缩）。'
+                              : '日志为空。'
+                          ),
+                    ])
+                  : null,
+              ])
+            : null,
+
+          err ? h('p', { className: 'dcc-note bad', key: 'err' }, err) : null,
+          note ? h('p', { className: 'dcc-note ok', key: 'note' }, note) : null,
+        ])
+      }
+
+      const inject = ['slots']
+
+      function apply(ctx) {
+        if (!ctx || !ctx.slots) return
+        const register = () =>
+          ctx.slots.register(
+            { name: 'settings.section', id: NS, order: 13, label: () => '工具鱼记忆压缩' },
+            WorkfishCompactSection
+          )
+        const mount = () =>
+          ctx.slots.inject('settings.section', register, 'dsh-workfish-compact: settings section')
+        if (typeof ctx.effect === 'function') ctx.effect(mount, 'dsh-workfish-compact: settings section')
+        else mount()
+      }
+
+      exports.apply = apply
+      exports.inject = inject
+      exports.WorkfishCompactSection = WorkfishCompactSection
+      exports.sectionId = NS
+      exports.order = 13
+      return module.exports
+    },
+  })
+})()

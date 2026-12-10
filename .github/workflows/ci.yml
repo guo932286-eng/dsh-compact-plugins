@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run unit tests for all packages
+        run: npm test
+
+      - name: Pack release tarballs
+        run: npm run pack:all
+
+      - name: Verify no hardcoded personal paths
+        run: |
+          if grep -rn "/root/" packages/*/lib/; then
+            echo "Found hardcoded /root/ path!"
+            exit 1
+          fi

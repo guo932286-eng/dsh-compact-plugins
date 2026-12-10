@@ -1,0 +1,2222 @@
+import { randomUUID } from 'node:crypto'
+import { normalizeConfig } from './config.mjs'
+
+export const PLUGIN_NAME = 'dsh-companion-compact'
+export const MIN_RUN_CHARS = 200
+
+export const SURFACE_TYPES = Object.freeze(
+  new Set([
+    'system/message',
+    'developer/message',
+    'user/message',
+    'assistant/message',
+    'tool/result',
+  ])
+)
+
+export const TOMBSTONE_SOURCE_KIND = 'plugin:dsh-companion-compact'
+export const TOMBSTONE_SOURCE_KINDS = Object.freeze(
+  new Set([
+    'plugin:dsh-companion-compact',
+    'dsh-companion-compact',
+    'plugin:local-fish-compact',
+    'local-fish-compact',
+  ])
+)
+
+const MACHINE_NOISE_USER_KINDS = Object.freeze(
+  new Set([
+    'runtime-context',
+    'time-context',
+    'tool-jobs',
+    'agent-instructions',
+    'skill-catalog',
+    'dsh-mnemon',
+    'working-directory',
+    'cordis-host-runner',
+    'ptc-mode',
+    'user-approval',
+    'compact-checkpoint',
+    'fishbowl-town-context',
+    'dsh-world-reply-nudge',
+    'dsh-world-wechat-delivery',
+    'dsh-world-summary-input',
+  ])
+)
+
+const MACHINE_FORMS = Object.freeze(
+  new Set(['snapshot', 'notice', 'catalog', 'instructions', 'recall'])
+)
+const MACHINE_FORM_PREFIXES = Object.freeze(['memory-', 'time-'])
+
+function isMachineForm(form) {
+  const f = typeof form === 'string' ? form.trim() : ''
+  if (!f) return false
+  return MACHINE_FORMS.has(f) || MACHINE_FORM_PREFIXES.some((p) => f.startsWith(p))
+}
+
+const METADATA_NOISE_LINE_RE =
+  /^\s*(?:Time sampled while preparing\b|Browser time zone for this request\b|Elapsed since the preceding\b|Current runtime context\b|Today's date\b|Current time zone\b)/i
+
+const BUILTIN_WAKE_KIND_RE =
+  /^(?:fish-wake|dafeiyu-|plugin:dsh-dafeiyu-life|plugin:dafeiyu-|plugin:dsh-fish|bili-duty|whale-wake|bili-whale|fishbowl-town|bili-humanism-|dsh-world-life\b|fish-soul\/proactive$|cron\b|schedule\b|timer\b|heartbeat\b|auto-wake)/i
+const WAKE_SUFFIX_RE = /[-_:]wake$/i
+// mino-bili-whale / dsh-bili-whale scheduled wakes (explicitly excluding bili-whale-dm-* & whale-private:* owner chats)
+const BILI_WHALE_WAKE_RPC_RE =
+  /^(?:bili-whale-(?:\d+$|listen-|live-|self[:_-]|afterglow[:_-]|wake[:_-]|activity[:_-]|echo[:_-])|afterglow:)/i
+// @ssamurias/dsh-fish & dsh-perch autonomous/system prompt() wakes (explicitly excluding say-* and wechat-*)
+const DSH_FISH_WAKE_RPC_RE =
+  /^(?:wake|boot|report|letter|sleep|nudge|probe|turn|sys|carry|outing|at|proactive|browse-review|compact|scaffold)[-_]/i
+
+const TRIVIAL_USER_EXACT = Object.freeze(
+  new Set([
+    '试试',
+    '再试试',
+    '试一下',
+    '试下',
+    '测试',
+    '测一下',
+    '查',
+    '查一下',
+    '查下',
+    '再查',
+    '看看',
+    '看下',
+    '看一下',
+    '继续',
+    '好了',
+    '好',
+    '好的',
+    '行',
+    '行吧',
+    '嗯',
+    '哦',
+    '对',
+    '是',
+    '是的',
+    '可以',
+    '修',
+    '修好',
+    '改',
+    '改好',
+    '重启好了',
+    '运行',
+    '跑一下',
+    '收到',
+    'ok',
+    'yes',
+    'no',
+  ])
+)
+
+function escapeRegExp(str) {
+  return String(str ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function buildTombstoneNoiseBulletRe(userName = '') {
+  const speakers = ['用户', '对方', '主人', '老大', '他', '她']
+  const custom = typeof userName === 'string' ? userName.trim() : ''
+  if (custom && !speakers.includes(custom)) {
+    speakers.push(custom)
+  }
+  const speakerGroup = speakers.map(escapeRegExp).join('|')
+  return new RegExp(
+    `^\\s*[-•]?\\s*(?:${speakerGroup})[:：]\\s*(?:Time sampled\\b|Browser time zone\\b|Elapsed since the preceding\\b|Current runtime context\\b|<system-reminder>|A skill is a reusable\\b|The following instructions are ACTIVE\\b)`,
+    'i'
+  )
+}
+
+function matchesWildcardPattern(value, pattern) {
+  if (pattern.endsWith('*') && pattern.length > 1) {
+    return value.startsWith(pattern.slice(0, -1))
+  }
+  return value === pattern
+}
+
+/**
+ * 识别各陪伴 / 定时插件注入的自主唤醒触发消息来源（支持完整 source 对象，绝不误当用户亲口原话）。
+ */
+export function isWakeSource(sourceOrKind, ignoreSourceKinds = []) {
+  const src =
+    typeof sourceOrKind === 'string' ? { kind: sourceOrKind } : sourceOrKind
+  if (!src || typeof src !== 'object') return false
+  if (src.bridge === true) return false
+
+  const k = typeof src.kind === 'string' ? src.kind.trim() : ''
+  if (TOMBSTONE_SOURCE_KINDS.has(k) || MACHINE_NOISE_USER_KINDS.has(k)) {
+    return false
+  }
+
+  if (k && k.toLowerCase() !== 'user') {
+    if (BUILTIN_WAKE_KIND_RE.test(k) || WAKE_SUFFIX_RE.test(k)) {
+      return true
+    }
+  }
+
+  const rpcId = typeof src.rpcId === 'string' ? src.rpcId.trim() : ''
+  if (Array.isArray(ignoreSourceKinds)) {
+    for (const pattern of ignoreSourceKinds) {
+      if (typeof pattern !== 'string') continue
+      const p = pattern.trim()
+      if (!p || p.toLowerCase() === 'user') continue
+      if (p.startsWith('rpc:')) {
+        const rpcPat = p.slice(4).trim()
+        if (rpcPat && rpcId && matchesWildcardPattern(rpcId, rpcPat)) {
+          return true
+        }
+        continue
+      }
+      if (k && k.toLowerCase() !== 'user' && matchesWildcardPattern(k, p)) {
+        return true
+      }
+    }
+  }
+
+  if (src.fish === 'note') return true
+  if (typeof src.plugin === 'string' && src.plugin.trim().length > 0) return true
+
+  if (rpcId) {
+    if (BILI_WHALE_WAKE_RPC_RE.test(rpcId)) return true
+    if (!src.clientTimeZone && DSH_FISH_WAKE_RPC_RE.test(rpcId)) return true
+  }
+
+  return false
+}
+
+/**
+ * 向后兼容的按 source.kind 判定唤醒来源入口。
+ */
+export function isWakeSourceKind(kind, ignoreSourceKinds = []) {
+  return isWakeSource(kind, ignoreSourceKinds)
+}
+
+/**
+ * 判断一条 user/message 事件是否属于自主唤醒或定时提醒（而非真实主人发言）。
+ */
+export function isWakeUserEvent(event, ignoreSourceKinds = []) {
+  if (!event || event.type !== 'user/message' || isOwnTombstone(event)) return false
+  const src = sourceOf(event)
+  if (src?.bridge === true) return false
+  if (isWakeSource(src, ignoreSourceKinds)) return true
+  const cleaned = stripMetadataNoise(extractEventText(event))
+  if (/^\s*\[SCHEDULE REMINDER(?:\]|\s)/i.test(cleaned)) {
+    return true
+  }
+  return false
+}
+
+export const SUMMARY_HEADER_RE = /^\[(短期记忆摘要|阶段记忆总览)\s+seq\s+(\d+)-(\d+)/
+
+/**
+ * 生成带明确来源标记的摘要头行（支持一级短期记忆摘要与二级阶段记忆总览）。
+ */
+export function formatSummaryHeader(startSeq, endSeq, origin = 'local', options = {}) {
+  const tag = origin === 'llm' ? '模型' : '本地兜底'
+  const label = options?.rollup ? '阶段记忆总览' : '短期记忆摘要'
+  return `[${label} seq ${startSeq}-${endSeq} · ${tag}]`
+}
+
+export function hasSummarySourceTag(rawText) {
+  return /^\[(?:短期记忆摘要|阶段记忆总览)\s+seq\s+\d+-\d+\s*·\s*(?:模型|本地兜底)\]/.test(
+    String(rawText ?? '').trim()
+  )
+}
+
+export function parseSummaryHeaderRange(rawText, fallbackStart = 0, fallbackEnd = fallbackStart) {
+  const m = String(rawText ?? '')
+    .trim()
+    .match(SUMMARY_HEADER_RE)
+  if (m) {
+    return [Number(m[2]), Number(m[3])]
+  }
+  return [fallbackStart, fallbackEnd]
+}
+
+export function isRollupTombstoneText(rawText) {
+  return /^\[阶段记忆总览\s+seq\s+\d+-\d+/.test(String(rawText ?? '').trim())
+}
+
+export function isSummaryHeaderLine(line) {
+  const trimmed = String(line ?? '').trim()
+  return trimmed.startsWith('[短期记忆摘要') || trimmed.startsWith('[阶段记忆总览')
+}
+
+export function replaceOrPrependSummaryHeader(
+  rawText,
+  startSeq,
+  endSeq,
+  origin = 'local',
+  options = {}
+) {
+  const lines = String(rawText ?? '').trim().split(/\r?\n/)
+  const body = lines.length > 0 && isSummaryHeaderLine(lines[0]) ? lines.slice(1) : [...lines]
+  while (body.length > 0 && !body[0].trim()) {
+    body.shift()
+  }
+  return [formatSummaryHeader(startSeq, endSeq, origin, options), ...body].join('\n').trim()
+}
+
+const EMPTY_SHELL_BODY_LINE_RES = [
+  /^[-•]?\s*本段主要为中间过程记录[。.]?$/,
+  /^[-•]?\s*[（(]?已折叠\s*\d+\s*条工具调用(?:返回)?[）)]?[。.]?$/,
+  /^[-•]?\s*[（(]?本段原仅含系统时间戳\/提示词，已清理[）)]?[。.]?$/,
+]
+
+export function isEmptyShellTombstoneText(rawText, userName = '') {
+  const scrubbed = scrubTombstoneNoiseText(rawText, userName)
+  const lines = scrubbed
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const body = lines.filter((l) => !isSummaryHeaderLine(l))
+  return (
+    body.length === 0 ||
+    body.every((line) => EMPTY_SHELL_BODY_LINE_RES.some((re) => re.test(line)))
+  )
+}
+
+export function resolveTombstoneOrigin(event, rawText = '') {
+  const src = sourceOf(event)
+  const txt = String(rawText || extractEventText(event)).trim()
+  if (
+    src?.origin === 'llm' ||
+    src?.summarizer === 'llm' ||
+    (typeof src?.model === 'string' && src.model.trim().length > 0) ||
+    /^\[(?:短期记忆摘要|阶段记忆总览)[^\]]*·\s*模型\]/.test(txt)
+  ) {
+    return 'llm'
+  }
+  return 'local'
+}
+
+export function hasDialogueContent(events = [], rawConfig = {}) {
+  if (!Array.isArray(events)) return false
+  const ignoreSourceKinds = rawConfig?.ignoreSourceKinds
+  for (const event of events) {
+    if (!event) continue
+    if (event.type === 'user/message') {
+      if (isMachineNoiseUserEvent(event)) continue
+      if (isWakeUserEvent(event, ignoreSourceKinds)) continue
+      if (sanitizeTranscriptText(extractEventText(event)).length > 0) return true
+    } else if (event.type === 'assistant/message') {
+      if (sanitizeTranscriptText(extractAssistantText(event)).length > 0) return true
+    } else if (event.type === 'developer/message') {
+      if (isToolUpdateDeveloperEvent(event)) continue
+      if (sanitizeTranscriptText(extractEventText(event)).length > 0) return true
+    }
+  }
+  return false
+}
+
+export function positionalSeqRange(event) {
+  if (isOwnTombstone(event)) {
+    return parseSummaryHeaderRange(extractEventText(event), event.seq, event.seq)
+  }
+  if (
+    event?.surfaceOp?.op === 'replace' &&
+    typeof event.surfaceOp.startSeq === 'number' &&
+    typeof event.surfaceOp.endSeq === 'number'
+  ) {
+    return [
+      Math.min(event.surfaceOp.startSeq, event.surfaceOp.endSeq),
+      Math.max(event.surfaceOp.startSeq, event.surfaceOp.endSeq),
+    ]
+  }
+  return [event.seq, event.seq]
+}
+
+export function extractFoldedToolCount(rawText) {
+  let total = 0
+  const text = String(rawText ?? '')
+  for (const m of text.matchAll(/已折叠\s*(\d+)\s*条工具调用/g)) {
+    total += Number(m[1]) || 0
+  }
+  return total
+}
+
+export function buildMergedTombstoneText(
+  anchorCleanedText,
+  dispStart,
+  dispEnd,
+  origin,
+  extraFoldedTools = 0,
+  options = {}
+) {
+  const lines = String(anchorCleanedText ?? '').trim().split(/\r?\n/)
+  const isRollup = options?.rollup ?? isRollupTombstoneText(anchorCleanedText)
+  const bodyLines = lines.length > 0 && isSummaryHeaderLine(lines[0]) ? lines.slice(1) : [...lines]
+  while (bodyLines.length > 0 && !bodyLines[0].trim()) {
+    bodyLines.shift()
+  }
+
+  if (extraFoldedTools > 0) {
+    for (let i = 0; i < bodyLines.length; i += 1) {
+      const m = bodyLines[i]
+        .trim()
+        .match(/^([-•]?\s*[（(]?已折叠\s*)(\d+)(\s*条工具调用(?:返回)?[）)]?[。.]?)$/)
+      if (m) {
+        bodyLines[i] = `${m[1]}${Number(m[2]) + extraFoldedTools}${m[3]}`
+        break
+      }
+    }
+  }
+
+  return [formatSummaryHeader(dispStart, dispEnd, origin, { rollup: isRollup }), ...bodyLines]
+    .join('\n')
+    .trim()
+}
+
+/**
+ * 清理单条历史摘要文本里夹杂的系统时间戳 / system-reminder 纯噪音行（不重压原对话）。
+ */
+export function scrubTombstoneNoiseText(rawText, userName = '') {
+  const text = String(rawText ?? '')
+  if (!text.trim()) return ''
+
+  const bulletNoiseRe = buildTombstoneNoiseBulletRe(userName)
+  const lines = text.split('\n')
+  const kept = []
+  let removed = 0
+
+  for (const line of lines) {
+    if (bulletNoiseRe.test(line)) {
+      removed += 1
+      continue
+    }
+    kept.push(line)
+  }
+
+  if (removed === 0) return text.trim()
+
+  const nonEmpty = kept.map((l) => l.trimEnd()).filter((l) => l.trim().length > 0)
+  if (nonEmpty.length === 0) {
+    return '- （本段原仅含系统时间戳/提示词，已清理）'
+  }
+  if (nonEmpty.length === 1 && isSummaryHeaderLine(nonEmpty[0])) {
+    nonEmpty.push('- （本段原仅含系统时间戳/提示词，已清理）')
+  }
+  return nonEmpty.join('\n').trim()
+}
+
+export function hasTombstoneNoise(rawText, userName = '') {
+  const text = String(rawText ?? '').trim()
+  if (!text) return false
+  return scrubTombstoneNoiseText(text, userName) !== text
+}
+
+/**
+ * 剥离宿主拼进消息正文的元数据噪音行（如 Time sampled / Browser time zone / <system-reminder>），
+ * 保留其后的真实对话正文。
+ */
+export function stripMetadataNoise(raw) {
+  let text = String(raw ?? '')
+  if (!text.trim()) return ''
+
+  text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '\n')
+  if (/^\s*<system-reminder>/i.test(text)) {
+    return ''
+  }
+
+  const keptLines = []
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    if (METADATA_NOISE_LINE_RE.test(trimmed)) continue
+    if (
+      trimmed.includes('available_skills') ||
+      trimmed.includes('phone-import-lorebook') ||
+      trimmed.includes('phone-check-app-display')
+    ) {
+      continue
+    }
+    keptLines.push(trimmed)
+  }
+
+  return keptLines.join('\n').trim()
+}
+
+export function isTrivialUserUtterance(text) {
+  const normalized = String(text ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^[\s.,!?，。！？、~～…·\-—_()（）【】[\]「」『』"'`]+/, '')
+    .replace(/[\s.,!?，。！？、~～…·\-—_()（）【】[\]「」『』"'`]+$/, '')
+
+  if (!normalized) return true
+  if (/^\d{1,2}$/.test(normalized)) return true
+  if (TRIVIAL_USER_EXACT.has(normalized)) return true
+  return false
+}
+
+export function isSurfaceEvent(event) {
+  return Boolean(event && SURFACE_TYPES.has(event.type) && event.surfaceOp !== undefined)
+}
+
+function messageRecordOf(event) {
+  if (!event || typeof event !== 'object') return event
+  if (event.data && typeof event.data === 'object') {
+    if (event.type !== 'user/message' && event.data.message && typeof event.data.message === 'object') {
+      return event.data.message
+    }
+    return event.data
+  }
+  if (event.message && typeof event.message === 'object') {
+    return event.message
+  }
+  return event
+}
+
+function sourceOf(event) {
+  return messageRecordOf(event)?.source ?? event?.data?.source ?? event?.source ?? null
+}
+
+function contentOf(event) {
+  const rec = messageRecordOf(event)
+  if (rec && typeof rec === 'object' && rec.content !== undefined) {
+    return rec.content
+  }
+  return event?.data?.content ?? event?.content
+}
+
+function toolCallCount(event) {
+  if (!event || event.type !== 'assistant/message') return 0
+  const content = contentOf(event)
+  if (!Array.isArray(content)) return 0
+  let count = 0
+  for (const part of content) {
+    if (part && (part.type === 'tool-call' || part.type === 'tool_use')) {
+      count += 1
+    }
+  }
+  return count
+}
+
+function hasToolCall(event) {
+  return toolCallCount(event) > 0
+}
+
+export function isOwnTombstone(event) {
+  return Boolean(
+    event &&
+      event.type === 'user/message' &&
+      TOMBSTONE_SOURCE_KINDS.has(sourceOf(event)?.kind)
+  )
+}
+
+export function isRollupTombstone(event) {
+  if (!isOwnTombstone(event)) return false
+  const src = sourceOf(event)
+  if (src?.rollup === true || Number(src?.rollupLevel) >= 2) return true
+  return isRollupTombstoneText(extractEventText(event))
+}
+
+export function isAnyTombstone(event) {
+  if (isOwnTombstone(event)) return true
+  if (!event || event.type !== 'user/message') return false
+  return event.surfaceOp?.op === 'replace' || sourceOf(event)?.kind === 'compact-checkpoint'
+}
+
+function isRuntimeContextEvent(event) {
+  return Boolean(
+    event && event.type === 'user/message' && sourceOf(event)?.kind === 'runtime-context'
+  )
+}
+
+function isAgentInstructionsEvent(event) {
+  return Boolean(
+    event && event.type === 'user/message' && sourceOf(event)?.kind === 'agent-instructions'
+  )
+}
+
+function isSkillCatalogEvent(event) {
+  return Boolean(
+    event && event.type === 'user/message' && sourceOf(event)?.kind === 'skill-catalog'
+  )
+}
+
+function isToolUpdateDeveloperEvent(event) {
+  if (!event || event.type !== 'developer/message') return false
+  if (event?.data?.headerSeq !== undefined) return true
+  const content = contentOf(event)
+  if (!Array.isArray(content)) return false
+  return content.some((part) => part && (part.type === 'tool-addition' || part.type === 'tool-removal'))
+}
+
+export function isMachineNoiseUserEvent(event) {
+  if (!event || event.type !== 'user/message' || isOwnTombstone(event)) return false
+  const src = sourceOf(event)
+  if (src?.bridge === true) return false
+  return Boolean(MACHINE_NOISE_USER_KINDS.has(src?.kind) || isMachineForm(src?.form))
+}
+
+/**
+ * 判定事件是否为宿主系统提示词、工具声明增量或运行时上下文投影节点。
+ */
+export function isProtectedEvent(event) {
+  if (!event) return false
+  if (event.type === 'system/message') return true
+  if (isToolUpdateDeveloperEvent(event)) return true
+  if (isRuntimeContextEvent(event)) return true
+  if (isAgentInstructionsEvent(event)) return true
+  if (isSkillCatalogEvent(event)) return true
+  return false
+}
+
+export function extractEventText(event) {
+  if (!event) return ''
+  const rec = messageRecordOf(event)
+  const candidates = [rec, event.data, event].filter((x) => x && typeof x === 'object')
+
+  let payload
+  for (const src of candidates) {
+    if (src.content !== undefined) {
+      payload = src.content
+      break
+    }
+    if (src.text !== undefined) {
+      payload = src.text
+      break
+    }
+    if (src.result !== undefined) {
+      payload = src.result
+      break
+    }
+    if (src.output !== undefined) {
+      payload = src.output
+      break
+    }
+  }
+
+  if (typeof payload === 'string') {
+    return payload
+  }
+  if (Array.isArray(payload)) {
+    return payload
+      .map((part) => {
+        if (typeof part === 'string') return part
+        if (part && (part.type === 'tool-call' || part.type === 'tool_use')) {
+          const argText =
+            typeof part.arguments === 'string'
+              ? part.arguments
+              : JSON.stringify(part.input ?? part.arguments ?? '')
+          return `${part.name ?? ''}(${argText})`
+        }
+        if (part && typeof part.text === 'string') return part.text
+        if (part && typeof part.content === 'string') return part.content
+        try {
+          return JSON.stringify(part)
+        } catch {
+          return ''
+        }
+      })
+      .filter(Boolean)
+      .join('\n')
+  }
+  if (payload && typeof payload === 'object') {
+    try {
+      return JSON.stringify(payload)
+    } catch {
+      return ''
+    }
+  }
+  return ''
+}
+
+function extractAssistantText(event) {
+  if (!event) return ''
+  const payload = contentOf(event)
+  if (typeof payload === 'string') return payload
+  if (Array.isArray(payload)) {
+    return payload
+      .map((part) => {
+        if (typeof part === 'string') return part
+        if (part && (part.type === 'text' || !part.type) && typeof part.text === 'string') {
+          return part.text
+        }
+        return ''
+      })
+      .filter(Boolean)
+      .join('\n')
+  }
+  return extractEventText(event)
+}
+
+export function getEventCharLength(event) {
+  return extractEventText(event).length
+}
+
+/**
+ * 严格按 DSH `foldSurface` 原位替换语义计算活跃 surface 节点序列（保持 surface 顺序）。
+ */
+export function getActiveSurfaceEvents(events = []) {
+  const sorted = [...events]
+    .filter((e) => e && typeof e.seq === 'number')
+    .sort((a, b) => a.seq - b.seq)
+
+  let surface = []
+
+  for (const event of sorted) {
+    if (!isSurfaceEvent(event)) continue
+
+    if (event.surfaceOp?.op === 'replace') {
+      const { startSeq, endSeq } = event.surfaceOp
+      if (typeof startSeq === 'number' && typeof endSeq === 'number') {
+        const startIdx = surface.findIndex((n) => n.seq === startSeq)
+        const endIdx = surface.findIndex((n) => n.seq === endSeq)
+        if (startIdx !== -1 && endIdx !== -1 && startIdx <= endIdx) {
+          surface.splice(startIdx, endIdx - startIdx + 1, event)
+          continue
+        }
+        surface = surface.filter((n) => n.seq < startSeq || n.seq > endSeq)
+      }
+    }
+    surface.push(event)
+  }
+
+  return surface
+}
+
+export function computeCutoffSeq(events = [], keepRecentTurns = 8) {
+  const sorted = [...events]
+    .filter((e) => e && typeof e.seq === 'number')
+    .sort((a, b) => a.seq - b.seq)
+
+  if (sorted.length === 0) return -Infinity
+
+  const hasExplicitTurnMarkers = sorted.some(
+    (e) => e.type === 'turn/start' || e.type === 'turn/end'
+  )
+
+  const turnStarts = []
+  let openTurnStartSeq = null
+
+  if (hasExplicitTurnMarkers) {
+    let currentTurnStart = null
+    for (const event of sorted) {
+      if (event.type === 'turn/start') {
+        if (currentTurnStart !== null) {
+          turnStarts.push(currentTurnStart)
+        }
+        currentTurnStart = event.seq
+      } else if (event.type === 'turn/end') {
+        if (currentTurnStart !== null) {
+          turnStarts.push(currentTurnStart)
+          currentTurnStart = null
+        } else {
+          turnStarts.push(event.seq)
+        }
+      }
+    }
+    if (currentTurnStart !== null) {
+      openTurnStartSeq = currentTurnStart
+      turnStarts.push(currentTurnStart)
+    }
+  } else {
+    for (const event of sorted) {
+      if (
+        event.type === 'user/message' &&
+        !isProtectedEvent(event) &&
+        !isAnyTombstone(event) &&
+        event.surfaceOp?.op !== 'replace'
+      ) {
+        turnStarts.push(event.seq)
+      }
+    }
+  }
+
+  let rawCutoff
+  if (keepRecentTurns <= 0) {
+    rawCutoff = sorted[sorted.length - 1].seq + 1
+  } else if (turnStarts.length <= keepRecentTurns) {
+    rawCutoff = -Infinity
+  } else {
+    rawCutoff = turnStarts[turnStarts.length - keepRecentTurns]
+  }
+
+  if (openTurnStartSeq !== null) {
+    return Math.min(rawCutoff, openTurnStartSeq)
+  }
+  return rawCutoff
+}
+
+function eventPairingDelta(event) {
+  if (!event) return 0
+  if (event.type === 'assistant/message') return toolCallCount(event)
+  if (event.type === 'tool/result') return -1
+  return 0
+}
+
+/**
+ * 严格按工具调用/结果配对增量裁切一段连续事件，确保两端不会拆散并发 tool-call 与 tool-result。
+ */
+export function trimBalancedRunEvents(events = []) {
+  let start = 0
+  let balance = 0
+  let lastZeroIdx = -1
+
+  for (let i = 0; i < events.length; i += 1) {
+    balance += eventPairingDelta(events[i])
+    if (balance < 0) {
+      start = i + 1
+      balance = 0
+      lastZeroIdx = -1
+    } else if (balance === 0) {
+      lastZeroIdx = i
+    }
+  }
+
+  if (lastZeroIdx < start) return []
+  return events.slice(start, lastZeroIdx + 1)
+}
+
+export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
+  const config = normalizeConfig(rawConfig)
+
+  if (!config.enabled && !planOptions?.ignoreDisabled) {
+    return {
+      shouldCompact: false,
+      reason: 'disabled',
+      activeChars: 0,
+      thresholdChars: config.thresholdChars,
+      cutoffSeq: -Infinity,
+      runs: [],
+    }
+  }
+
+  const sorted = [...events]
+    .filter((e) => e && typeof e.seq === 'number')
+    .sort((a, b) => a.seq - b.seq)
+
+  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeChars = activeSurface.reduce((sum, e) => sum + getEventCharLength(e), 0)
+
+  // 扫描并分组连续历史摘要：就地去噪、合并相邻空壳摘要、补齐来源标签（零 LLM、不重压原对话）
+  const tombGroups = []
+  const groupByStartIdx = new Map()
+  const groupByEndIdx = new Map()
+
+  const registerGroup = (items, anchor) => {
+    const surfaceStartIdx = items[0].idx
+    const surfaceEndIdx = items[items.length - 1].idx
+    const surfaceNodes = items.map((x) => x.ev.seq)
+    const ranges = items.map((x) => parseSummaryHeaderRange(x.cleaned, x.ev.seq, x.ev.seq))
+    const dispStart = Math.min(...ranges.map((r) => r[0]))
+    const dispEnd = Math.max(...ranges.map((r) => r[1]))
+    const origin = resolveTombstoneOrigin(anchor.ev, anchor.cleaned)
+    const anchorSrc = sourceOf(anchor.ev)
+    const model =
+      typeof anchorSrc?.model === 'string' && anchorSrc.model.trim()
+        ? anchorSrc.model.trim()
+        : undefined
+    const fallbackReason =
+      typeof anchorSrc?.fallbackReason === 'string' && anchorSrc.fallbackReason.trim()
+        ? anchorSrc.fallbackReason.trim()
+        : undefined
+    const extraFoldedTools = items
+      .filter((x) => x !== anchor)
+      .reduce((sum, x) => sum + extractFoldedToolCount(x.cleaned), 0)
+    const targetText = buildMergedTombstoneText(
+      anchor.cleaned,
+      dispStart,
+      dispEnd,
+      origin,
+      extraFoldedTools,
+      { rollup: isRollupTombstone(anchor.ev) }
+    )
+    const rawChars = items.reduce((sum, x) => sum + getEventCharLength(x.ev), 0)
+    const needsUpdate = items.length > 1 || targetText !== extractEventText(anchor.ev).trim()
+
+    const group = {
+      anchor,
+      items,
+      surfaceStartIdx,
+      surfaceEndIdx,
+      surfaceNodes,
+      dispStart,
+      dispEnd,
+      origin,
+      rollup: isRollupTombstone(anchor.ev),
+      model,
+      fallbackReason,
+      extraFoldedTools,
+      targetText,
+      rawChars,
+      needsUpdate,
+    }
+    tombGroups.push(group)
+    groupByStartIdx.set(surfaceStartIdx, group)
+    groupByEndIdx.set(surfaceEndIdx, group)
+  }
+
+  let chainIdx = 0
+  while (chainIdx < activeSurface.length) {
+    if (!isOwnTombstone(activeSurface[chainIdx])) {
+      chainIdx += 1
+      continue
+    }
+    let chainEnd = chainIdx
+    while (chainEnd < activeSurface.length && isOwnTombstone(activeSurface[chainEnd])) {
+      chainEnd += 1
+    }
+    const chain = []
+    for (let k = chainIdx; k < chainEnd; k += 1) {
+      const ev = activeSurface[k]
+      const cleaned = scrubTombstoneNoiseText(extractEventText(ev), config.userName)
+      chain.push({
+        ev,
+        idx: k,
+        cleaned,
+        empty: isEmptyShellTombstoneText(cleaned, config.userName),
+      })
+    }
+
+    const firstNonEmpty = chain.findIndex((x) => !x.empty)
+    if (firstNonEmpty === -1) {
+      registerGroup(chain, chain[0])
+    } else {
+      let curAnchor = chain[firstNonEmpty]
+      let curItems = chain.slice(0, firstNonEmpty + 1)
+      for (let k = firstNonEmpty + 1; k < chain.length; k += 1) {
+        if (chain[k].empty) {
+          curItems.push(chain[k])
+        } else {
+          registerGroup(curItems, curAnchor)
+          curAnchor = chain[k]
+          curItems = [chain[k]]
+        }
+      }
+      registerGroup(curItems, curAnchor)
+    }
+
+    chainIdx = chainEnd
+  }
+
+  const toMaintenanceRun = (group) => ({
+    kind: group.items.length > 1 ? 'coalesce' : 'scrub',
+    startSeq: group.surfaceNodes[0],
+    endSeq: group.surfaceNodes[group.surfaceNodes.length - 1],
+    surfaceStartIdx: group.surfaceStartIdx,
+    surfaceEndIdx: group.surfaceEndIdx,
+    surfaceNodes: group.surfaceNodes,
+    sourceEventSeqs: [...group.surfaceNodes].sort((a, b) => a - b),
+    rawChars: group.rawChars,
+    isNoiseOnly: true,
+    preservedSummaryText: group.targetText,
+    origin: group.origin,
+    ...(group.rollup ? { rollup: true, rollupLevel: 2 } : {}),
+    ...(group.model ? { model: group.model } : {}),
+    ...(group.fallbackReason ? { fallbackReason: group.fallbackReason } : {}),
+    events: group.items.map((x) => x.ev),
+  })
+
+  const maintenanceRuns = tombGroups.filter((g) => g.needsUpdate).map(toMaintenanceRun)
+
+  if (activeChars < config.thresholdChars && !planOptions?.ignoreThreshold) {
+    if (maintenanceRuns.length > 0) {
+      return {
+        shouldCompact: true,
+        reason: 'scrub_only',
+        activeChars,
+        thresholdChars: config.thresholdChars,
+        cutoffSeq: -Infinity,
+        runs: maintenanceRuns,
+      }
+    }
+    return {
+      shouldCompact: false,
+      reason: 'below_threshold',
+      activeChars,
+      thresholdChars: config.thresholdChars,
+      cutoffSeq: -Infinity,
+      runs: [],
+    }
+  }
+
+  const cutoffSeq = computeCutoffSeq(sorted, config.keepRecentTurns)
+  if (!Number.isFinite(cutoffSeq)) {
+    if (maintenanceRuns.length > 0) {
+      return {
+        shouldCompact: true,
+        reason: 'scrub_only',
+        activeChars,
+        thresholdChars: config.thresholdChars,
+        cutoffSeq,
+        runs: maintenanceRuns,
+      }
+    }
+    return {
+      shouldCompact: false,
+      reason: 'insufficient_turns',
+      activeChars,
+      thresholdChars: config.thresholdChars,
+      cutoffSeq,
+      runs: [],
+    }
+  }
+
+  let latestRuntimeCtxIdx = -1
+  let latestAgentInstrIdx = -1
+  let latestSkillCatalogIdx = -1
+  for (let i = activeSurface.length - 1; i >= 0; i -= 1) {
+    const ev = activeSurface[i]
+    if (latestRuntimeCtxIdx === -1 && isRuntimeContextEvent(ev)) latestRuntimeCtxIdx = i
+    if (latestAgentInstrIdx === -1 && isAgentInstructionsEvent(ev)) latestAgentInstrIdx = i
+    if (latestSkillCatalogIdx === -1 && isSkillCatalogEvent(ev)) latestSkillCatalogIdx = i
+  }
+
+  let cutoffSurfaceIdx = activeSurface.length
+  if (config.keepRecentTurns > 0) {
+    const foundIdx = activeSurface.findIndex(
+      (e) => !isAnyTombstone(e) && e.surfaceOp?.op !== 'replace' && e.seq >= cutoffSeq
+    )
+    if (foundIdx !== -1) {
+      cutoffSurfaceIdx = foundIdx
+    }
+  } else {
+    const foundIdx = activeSurface.findIndex(
+      (e) => !isAnyTombstone(e) && e.surfaceOp?.op !== 'replace' && e.seq >= cutoffSeq
+    )
+    if (foundIdx !== -1) {
+      cutoffSurfaceIdx = foundIdx
+    }
+  }
+
+  const hasStructuredToolCalls = sorted.some((e) => toolCallCount(e) > 0)
+
+  const rawRuns = []
+  let currentRun = []
+  let currentRunStartIdx = -1
+
+  const flushRun = () => {
+    if (currentRun.length === 0) return
+    const rawRun = currentRun
+    const rawStartIdx = currentRunStartIdx
+    currentRun = []
+    currentRunStartIdx = -1
+
+    let runEvents
+    if (hasStructuredToolCalls) {
+      runEvents = trimBalancedRunEvents(rawRun)
+    } else {
+      runEvents = [...rawRun]
+      while (runEvents.length > 0 && runEvents[0].type === 'tool/result') {
+        runEvents.shift()
+      }
+      while (runEvents.length > 0 && hasToolCall(runEvents[runEvents.length - 1])) {
+        runEvents.pop()
+      }
+    }
+    if (runEvents.length === 0) return
+
+    const firstOffset = rawRun.indexOf(runEvents[0])
+    const surfaceStartIdx = rawStartIdx + (firstOffset === -1 ? 0 : firstOffset)
+    const surfaceEndIdx = surfaceStartIdx + runEvents.length - 1
+
+    const startSeq = runEvents[0].seq
+    const endSeq = runEvents[runEvents.length - 1].seq
+    const surfaceNodes = runEvents.map((e) => e.seq)
+    const sourceEventSeqs = [...surfaceNodes].sort((a, b) => a - b)
+    const rawChars = runEvents.reduce((sum, e) => sum + getEventCharLength(e), 0)
+    const isNoiseOnly = runEvents.every(
+      (e) => isMachineNoiseUserEvent(e) || isWakeUserEvent(e, config.ignoreSourceKinds)
+    )
+    const isProcessOnly = isNoiseOnly || !hasDialogueContent(runEvents, config)
+    const adjacentToOwnTomb =
+      (surfaceStartIdx > 0 && isOwnTombstone(activeSurface[surfaceStartIdx - 1])) ||
+      (surfaceEndIdx + 1 < cutoffSurfaceIdx && isOwnTombstone(activeSurface[surfaceEndIdx + 1]))
+
+    if (rawChars >= MIN_RUN_CHARS || (isProcessOnly && adjacentToOwnTomb)) {
+      rawRuns.push({
+        kind: 'summarize',
+        startSeq,
+        endSeq,
+        surfaceStartIdx,
+        surfaceEndIdx,
+        surfaceNodes,
+        sourceEventSeqs,
+        rawChars,
+        isNoiseOnly,
+        isProcessOnly,
+        events: runEvents,
+      })
+    }
+  }
+
+  for (let idx = 0; idx < activeSurface.length; idx += 1) {
+    const event = activeSurface[idx]
+    const isProtected =
+      event.type === 'system/message' ||
+      isToolUpdateDeveloperEvent(event) ||
+      (isRuntimeContextEvent(event) && idx === latestRuntimeCtxIdx) ||
+      (isAgentInstructionsEvent(event) && idx === latestAgentInstrIdx) ||
+      (isSkillCatalogEvent(event) && idx === latestSkillCatalogIdx)
+    const isExistingTombstone = isAnyTombstone(event)
+
+    if (isProtected || isExistingTombstone || idx >= cutoffSurfaceIdx) {
+      flushRun()
+      continue
+    }
+
+    if (currentRun.length === 0) {
+      currentRunStartIdx = idx
+    }
+    currentRun.push(event)
+  }
+
+  flushRun()
+
+  const claimedGroups = new Set()
+  const runs = []
+  for (const run of rawRuns) {
+    if (!run.isProcessOnly || run.surfaceEndIdx >= cutoffSurfaceIdx) {
+      runs.push(run)
+      continue
+    }
+
+    const leftGroup = groupByEndIdx.get(run.surfaceStartIdx - 1)
+    const rightGroup =
+      run.surfaceEndIdx + 1 < cutoffSurfaceIdx ? groupByStartIdx.get(run.surfaceEndIdx + 1) : null
+
+    const targetGroup =
+      leftGroup && !claimedGroups.has(leftGroup)
+        ? { side: 'left', group: leftGroup }
+        : rightGroup && rightGroup.surfaceEndIdx < cutoffSurfaceIdx && !claimedGroups.has(rightGroup)
+          ? { side: 'right', group: rightGroup }
+          : null
+
+    if (targetGroup) {
+      const { side, group } = targetGroup
+      claimedGroups.add(group)
+      const surfaceNodes =
+        side === 'left'
+          ? [...group.surfaceNodes, ...run.surfaceNodes]
+          : [...run.surfaceNodes, ...group.surfaceNodes]
+      const runRanges = run.events.map((ev) => positionalSeqRange(ev))
+      const dispStart = Math.min(group.dispStart, ...runRanges.map((r) => r[0]))
+      const dispEnd = Math.max(group.dispEnd, ...runRanges.map((r) => r[1]))
+      const runToolResults = run.events.filter(
+        (e) => e.type === 'tool/result' || e.type === 'tool/call'
+      ).length
+      const preservedSummaryText = buildMergedTombstoneText(
+        group.anchor.cleaned,
+        dispStart,
+        dispEnd,
+        group.origin,
+        group.extraFoldedTools + runToolResults
+      )
+      runs.push({
+        ...run,
+        kind: 'coalesce',
+        isNoiseOnly: true,
+        preservedSummaryText,
+        origin: group.origin,
+        ...(group.model ? { model: group.model } : {}),
+        ...(group.fallbackReason ? { fallbackReason: group.fallbackReason } : {}),
+        startSeq: surfaceNodes[0],
+        endSeq: surfaceNodes[surfaceNodes.length - 1],
+        surfaceStartIdx: side === 'left' ? group.surfaceStartIdx : run.surfaceStartIdx,
+        surfaceEndIdx: side === 'left' ? run.surfaceEndIdx : group.surfaceEndIdx,
+        surfaceNodes,
+        sourceEventSeqs: [...surfaceNodes].sort((a, b) => a - b),
+        rawChars: group.rawChars + run.rawChars,
+      })
+      continue
+    }
+
+    if (run.rawChars < 1500 || run.events.length <= 2) {
+      continue
+    }
+
+    runs.push(run)
+  }
+
+  const unclaimedMaintenanceRuns = tombGroups
+    .filter((g) => g.needsUpdate && !claimedGroups.has(g))
+    .map(toMaintenanceRun)
+
+  // 二级合拢（摘要叠摘要）：当保护线前积累了过多一级有效摘要时，将最老的一批连续小摘要合拢为 1 条阶段总览
+  const rollupRuns = []
+  if (config.rollupEnabled !== false) {
+    const occupiedIdx = new Set()
+    for (const r of [...unclaimedMaintenanceRuns, ...runs]) {
+      if (typeof r.surfaceStartIdx === 'number' && typeof r.surfaceEndIdx === 'number') {
+        for (let k = r.surfaceStartIdx; k <= r.surfaceEndIdx; k += 1) {
+          occupiedIdx.add(k)
+        }
+      }
+    }
+
+    const eligibleFirstLevel = []
+    for (let idx = 0; idx < cutoffSurfaceIdx; idx += 1) {
+      if (occupiedIdx.has(idx)) continue
+      const ev = activeSurface[idx]
+      if (!isOwnTombstone(ev) || isRollupTombstone(ev)) continue
+      const text = extractEventText(ev)
+      if (isEmptyShellTombstoneText(text, config.userName)) continue
+      eligibleFirstLevel.push({ idx, ev, text })
+    }
+
+    const keepRecent = Math.max(0, config.rollupKeepRecentTombstones ?? 8)
+    const minTombstones = Math.max(4, config.rollupMinTombstones ?? 12)
+    const batchSize = Math.max(3, Math.min(20, config.rollupBatchSize ?? 8))
+    const candidateCount = eligibleFirstLevel.length - keepRecent
+
+    if (eligibleFirstLevel.length >= minTombstones && candidateCount >= 3) {
+      const candidates = eligibleFirstLevel.slice(0, candidateCount)
+      const segments = []
+      let seg = []
+      for (const item of candidates) {
+        if (seg.length === 0 || item.idx === seg[seg.length - 1].idx + 1) {
+          seg.push(item)
+        } else {
+          segments.push(seg)
+          seg = [item]
+        }
+      }
+      if (seg.length > 0) segments.push(seg)
+
+      const chosenSeg = segments.find((s) => s.length >= 3)
+      if (chosenSeg) {
+        const batch = chosenSeg.slice(0, batchSize)
+        const surfaceNodes = batch.map((x) => x.ev.seq)
+        const ranges = batch.map((x) => parseSummaryHeaderRange(x.text, x.ev.seq, x.ev.seq))
+        const displayStartSeq = Math.min(...ranges.map((r) => r[0]))
+        const displayEndSeq = Math.max(...ranges.map((r) => r[1]))
+        const rawChars = batch.reduce((sum, x) => sum + getEventCharLength(x.ev), 0)
+        rollupRuns.push({
+          kind: 'rollup',
+          rollup: true,
+          rollupLevel: 2,
+          rollupCount: batch.length,
+          startSeq: surfaceNodes[0],
+          endSeq: surfaceNodes[surfaceNodes.length - 1],
+          displayStartSeq,
+          displayEndSeq,
+          surfaceStartIdx: batch[0].idx,
+          surfaceEndIdx: batch[batch.length - 1].idx,
+          surfaceNodes,
+          sourceEventSeqs: [...surfaceNodes].sort((a, b) => a - b),
+          rawChars,
+          isNoiseOnly: false,
+          isProcessOnly: false,
+          events: batch.map((x) => x.ev),
+        })
+      }
+    }
+  }
+
+  const finalRuns = [...unclaimedMaintenanceRuns, ...runs, ...rollupRuns]
+
+  return {
+    shouldCompact: finalRuns.length > 0,
+    reason: finalRuns.length > 0 ? 'ready' : 'no_collapsible_runs',
+    activeChars,
+    thresholdChars: config.thresholdChars,
+    cutoffSeq,
+    runs: finalRuns,
+  }
+}
+
+function clampText(text, maxChars) {
+  const normalized = String(text ?? '').trim()
+  if (normalized.length <= maxChars) return normalized
+  if (maxChars <= 1) return normalized.slice(0, maxChars)
+
+  const budget = maxChars - 1
+  const slice = normalized.slice(0, budget)
+  const minCut = Math.floor(budget * 0.72)
+
+  for (let i = slice.length - 1; i >= minCut; i -= 1) {
+    const ch = slice[i]
+    if (ch === '\n' || ch === '。' || ch === '！' || ch === '？') {
+      const candidate = slice.slice(0, ch === '\n' ? i : i + 1).trimEnd()
+      if (candidate.length >= minCut) {
+        return candidate
+      }
+    }
+  }
+  return `${slice.trimEnd()}…`
+}
+
+function formatTimePlus8(timeMs) {
+  if (typeof timeMs !== 'number' || !Number.isFinite(timeMs) || timeMs <= 0) return ''
+  const d = new Date(timeMs + 8 * 3600 * 1000)
+  const yyyy = d.getUTCFullYear()
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0')
+  const dd = String(d.getUTCDate()).padStart(2, '0')
+  const hh = String(d.getUTCHours()).padStart(2, '0')
+  const mi = String(d.getUTCMinutes()).padStart(2, '0')
+  return `${yyyy}-${mm}-${dd} ${hh}:${mi}`
+}
+
+function sanitizeTranscriptText(raw) {
+  let t = stripMetadataNoise(raw)
+  if (!t) return ''
+  if (t.includes('"attachmentId"') || t.includes('"mediaType"') || /^\{.*"type"\s*:/.test(t)) {
+    return '[图片/附件]'
+  }
+  t = t.replace(/```[\s\S]*?```/g, (block) => (block.length > 200 ? '[代码块]' : block))
+  t = t.replace(/\s+/g, ' ').trim()
+  return t
+}
+
+/**
+ * 将一段待压缩的历史事件整理成适合传给模型写摘要的按时间排序对话抄本。
+ * 优先保留对方（用户）有内容的原话，角色回复做简要压缩，纯短口令合并以免挤占篇幅。
+ */
+export function formatRunForLlm(run, maxInputChars = 12000, rawConfig = {}) {
+  const events = Array.isArray(run?.events) ? run.events : []
+  const userLabel =
+    typeof rawConfig?.userName === 'string' && rawConfig.userName.trim()
+      ? rawConfig.userName.trim()
+      : '对方'
+  const assistantLabel =
+    typeof rawConfig?.assistantName === 'string' && rawConfig.assistantName.trim()
+      ? rawConfig.assistantName.trim()
+      : '我'
+  const ignoreSourceKinds = rawConfig?.ignoreSourceKinds
+
+  const lines = []
+  let pendingToolResults = 0
+  const pendingTrivialCmds = []
+  let hasSubstantiveUser = false
+
+  const flushToolResults = () => {
+    if (pendingToolResults > 0) {
+      lines.push(`[工具调用返回 ×${pendingToolResults}，已略去细节]`)
+      pendingToolResults = 0
+    }
+  }
+
+  const flushTrivialCmds = () => {
+    if (pendingTrivialCmds.length > 0) {
+      const uniq = [...new Set(pendingTrivialCmds)].slice(0, 4).join(' / ')
+      lines.push(`[用户简短口令 ×${pendingTrivialCmds.length}：${uniq}]`)
+      pendingTrivialCmds.length = 0
+    }
+  }
+
+  for (const event of events) {
+    if (event.type === 'tool/result') {
+      pendingToolResults += 1
+      continue
+    }
+
+    const timeTag = formatTimePlus8(event.time)
+    const prefix = timeTag ? `[${timeTag}] ` : ''
+
+    if (event.type === 'user/message') {
+      if (isMachineNoiseUserEvent(event)) continue
+      if (isWakeUserEvent(event, ignoreSourceKinds)) {
+        flushToolResults()
+        flushTrivialCmds()
+        if (lines[lines.length - 1] !== '[自主唤醒]') {
+          lines.push('[自主唤醒]')
+        }
+        continue
+      }
+      const text = sanitizeTranscriptText(extractEventText(event))
+      if (!text) continue
+      if (isTrivialUserUtterance(text)) {
+        pendingTrivialCmds.push(text)
+        continue
+      }
+      hasSubstantiveUser = true
+      flushToolResults()
+      flushTrivialCmds()
+      lines.push(`${prefix}${userLabel}：${clampText(text, 1200)}`)
+    } else if (event.type === 'assistant/message') {
+      const visible = sanitizeTranscriptText(extractAssistantText(event))
+      if (!visible) {
+        if (hasToolCall(event)) {
+          flushToolResults()
+          lines.push(`${prefix}${assistantLabel}：[调用了工具]`)
+        }
+        continue
+      }
+      flushToolResults()
+      flushTrivialCmds()
+      lines.push(`${prefix}${assistantLabel}：${clampText(visible, 320)}`)
+    } else if (event.type === 'developer/message') {
+      const text = sanitizeTranscriptText(extractEventText(event))
+      if (!text) continue
+      flushToolResults()
+      flushTrivialCmds()
+      lines.push(`${prefix}备忘：${clampText(text, 200)}`)
+    }
+  }
+
+  flushToolResults()
+  flushTrivialCmds()
+
+  const filteredLines = hasSubstantiveUser
+    ? lines.filter((l) => !l.startsWith('[用户简短口令'))
+    : lines
+
+  const joined = filteredLines.join('\n')
+  if (joined.length <= maxInputChars) {
+    return joined
+  }
+
+  const headLen = Math.floor(maxInputChars * 0.65)
+  const tailLen = Math.floor(maxInputChars * 0.3)
+  return `${joined.slice(0, headLen)}\n...(中间略)...\n${joined.slice(-tailLen)}`
+}
+
+/**
+ * 将多条连续一级短期记忆摘要整理成适合二级合拢（阶段记忆总览）的输入文本。
+ */
+export function formatRollupRunForLlm(run, maxInputChars = 14000, userName = '') {
+  const events = Array.isArray(run?.events) ? run.events : []
+  const blocks = []
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i]
+    const text = scrubTombstoneNoiseText(extractEventText(ev), userName).trim()
+    if (!text) continue
+    blocks.push(`【片段 ${i + 1}】\n${text}`)
+  }
+  const joined = blocks.join('\n\n')
+  if (joined.length <= maxInputChars) return joined
+  const headLen = Math.floor(maxInputChars * 0.6)
+  const tailLen = Math.floor(maxInputChars * 0.35)
+  return `${joined.slice(0, headLen)}\n...(中间略)...\n${joined.slice(-tailLen)}`
+}
+
+/**
+ * 二级合拢本地兜底：按均分预算保留每条早期摘要的核心原话与时间线，拼成阶段记忆总览。
+ */
+export function summarizeRollupLocally(run, rawConfig = {}) {
+  const config = normalizeConfig(rawConfig)
+  const maxChars = config.rollupMaxSummaryChars ?? 1400
+  const events = Array.isArray(run?.events) ? run.events : []
+  const dispStart = run?.displayStartSeq ?? run?.startSeq ?? 0
+  const dispEnd = run?.displayEndSeq ?? run?.endSeq ?? dispStart
+  const header = formatSummaryHeader(dispStart, dispEnd, 'local', { rollup: true })
+
+  const perItemBudget = Math.max(
+    90,
+    Math.floor((maxChars - header.length - 40) / Math.max(1, events.length))
+  )
+  const parts = [header]
+  let usedChars = header.length
+
+  for (const ev of events) {
+    const raw = scrubTombstoneNoiseText(extractEventText(ev), config.userName)
+    const [rStart, rEnd] = parseSummaryHeaderRange(raw, ev.seq, ev.seq)
+    const body = raw
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l && !isSummaryHeaderLine(l))
+      .join('；')
+    if (!body) continue
+    const line = `- [seq ${rStart}-${rEnd}] ${clampText(body, perItemBudget)}`
+    if (usedChars + 1 + line.length > maxChars && parts.length > 1) break
+    parts.push(line)
+    usedChars += 1 + line.length
+  }
+
+  if (parts.length === 1) {
+    parts.push(`- （已合拢 ${events.length} 条早期摘要，可按 seq ${dispStart}-${dispEnd} 回查原话）`)
+  }
+  return clampText(parts.join('\n'), maxChars)
+}
+
+const LLM_PREAMBLE_LINE_RES = [
+  /^(?:好的|明白|收到|当然|没问题)[，,。！!]?\s*(?:以下是|这是|为您|为你|下面是).{0,30}[:：]?$/,
+  /^(?:以下|下面|这)是.{0,24}(?:摘要|备忘|总览|总结)[:：]?$/,
+  /^(?:摘要|备忘摘要|阶段记忆总览|总结)[:：]\s*$/,
+]
+
+const LLM_REFUSAL_RE =
+  /^(?:抱歉|对不起|很抱歉)[，,]?\s*(?:我无法|不能|无法完成|作为\s*AI|作为一个)/
+
+/**
+ * 折后轻量质检：自动剥离模型客套开场白/外层代码块/系统噪音行，
+ * 拦截明显敷衍、空壳或拒答输出，不合格时触发平滑回退本地规则摘要。
+ */
+export function validateAndCleanLlmSummary(rawText, run, rawConfig = {}) {
+  const config = normalizeConfig(rawConfig)
+  let text = String(rawText ?? '').trim()
+  if (!text) return { ok: false, reason: 'empty_output', text: '' }
+
+  if (/^```[a-z0-9_-]*\n[\s\S]*\n```$/i.test(text)) {
+    text = text.replace(/^```[a-z0-9_-]*\n/i, '').replace(/\n```$/, '').trim()
+  }
+
+  const lines = text.split(/\r?\n/)
+  while (lines.length > 1 && LLM_PREAMBLE_LINE_RES.some((re) => re.test(lines[0].trim()))) {
+    lines.shift()
+  }
+  text = lines.join('\n').trim()
+
+  text = scrubTombstoneNoiseText(text, config.userName)
+  const bodyLines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !isSummaryHeaderLine(l))
+  const bodyText = bodyLines.join('\n').trim()
+
+  if (bodyText.length < 12) {
+    return { ok: false, reason: 'too_short', text: '' }
+  }
+  if (LLM_REFUSAL_RE.test(bodyText)) {
+    return { ok: false, reason: 'refusal_detected', text: '' }
+  }
+  if (isEmptyShellTombstoneText(text, config.userName)) {
+    return { ok: false, reason: 'empty_shell', text: '' }
+  }
+
+  if (run?.kind !== 'rollup') {
+    const substantiveChars = (Array.isArray(run?.events) ? run.events : []).reduce((sum, ev) => {
+      if (
+        ev?.type === 'user/message' &&
+        !isMachineNoiseUserEvent(ev) &&
+        !isWakeUserEvent(ev, config.ignoreSourceKinds)
+      ) {
+        const t = sanitizeTranscriptText(extractEventText(ev))
+        if (t && !isTrivialUserUtterance(t)) return sum + t.length
+      }
+      return sum
+    }, 0)
+    if (substantiveChars >= 500 && bodyText.length < 25) {
+      return { ok: false, reason: 'under_summarized', text: '' }
+    }
+  }
+
+  return { ok: true, reason: 'ok', text }
+}
+
+/**
+ * 只读回查底层原始归档对话（不改动当前上下文）：
+ * 1) 按 startSeq-endSeq 还原区间内的真实对话原话（过滤机器噪音与自主唤醒，默认略去大段工具输出）；
+ * 2) 或仅传 query 关键词在全部历史事件里定位命中的 seq 区间，方便进一步精确回查。
+ */
+export function recallRawEvents(events = [], options = {}) {
+  const {
+    startSeq,
+    endSeq,
+    query = '',
+    includeTools = false,
+    maxChars = 6000,
+    config: rawConfig = {},
+  } = options
+  const config = normalizeConfig(rawConfig)
+  const userLabel = config.userName || '对方'
+  const assistantLabel = config.assistantName || '我'
+  const budget = Math.max(
+    500,
+    Math.min(12000, Number.isFinite(maxChars) ? Math.floor(maxChars) : 6000)
+  )
+  const sorted = (Array.isArray(events) ? events : [])
+    .filter((e) => e && typeof e.seq === 'number')
+    .sort((a, b) => a.seq - b.seq)
+
+  const hasRange = Number.isFinite(startSeq) && Number.isFinite(endSeq)
+  const trimmedQuery = typeof query === 'string' ? query.trim() : ''
+
+  if (!hasRange && !trimmedQuery) {
+    return {
+      ok: false,
+      mode: 'invalid',
+      error: '请提供 startSeq 与 endSeq，或提供 query 关键词进行检索。',
+      text: '',
+      matchedCount: 0,
+      truncated: false,
+      items: [],
+    }
+  }
+
+  if (!hasRange && trimmedQuery) {
+    const qLower = trimmedQuery.toLowerCase()
+    const hits = []
+    for (const ev of sorted) {
+      if (!isSurfaceEvent(ev)) continue
+      if (isAnyTombstone(ev)) continue
+      if (ev.type === 'system/message') continue
+      if (ev.type === 'user/message') {
+        if (isMachineNoiseUserEvent(ev) || isWakeUserEvent(ev, config.ignoreSourceKinds)) continue
+      }
+      if (ev.type === 'tool/result' && !includeTools) continue
+      const text =
+        ev.type === 'assistant/message'
+          ? sanitizeTranscriptText(extractAssistantText(ev))
+          : sanitizeTranscriptText(extractEventText(ev))
+      if (!text || !text.toLowerCase().includes(qLower)) continue
+      const role =
+        ev.type === 'user/message'
+          ? userLabel
+          : ev.type === 'assistant/message'
+            ? assistantLabel
+            : ev.type === 'tool/result'
+              ? '工具返回'
+              : '备忘'
+      const timeTag = formatTimePlus8(ev.time)
+      hits.push({
+        seq: ev.seq,
+        time: timeTag,
+        role,
+        snippet: clampText(text, 220),
+      })
+    }
+
+    const shown = hits.slice(-15)
+    const lines = shown.map(
+      (h) => `- [#${h.seq}${h.time ? ` ${h.time}` : ''}] ${h.role}：${h.snippet}`
+    )
+    const header =
+      hits.length > 0
+        ? `[原话检索「${trimmedQuery}」：共命中 ${hits.length} 条${hits.length > shown.length ? `，展示最近 ${shown.length} 条` : ''}；可用 startSeq/endSeq 回查上下文]`
+        : `[原话检索「${trimmedQuery}」：未在历史原话中找到匹配记录]`
+    return {
+      ok: true,
+      mode: 'search',
+      query: trimmedQuery,
+      matchedCount: hits.length,
+      truncated: hits.length > shown.length,
+      items: shown,
+      text: clampText([header, ...lines].join('\n'), budget),
+    }
+  }
+
+  const lo = Math.min(Math.floor(startSeq), Math.floor(endSeq))
+  const hi = Math.max(Math.floor(startSeq), Math.floor(endSeq))
+  const lines = []
+  const items = []
+  let pendingTools = 0
+  let matchedCount = 0
+  let lastIncludedSeq = lo
+
+  const flushTools = () => {
+    if (pendingTools > 0) {
+      lines.push(`[工具调用返回 ×${pendingTools}，如需查看摘要请传 includeTools=true]`)
+      pendingTools = 0
+    }
+  }
+
+  for (const ev of sorted) {
+    if (ev.seq < lo || ev.seq > hi) continue
+    if (!isSurfaceEvent(ev)) continue
+    if (isAnyTombstone(ev)) continue
+    if (ev.type === 'system/message') continue
+
+    const timeTag = formatTimePlus8(ev.time)
+    const prefix = `[#${ev.seq}${timeTag ? ` ${timeTag}` : ''}] `
+
+    if (ev.type === 'tool/result') {
+      if (!includeTools) {
+        pendingTools += 1
+        continue
+      }
+      const txt = sanitizeTranscriptText(extractEventText(ev))
+      if (!txt) continue
+      matchedCount += 1
+      const clamped = clampText(txt, 400)
+      lines.push(`${prefix}工具返回：${clamped}`)
+      items.push({ seq: ev.seq, time: timeTag, role: '工具返回', text: clamped })
+      continue
+    }
+
+    if (ev.type === 'user/message') {
+      if (isMachineNoiseUserEvent(ev) || isWakeUserEvent(ev, config.ignoreSourceKinds)) continue
+      const txt = sanitizeTranscriptText(extractEventText(ev))
+      if (!txt) continue
+      flushTools()
+      matchedCount += 1
+      const clamped = clampText(txt, 2400)
+      lines.push(`${prefix}${userLabel}：${clamped}`)
+      items.push({ seq: ev.seq, time: timeTag, role: userLabel, text: clamped })
+    } else if (ev.type === 'assistant/message') {
+      const txt = sanitizeTranscriptText(extractAssistantText(ev))
+      if (!txt) {
+        if (hasToolCall(ev)) {
+          flushTools()
+          matchedCount += 1
+          lines.push(`${prefix}${assistantLabel}：[调用了工具]`)
+          items.push({ seq: ev.seq, time: timeTag, role: assistantLabel, text: '[调用了工具]' })
+        }
+        continue
+      }
+      flushTools()
+      matchedCount += 1
+      const clamped = clampText(txt, 1600)
+      lines.push(`${prefix}${assistantLabel}：${clamped}`)
+      items.push({ seq: ev.seq, time: timeTag, role: assistantLabel, text: clamped })
+    } else if (ev.type === 'developer/message') {
+      if (isToolUpdateDeveloperEvent(ev)) continue
+      const txt = sanitizeTranscriptText(extractEventText(ev))
+      if (!txt) continue
+      flushTools()
+      matchedCount += 1
+      const clamped = clampText(txt, 400)
+      lines.push(`${prefix}备忘：${clamped}`)
+      items.push({ seq: ev.seq, time: timeTag, role: '备忘', text: clamped })
+    }
+  }
+  flushTools()
+
+  const header = `[原话只读回查 seq ${lo}-${hi} · 共 ${matchedCount} 条（不改动当前上下文）]`
+  const outLines = [header]
+  let used = header.length
+  let truncated = false
+  for (const line of lines) {
+    if (used + 1 + line.length > budget && outLines.length > 1) {
+      truncated = true
+      break
+    }
+    outLines.push(line)
+    used += 1 + line.length
+    const m = line.match(/^\[#(\d+)/)
+    if (m) lastIncludedSeq = Number(m[1])
+  }
+  if (truncated) {
+    outLines.push(
+      `…（已达 ${budget} 字上限，截断至 seq ${lastIncludedSeq}；可传 startSeq=${lastIncludedSeq + 1}, endSeq=${hi} 续读）`
+    )
+  } else if (matchedCount === 0) {
+    outLines.push('（该 seq 区间内没有可显示的非噪音原始对话记录）')
+  }
+
+  return {
+    ok: true,
+    mode: 'range',
+    startSeq: lo,
+    endSeq: hi,
+    matchedCount,
+    truncated,
+    lastIncludedSeq,
+    items,
+    text: outLines.join('\n'),
+  }
+}
+
+export function summarizeRunLocally(run, rawConfig = {}) {
+  const config = normalizeConfig(rawConfig)
+  const events = Array.isArray(run?.events) ? run.events : []
+  const userLabel = config.userName || '用户'
+
+  const primaryUserLines = []
+  const trivialUserCmds = []
+  const secondaryLines = []
+  let toolResultCount = 0
+  const seen = new Set()
+
+  const clean = (raw, max) => {
+    let t = stripMetadataNoise(raw).replace(/\s+/g, ' ').trim()
+    if (!t) return ''
+    if (t.includes('"attachmentId"') || t.includes('"mediaType"') || /^\{.*"type"\s*:/.test(t)) {
+      return '[图片 / 附件]'
+    }
+    if (t.includes('```')) t = t.replace(/```[\s\S]*?```/g, '[代码]')
+    t = t.replace(/^[-•\s]+/, '')
+    return t.length > max ? `${t.slice(0, max)}…` : t
+  }
+
+  for (const event of events) {
+    if (event.type === 'tool/result' || event.type === 'tool/call') {
+      toolResultCount += 1
+      continue
+    }
+    if (event.type === 'user/message') {
+      if (isMachineNoiseUserEvent(event)) continue
+      if (isWakeUserEvent(event, config.ignoreSourceKinds)) continue
+      const t = clean(extractEventText(event), 220)
+      if (!t || seen.has(t)) continue
+      seen.add(t)
+      if (isTrivialUserUtterance(t)) {
+        trivialUserCmds.push(t)
+      } else {
+        primaryUserLines.push(`- ${userLabel}：${t}`)
+      }
+    } else if (event.type === 'assistant/message') {
+      const t = clean(extractAssistantText(event), 90)
+      if (!t || seen.has(t)) continue
+      seen.add(t)
+      const first = t.split(/(?<=[。！？])/)[0] || t
+      secondaryLines.push(`- 回复：${first.length > 70 ? `${first.slice(0, 70)}…` : first}`)
+    } else if (event.type === 'developer/message') {
+      const t = clean(extractEventText(event), 80)
+      if (!t || seen.has(t)) continue
+      seen.add(t)
+      secondaryLines.push(`- 备忘：${t}`)
+    }
+  }
+
+  const parts = [formatSummaryHeader(run.startSeq, run.endSeq, 'local')]
+  let usedChars = parts[0].length
+
+  const tryAppend = (line) => {
+    const nextLen = usedChars + 1 + line.length
+    if (nextLen > config.maxSummaryChars && parts.length > 1) return false
+    parts.push(line)
+    usedChars = nextLen
+    return true
+  }
+
+  // 第一优先级：用户真正说过的原话绝不被短口令或长回复挤掉
+  for (const line of primaryUserLines) {
+    if (!tryAppend(line)) break
+  }
+
+  // 第二优先级：空间有余时附带简短回复/备忘
+  for (const line of secondaryLines) {
+    if (!tryAppend(line)) break
+  }
+
+  // 第三优先级：仅当没有实质用户原话时，简记零散短口令
+  if (primaryUserLines.length === 0 && trivialUserCmds.length > 0) {
+    const sample = [...new Set(trivialUserCmds)].slice(0, 4).join(' / ')
+    tryAppend(`- 简短操作口令：${sample}（×${trivialUserCmds.length}）`)
+  }
+
+  if (parts.length === 1) {
+    parts.push('- 本段主要为中间过程记录。')
+  }
+  if (toolResultCount > 0) {
+    tryAppend(`- （已折叠 ${toolResultCount} 条工具调用）`)
+  }
+
+  return clampText(parts.join('\n'), config.maxSummaryChars)
+}
+
+export async function buildSummaryDetailed(run, rawConfig = {}, summarizer = null) {
+  const config = normalizeConfig(rawConfig)
+  const isRollup = run?.kind === 'rollup' || run?.rollup === true
+  const maxChars = isRollup ? config.rollupMaxSummaryChars : config.maxSummaryChars
+  const dispStart = run?.displayStartSeq ?? run?.startSeq
+  const dispEnd = run?.displayEndSeq ?? run?.endSeq
+  let fallbackReason
+
+  if (!run?.isProcessOnly && typeof summarizer === 'function') {
+    try {
+      const custom = await summarizer({
+        run,
+        prompt: config.summaryPrompt,
+        maxSummaryChars: maxChars,
+        isRollup,
+      })
+
+      let rawText = ''
+      let model = undefined
+      let kind = 'llm'
+
+      if (typeof custom === 'string') {
+        rawText = custom.trim()
+      } else if (custom && typeof custom === 'object' && typeof custom.text === 'string') {
+        rawText = custom.text.trim()
+        if (typeof custom.model === 'string' && custom.model.trim()) {
+          model = custom.model.trim()
+        }
+        if (typeof custom.summarizer === 'string' && custom.summarizer.trim()) {
+          kind = custom.summarizer.trim()
+        }
+        if (!rawText && typeof custom.fallbackReason === 'string' && custom.fallbackReason.trim()) {
+          fallbackReason = custom.fallbackReason.trim()
+        }
+      }
+
+      if (rawText.length > 0) {
+        const origin = kind === 'local' ? 'local' : 'llm'
+        if (origin === 'llm') {
+          const check = validateAndCleanLlmSummary(rawText, run, config)
+          if (!check.ok) {
+            fallbackReason = `llm_quality_check_failed:${check.reason}`
+          } else {
+            const prefixed = replaceOrPrependSummaryHeader(check.text, dispStart, dispEnd, origin, {
+              rollup: isRollup,
+            })
+            return {
+              text: clampText(prefixed, maxChars),
+              summarizer: kind,
+              origin,
+              ...(model ? { model } : {}),
+            }
+          }
+        } else {
+          const prefixed = replaceOrPrependSummaryHeader(rawText, dispStart, dispEnd, origin, {
+            rollup: isRollup,
+          })
+          return {
+            text: clampText(prefixed, maxChars),
+            summarizer: kind,
+            origin,
+            ...(model ? { model } : {}),
+          }
+        }
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      if (message.trim()) {
+        fallbackReason = message.trim()
+      }
+    }
+  }
+
+  return {
+    text: isRollup ? summarizeRollupLocally(run, config) : summarizeRunLocally(run, config),
+    summarizer: 'local',
+    origin: 'local',
+    ...(fallbackReason ? { fallbackReason } : {}),
+  }
+}
+
+export async function buildSummary(run, rawConfig = {}, summarizer = null) {
+  const result = await buildSummaryDetailed(run, rawConfig, summarizer)
+  return result.text
+}
+
+export function buildTombstoneEvent(run, summaryText, meta = {}) {
+  const isRollup = run?.kind === 'rollup' || run?.rollup === true || meta?.rollup === true
+  const source = {
+    kind: TOMBSTONE_SOURCE_KIND,
+    form: isRollup ? 'rollup' : 'snapshot',
+    plugin: PLUGIN_NAME,
+    fish: 'compact',
+    rawChars: run.rawChars,
+  }
+  if (isRollup) {
+    source.rollup = true
+    source.rollupLevel = Number(run?.rollupLevel || meta?.rollupLevel || 2)
+    if (Number.isFinite(run?.rollupCount)) {
+      source.rollupCount = run.rollupCount
+    }
+    if (Number.isFinite(run?.displayStartSeq)) {
+      source.displayStartSeq = run.displayStartSeq
+    }
+    if (Number.isFinite(run?.displayEndSeq)) {
+      source.displayEndSeq = run.displayEndSeq
+    }
+  }
+  if (typeof meta?.summarizer === 'string' && meta.summarizer.trim()) {
+    source.summarizer = meta.summarizer.trim()
+  }
+  if (typeof meta?.origin === 'string' && meta.origin.trim()) {
+    source.origin = meta.origin.trim()
+  }
+  if (typeof meta?.model === 'string' && meta.model.trim()) {
+    source.model = meta.model.trim()
+  }
+  if (typeof meta?.fallbackReason === 'string' && meta.fallbackReason.trim()) {
+    source.fallbackReason = meta.fallbackReason.trim()
+  }
+
+  return {
+    type: 'user/message',
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: summaryText }],
+    surfaceOp: {
+      op: 'replace',
+      startSeq: run.startSeq,
+      endSeq: run.endSeq,
+    },
+    sourceEventSeqs: [...run.sourceEventSeqs].sort((a, b) => a - b),
+    source,
+  }
+}
+
+/**
+ * 将单个 summarize 候选段按 [seqStart, seqEnd] 区间裁剪为仍保持连续 surface 节点且工具配对平衡的子段。
+ */
+export function sliceSummarizeRunToSeqWindow(run, seqStart, seqEnd, rawConfig = {}) {
+  if (!run || run.kind !== 'summarize') return null
+  const config = normalizeConfig(rawConfig)
+  const lo = Number.isFinite(seqStart) ? seqStart : -Infinity
+  const hi = Number.isFinite(seqEnd) ? seqEnd : Infinity
+  const events = Array.isArray(run.events) ? run.events : []
+  if (events.length === 0) return null
+
+  const firstIdx = events.findIndex((e) => e.seq >= lo && e.seq <= hi)
+  if (firstIdx === -1) return null
+  let lastIdx = -1
+  for (let i = events.length - 1; i >= firstIdx; i -= 1) {
+    if (events[i].seq >= lo && events[i].seq <= hi) {
+      lastIdx = i
+      break
+    }
+  }
+  if (lastIdx < firstIdx) return null
+
+  const sub = events.slice(firstIdx, lastIdx + 1)
+  const hasStructured = events.some((e) => toolCallCount(e) > 0)
+  let trimmed
+  if (hasStructured) {
+    trimmed = trimBalancedRunEvents(sub)
+  } else {
+    trimmed = [...sub]
+    while (trimmed.length > 0 && trimmed[0].type === 'tool/result') {
+      trimmed.shift()
+    }
+    while (trimmed.length > 0 && hasToolCall(trimmed[trimmed.length - 1])) {
+      trimmed.pop()
+    }
+  }
+  if (trimmed.length === 0) return null
+
+  const firstOffset = events.indexOf(trimmed[0])
+  const baseStartIdx = Number.isFinite(run.surfaceStartIdx) ? run.surfaceStartIdx : 0
+  const surfaceStartIdx = baseStartIdx + (firstOffset === -1 ? 0 : firstOffset)
+  const surfaceEndIdx = surfaceStartIdx + trimmed.length - 1
+  const startSeq = trimmed[0].seq
+  const endSeq = trimmed[trimmed.length - 1].seq
+  const surfaceNodes = trimmed.map((e) => e.seq)
+  const sourceEventSeqs = [...surfaceNodes].sort((a, b) => a - b)
+  const rawChars = trimmed.reduce((sum, e) => sum + getEventCharLength(e), 0)
+  const isNoiseOnly = trimmed.every(
+    (e) => isMachineNoiseUserEvent(e) || isWakeUserEvent(e, config.ignoreSourceKinds)
+  )
+  const isProcessOnly = isNoiseOnly || !hasDialogueContent(trimmed, config)
+
+  return {
+    ...run,
+    startSeq,
+    endSeq,
+    surfaceStartIdx,
+    surfaceEndIdx,
+    surfaceNodes,
+    sourceEventSeqs,
+    rawChars,
+    isNoiseOnly,
+    isProcessOnly,
+    events: trimmed,
+  }
+}
+
+/**
+ * 按网页工作台指定的 seq 窗口和/或复选框选区筛选（并在必要时裁切）待执行片段。
+ */
+export function selectRunsForRange(
+  planRuns = [],
+  { selectedRanges = null, seqStart = undefined, seqEnd = undefined } = {},
+  rawConfig = {}
+) {
+  let runs = Array.isArray(planRuns) ? [...planRuns] : []
+
+  if (Number.isFinite(seqStart) || Number.isFinite(seqEnd)) {
+    const lo = Number.isFinite(seqStart) ? seqStart : -Infinity
+    const hi = Number.isFinite(seqEnd) ? seqEnd : Infinity
+    const sliced = []
+    for (const run of runs) {
+      if (!run) continue
+      if (run.kind === 'summarize') {
+        const sub = sliceSummarizeRunToSeqWindow(run, lo, hi, rawConfig)
+        if (sub) sliced.push(sub)
+      } else if (run.startSeq >= lo && run.endSeq <= hi) {
+        sliced.push(run)
+      }
+    }
+    runs = sliced
+  }
+
+  if (Array.isArray(selectedRanges)) {
+    const picked = selectedRanges
+      .map((item) => ({
+        startSeq: Number(item?.startSeq),
+        endSeq: Number(item?.endSeq),
+      }))
+      .filter((item) => Number.isFinite(item.startSeq) && Number.isFinite(item.endSeq))
+    runs = runs.filter((run) =>
+      picked.some((item) => item.startSeq === run.startSeq && item.endSeq === run.endSeq)
+    )
+  }
+
+  return runs
+}
+
+/**
+ * 生成适合网页工作台展示的候选压缩片段摘要信息（含首尾时间、用户原话节选等）。
+ */
+export function describeCandidateRun(run, rawConfig = {}) {
+  const config = normalizeConfig(rawConfig)
+  const events = Array.isArray(run?.events) ? run.events : []
+  let toolCount = 0
+  let wakeCount = 0
+  let minTime = Infinity
+  let maxTime = -Infinity
+  const userQuotesPreview = []
+  const assistantPreview = []
+
+  for (const ev of events) {
+    if (!ev) continue
+    if (typeof ev.time === 'number' && Number.isFinite(ev.time) && ev.time > 0) {
+      if (ev.time < minTime) minTime = ev.time
+      if (ev.time > maxTime) maxTime = ev.time
+    }
+    if (ev.type === 'tool/result' || ev.type === 'tool/call') {
+      toolCount += 1
+      continue
+    }
+    if (ev.type === 'user/message') {
+      if (isOwnTombstone(ev) || isMachineNoiseUserEvent(ev)) continue
+      if (isWakeUserEvent(ev, config.ignoreSourceKinds)) {
+        wakeCount += 1
+        continue
+      }
+      if (userQuotesPreview.length < 3) {
+        const cleaned = sanitizeTranscriptText(extractEventText(ev))
+        if (cleaned && !isTrivialUserUtterance(cleaned)) {
+          userQuotesPreview.push(clampText(cleaned, 90))
+        }
+      }
+    } else if (ev.type === 'assistant/message') {
+      if (assistantPreview.length < 2) {
+        const cleaned = sanitizeTranscriptText(extractAssistantText(ev))
+        if (cleaned) {
+          assistantPreview.push(clampText(cleaned, 70))
+        }
+      }
+    }
+  }
+
+  return {
+    id: `${run.kind}:${run.startSeq}-${run.endSeq}`,
+    kind: run.kind,
+    startSeq: run.startSeq,
+    endSeq: run.endSeq,
+    ...(Number.isFinite(run.displayStartSeq) ? { displayStartSeq: run.displayStartSeq } : {}),
+    ...(Number.isFinite(run.displayEndSeq) ? { displayEndSeq: run.displayEndSeq } : {}),
+    ...(Number.isFinite(run.rollupCount) ? { rollupCount: run.rollupCount } : {}),
+    nodeCount: Array.isArray(run.surfaceNodes) ? run.surfaceNodes.length : events.length,
+    rawChars: Number(run.rawChars || 0),
+    isNoiseOnly: Boolean(run.isNoiseOnly),
+    isProcessOnly: Boolean(run.isProcessOnly),
+    toolCount,
+    wakeCount,
+    firstTime: Number.isFinite(minTime) ? formatTimePlus8(minTime) : '',
+    lastTime: Number.isFinite(maxTime) ? formatTimePlus8(maxTime) : '',
+    userQuotesPreview,
+    assistantPreview,
+    preservedSummaryPreview:
+      typeof run.preservedSummaryText === 'string' && run.preservedSummaryText.trim()
+        ? run.preservedSummaryText.trim().slice(0, 180)
+        : '',
+  }
+}
+
+/**
+ * 盘点会话当前活跃 surface 状态、已有摘要墓碑及全部可选压缩片段。
+ */
+export function inspectSessionSurface(events = [], rawConfig = {}, inspectOptions = {}) {
+  const baseConfig = normalizeConfig(rawConfig)
+  const effectiveConfig = Number.isFinite(inspectOptions?.keepRecentTurns)
+    ? normalizeConfig({
+        ...baseConfig,
+        keepRecentTurns: Math.max(0, Math.floor(inspectOptions.keepRecentTurns)),
+      })
+    : baseConfig
+
+  const sorted = [...events]
+    .filter((e) => e && typeof e.seq === 'number')
+    .sort((a, b) => a.seq - b.seq)
+
+  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeChars = activeSurface.reduce((sum, e) => sum + getEventCharLength(e), 0)
+
+  const hasExplicitTurnMarkers = sorted.some(
+    (e) => e.type === 'turn/start' || e.type === 'turn/end'
+  )
+  let totalTurns = 0
+  let hasOpenTurn = false
+  if (hasExplicitTurnMarkers) {
+    let openStart = false
+    for (const ev of sorted) {
+      if (ev.type === 'turn/start') {
+        totalTurns += 1
+        openStart = true
+      } else if (ev.type === 'turn/end') {
+        if (openStart) openStart = false
+        else totalTurns += 1
+      }
+    }
+    hasOpenTurn = openStart
+  } else {
+    for (const ev of sorted) {
+      if (
+        ev.type === 'user/message' &&
+        !isProtectedEvent(ev) &&
+        !isAnyTombstone(ev) &&
+        ev.surfaceOp?.op !== 'replace'
+      ) {
+        totalTurns += 1
+      }
+    }
+  }
+
+  let hasActiveCompaction = false
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    const t = sorted[i]?.type
+    if (t === 'compaction/start') {
+      hasActiveCompaction = true
+      break
+    }
+    if (t === 'compaction/end') {
+      hasActiveCompaction = false
+      break
+    }
+  }
+
+  const hasDshWorldActivity = sorted.some((e) =>
+    String(sourceOf(e)?.kind || '').startsWith('dsh-world-')
+  )
+
+  const existingSummaries = []
+  for (const ev of activeSurface) {
+    if (!isAnyTombstone(ev)) continue
+    const src = sourceOf(ev)
+    const text = extractEventText(ev)
+    const range = positionalSeqRange(ev)
+    const surfaceOpRange =
+      ev?.surfaceOp?.op === 'replace' &&
+      typeof ev.surfaceOp.startSeq === 'number' &&
+      typeof ev.surfaceOp.endSeq === 'number'
+        ? [ev.surfaceOp.startSeq, ev.surfaceOp.endSeq]
+        : [ev.seq, ev.seq]
+    existingSummaries.push({
+      seq: ev.seq,
+      isOwn: isOwnTombstone(ev),
+      isRollup: isRollupTombstone(ev),
+      range,
+      surfaceOpRange,
+      origin: resolveTombstoneOrigin(ev, text),
+      summarizer: typeof src?.summarizer === 'string' ? src.summarizer : '',
+      model: typeof src?.model === 'string' ? src.model : '',
+      rawChars: Number.isFinite(src?.rawChars) ? src.rawChars : 0,
+      chars: text.length,
+      text,
+    })
+  }
+
+  const plan = planCompaction(sorted, effectiveConfig, {
+    ignoreThreshold: inspectOptions?.ignoreThreshold !== false,
+    ignoreDisabled: true,
+  })
+  const filteredRuns = selectRunsForRange(
+    plan.runs,
+    {
+      seqStart: inspectOptions?.seqStart,
+      seqEnd: inspectOptions?.seqEnd,
+    },
+    effectiveConfig
+  )
+  const candidateRuns = filteredRuns.map((run) => describeCandidateRun(run, effectiveConfig))
+
+  return {
+    metrics: {
+      totalEvents: sorted.length,
+      activeNodes: activeSurface.length,
+      activeChars,
+      thresholdChars: effectiveConfig.thresholdChars,
+      keepRecentTurns: effectiveConfig.keepRecentTurns,
+      totalTurns,
+      cutoffSeq: Number.isFinite(plan.cutoffSeq) ? plan.cutoffSeq : null,
+      hasOpenTurn,
+      hasActiveCompaction,
+      hasDshWorldActivity,
+      existingSummaryCount: existingSummaries.length,
+      candidateRunCount: candidateRuns.length,
+      candidateRawChars: candidateRuns.reduce((sum, r) => sum + r.rawChars, 0),
+    },
+    existingSummaries,
+    candidateRuns,
+    planReason: plan.reason,
+  }
+}

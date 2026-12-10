@@ -1,0 +1,79 @@
+# DSH Compact Plugins
+
+面向 **DeepSeek Harness (DSH 0.2.x · Node 22.15+)** 的长对话非破坏性记忆压缩插件套件，零第三方依赖，跨 Windows / macOS / Linux / Android `dsh-go` 通用。
+
+本仓库包含两款彼此独立、可按场景选装的插件：
+
+| 插件 | 版本 | 适合人群 | 核心取舍 |
+| :--- | :--- | :--- | :--- |
+| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.1.3` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，最省字 |
+| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.1.0` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
+
+> **使用提示**：两款插件配置目录、路由、工具名与面板完全独立；但请**不要在同一条会话上同时开启两套自动压缩**（可在网页工作台按会话绑定/排除各自负责的窗口）。
+
+---
+
+## 核心特性（两款插件均具备）
+
+- **非破坏性原位替换（`surfaceOp: replace`）**：只替换上下文活跃视图里的早期片段，**底层原始会话日志一字不删**，且始终保护最近 `keepRecentTurns` 轮对话、未闭合回合及最新系统骨架节点。
+- **确定性规则先行 + LLM 写摘要 + 折后质检兜底**：
+  1. 先用纯规则黑名单剔除系统时间戳、`<system-reminder>`、自主唤醒噪音与纯操作短口令（`嗯/好的/继续/试试`）；
+  2. 再将清洗后的抄本交给当前会话模型（或指定专用模型）生成短期记忆备忘；
+  3. 折后自动剥离模型礼貌开场白，拦截敷衍/拒答输出并平滑回退到本地规则摘要兜底。
+- **无损可逆：只读按 `seq` / 关键词回查原话（`recall`）**：
+  - AI 觉得某条 `[短期记忆摘要 seq A-B]` 或 `[阶段记忆总览 seq A-B]` 太简略时，可调用工具 `action: "recall"` 随时翻回本会话被折叠的原始对话（严格锁死当前会话、禁止跨会话读取，默认略去大段工具输出防爆上下文）；
+  - 网页工作台的「已有摘要」卡片中同样提供一键「回查原话」与关键词检索。
+- **旧摘要二级合拢（摘要叠摘要，不套娃）**：
+  - 保护线前累积较多一级小摘要时，始终保留最近 8 条一级摘要的高颗粒度细节，温和将最老的一批合拢为 1 条 `[阶段记忆总览 seq A-B]`；二级总览永不再参与二次合拢，避免无限衰减。
+- **自动 / 纯手动双模式 + 完整网页工作台 + Android `dsh-go` 原生面板**：
+  - 可随时关闭 `autoCompact` 切为纯手动模式；
+  - 网页端支持会话检索、绑定/排除、候选段勾选、自定义 `seq` 切片、摘要草稿预览（不写盘）、二次确认执行与调试日志查看。
+- **主流养鱼生态开箱兼容**：
+  - 自动识别 `dsh-fish`、`dsh-dafeiyu-life`、`dsh-bili-whale`（含 v1.1 `whale-session-*.json`）、`dsh-perch`，并精确过滤其后台自走唤醒与 `[SCHEDULE REMINDER]`（同时完整保留私信与跨会话桥接对话）；
+  - 与 `billion-context` / `dsh-world`（自带压缩器）请勿在同一会话同时开启自动压缩。
+
+---
+
+## 安装方式
+
+### 方式一：从 npm 安装（发布 npm 后推荐，国内走 npmmirror 免梯子）
+
+```bash
+# 纯陪伴通用版（二选一）
+dsh plugin --profile web add dsh-companion-compact
+
+# 工具鱼（干活+陪伴双轨）通用版（二选一）
+dsh plugin --profile web add dsh-workfish-compact
+```
+
+### 方式二：下载 Release `.tgz` 离线包安装
+
+从本仓库 **Releases** 页面下载对应 `.tgz` 安装包，然后执行：
+
+```bash
+dsh plugin --profile web add ./dsh-companion-compact-0.1.3.tgz
+# 或
+dsh plugin --profile web add ./dsh-workfish-compact-0.1.0.tgz
+```
+
+*(安装后重启一次 DSH 服务，即可在设置页看到「记忆压缩」/「工具鱼记忆压缩」完整工作台。)*
+
+---
+
+## 本地开发与打包
+
+要求 **Node.js >= 22.15.0**（使用内置 `node:test` 与 `zlib.zstdDecompressSync`，零第三方依赖）：
+
+```bash
+# 运行两套插件全部单元测试
+npm test
+
+# 一键测试并生成 dist/*.tgz Release 安装包与 SHA256SUMS.txt
+npm run pack:all
+```
+
+---
+
+## License
+
+[MIT](./LICENSE)

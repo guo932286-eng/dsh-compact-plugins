@@ -1,0 +1,79 @@
+{
+  "name": "dsh-companion-compact",
+  "version": "0.1.3",
+  "description": "DSH 通用陪伴 / 养鱼长对话短期记忆压缩插件：基于 surfaceOp 原位非破坏性折叠早期过程，优先保留用户实质原话与日常细节，自动兼容 dsh-fish、dsh-dafeiyu-life、bili-whale 及任意自定义陪伴会话。",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/compact.test.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "compaction",
+    "memory",
+    "companion",
+    "dsh-fish",
+    "dafeiyu"
+  ],
+  "engines": {
+    "node": ">=22.15.0",
+    "dsh": ">=0.2.0-rc.2 <0.3.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
+    },
+    "compatibility": {
+      "dsh": ">=0.2.1-rc.2 <0.3.0-0",
+      "profiles": [
+        "web",
+        "desktop",
+        "headless"
+      ]
+    }
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "记忆压缩",
+      "en": "Companion Compact"
+    },
+    "icon": "summary",
+    "contributes": {
+      "panels": [
+        {
+          "id": "compact",
+          "title": {
+            "zh": "短期记忆压缩",
+            "en": "Memory Compact"
+          },
+          "icon": "summary",
+          "placement": [
+            "session.tab",
+            "features",
+            "chat.panel"
+          ],
+          "presentation": "sheet"
+        }
+      ]
+    }
+  }
+}

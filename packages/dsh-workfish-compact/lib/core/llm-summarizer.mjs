@@ -1,0 +1,352 @@
+import { randomUUID } from 'node:crypto'
+import { formatRollupRunForLlm, formatRunForLlm, hasDialogueContent } from './planner.mjs'
+
+function extractRouteFromConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') return null
+  const provider = typeof cfg.provider === 'string' ? cfg.provider.trim() : ''
+  const model = typeof cfg.model === 'string' ? cfg.model.trim() : ''
+  if (provider && model) return { provider, model }
+  return null
+}
+
+/**
+ * 解析用于摘要生成的 provider/model 路由：
+ * 1. 用户在配置中显式指定的 summarizationProvider / summarizationModel
+ * 2. 当前活跃会话的 session.requestHeader()?.config
+ * 3. 会话历史事件中最近一次 request/header 或 model/selection
+ */
+export function resolveLlmRoute(session, events = [], config = {}) {
+  const configuredProvider =
+    typeof config?.summarizationProvider === 'string' ? config.summarizationProvider.trim() : ''
+  const configuredModel =
+    typeof config?.summarizationModel === 'string' ? config.summarizationModel.trim() : ''
+
+  if (configuredProvider && configuredModel) {
+    return { provider: configuredProvider, model: configuredModel }
+  }
+
+  try {
+    const headerCfg =
+      typeof session?.requestHeader === 'function' ? session.requestHeader()?.config : null
+    const liveRoute = extractRouteFromConfig(headerCfg)
+    if (liveRoute) return liveRoute
+  } catch {
+    // 忽略 requestHeader 读取异常，继续从事件历史兜底查找
+  }
+
+  if (Array.isArray(events)) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]
+      if (!ev) continue
+      if (ev.type === 'request/header') {
+        const route = extractRouteFromConfig(ev.data?.header?.config ?? ev.data?.config)
+        if (route) return route
+      } else if (ev.type === 'model/selection') {
+        const route = extractRouteFromConfig(ev.data?.config ?? ev.data)
+        if (route) return route
+      }
+    }
+  }
+
+  return null
+}
+
+/**
+ * 根据模型 provider 选择合适的辅助调用 purpose：
+ * antigravity (dsh-agy-link) 会对 purpose='compaction' 强制替换英文代码压缩提示并丢弃 system；
+ * 改用同一后台策略（低推理、不绑会话、保留 system）的 'session-title' 以保住陪伴摘要要求。
+ */
+export function resolveSummarizationPurpose(route) {
+  const provider = typeof route?.provider === 'string' ? route.provider.trim() : ''
+  if (/^antigravity$/i.test(provider)) {
+    return 'session-title'
+  }
+  return 'compaction'
+}
+
+/**
+ * 为摘要调用选择最轻量的推理档位，尽量减少耗时与推理额度消耗。
+ */
+export function selectLightestEffort(modelInfo) {
+  const efforts = modelInfo?.reasoning?.efforts
+  if (!Array.isArray(efforts) || efforts.length === 0) return undefined
+  const available = new Set(efforts.map((e) => e?.id).filter(Boolean))
+  for (const preferred of ['off', 'none', 'minimal', 'low']) {
+    if (available.has(preferred)) return preferred
+  }
+  return undefined
+}
+
+/**
+ * 按 DSH BlockAssembler 协议收集流式输出的文本内容。
+ */
+export async function collectStreamText(stream, signal) {
+  const partials = new Map()
+  const order = []
+  let finishReason = null
+
+  const ensure = (index, blockType) => {
+    const key = index ?? 0
+    let entry = partials.get(key)
+    if (!entry) {
+      entry = { blockType, text: '', block: null }
+      partials.set(key, entry)
+      order.push(key)
+    }
+    return entry
+  }
+
+  for await (const chunk of stream) {
+    signal?.throwIfAborted()
+    if (!chunk || typeof chunk !== 'object') continue
+
+    switch (chunk.type) {
+      case 'block-start': {
+        const key = chunk.index ?? 0
+        if (!partials.has(key)) {
+          order.push(key)
+          partials.set(key, {
+            blockType: chunk.blockType,
+            text: '',
+            block: null,
+          })
+        }
+        break
+      }
+      case 'text-delta': {
+        const entry = ensure(chunk.index, 'text')
+        if (!entry.block && typeof chunk.text === 'string') {
+          entry.text += chunk.text
+        }
+        break
+      }
+      case 'block-end': {
+        const entry = ensure(chunk.index, chunk.block?.type ?? 'text')
+        if (!entry.block && chunk.block) {
+          entry.block = chunk.block
+        }
+        break
+      }
+      case 'finish': {
+        finishReason = chunk.reason ?? null
+        break
+      }
+      default:
+        break
+    }
+  }
+
+  if (finishReason?.kind === 'error' || finishReason?.kind === 'aborted') {
+    throw new Error(finishReason.failure?.message || finishReason.kind)
+  }
+
+  const texts = []
+  for (const key of order) {
+    const entry = partials.get(key)
+    if (!entry) continue
+    const type = entry.block?.type ?? entry.blockType
+    if (type !== 'text') continue
+    const text = entry.block ? entry.block.text : entry.text
+    if (typeof text === 'string' && text.length > 0) {
+      texts.push(text)
+    }
+  }
+
+  return texts.join('\n').trim()
+}
+
+/**
+ * 构建基于宿主 ctx.llm 服务的摘要器；调用失败时返回回退原因以回退到本地规则摘要。
+ */
+export function createHostLlmSummarizer({
+  llm,
+  session,
+  events = [],
+  config = {},
+  sessionId,
+  log,
+} = {}) {
+  return async ({ run, prompt, maxSummaryChars = 600, isRollup = false }) => {
+    if (config?.useLlm === false) return null
+    if (!llm || (typeof llm.prepareCall !== 'function' && typeof llm.stream !== 'function')) {
+      return null
+    }
+
+    const route = resolveLlmRoute(session, events, config)
+    if (!route) {
+      log?.('未解析到可用的模型路由，回退本地规则摘要')
+      return null
+    }
+
+    const rollupMode = Boolean(isRollup || run?.kind === 'rollup' || run?.rollup === true)
+    if (!rollupMode && !hasDialogueContent(run?.events, config)) {
+      return null
+    }
+
+    const profile = config?.compactProfile || 'hybrid'
+    const transcriptBudget = profile === 'companion' ? 12000 : 16000
+    const transcript = rollupMode
+      ? formatRollupRunForLlm(run, 15000, config?.userName || '')
+      : formatRunForLlm(run, transcriptBudget, config)
+    if (transcript.trim().length < 20) {
+      return null
+    }
+
+    const selfDesc = config?.assistantName
+      ? `这是「${config.assistantName}」自己留的备忘`
+      : '这是角色/助手自己留的备忘'
+    const userRef = config?.userName ? `「${config.userName}」` : '「对方」'
+    const customPromptLines =
+      typeof prompt === 'string' && prompt.trim().length > 0
+        ? ['', '[补充摘要准则]', prompt.trim()]
+        : []
+
+    const dispStart = run?.displayStartSeq ?? run?.startSeq
+    const dispEnd = run?.displayEndSeq ?? run?.endSeq
+
+    const profileRules =
+      profile === 'work'
+        ? [
+            `- 最高优先级：抓准需求判决与理由、改动过的文件路径/行号/符号、执行过的关键命令与测试结果、报错原文及根因、commit/版本号、以及尚未完成的 Open TODO；`,
+            '- 略去寒暄、短口令与冗长的中间试错日志，只保留下次能直接接着干活的硬信息；',
+          ]
+        : profile === 'companion'
+          ? [
+              `- 最高优先级：优先原样保留${userRef}真正说过的有内容的原话、想法、情绪与约定；我自己的回复次要，一笔带过即可；`,
+              '- 略去或合并「试试」「查」「继续」「看看」「好了」「？」这类纯操作短口令，以及冗长工具参数与报错堆栈；',
+            ]
+          : [
+              `- 【对话与约定】优先原样保留${userRef}真正说过的有内容的原话、需求、情绪、日常细节、明确拍板的决定与未完待办；`,
+              '- 【改动与工程锚点】如本段涉及写代码、改配置、排障或运行命令，务必保留改动过的文件路径/符号、关键命令与验证结果（通过/失败及根因）、commit/版本号等硬锚点；若本段仅为日常闲聊，无需硬写工程区；',
+              '- 略去「试试」「继续」「好的」等纯短口令与重复试错废日志；',
+            ]
+
+    const promptBody = rollupMode
+      ? [
+          `请将下面 ${run?.rollupCount ?? run?.events?.length ?? '多'} 条较早的短期记忆摘要（覆盖原始对话 seq ${dispStart}-${dispEnd}）合拢为 1 条精炼的「阶段记忆总览」。`,
+          '硬性要求：',
+          `- 总字数严格不超过 ${maxSummaryChars} 字；`,
+          `- 人称固定：${selfDesc}，写自己时用「我」，写和我说话的人时用${userRef}；`,
+          `- 最高优先级：按时间线或主题合并重复项，同时保留${userRef}的关键原话/约定/情绪，以及仍生效的工程架构决定、核心文件路径、关键版本与未完待办；`,
+          '- 保留关键日期与对应原始 seq 线索（底层原始对话并未删除，后续可按 seq 随时回查）；',
+          '- 只输出总览正文，不要开场白、不要解释、不要加评价。',
+          ...customPromptLines,
+          '',
+          '--- 待合拢摘要开始 ---',
+          transcript,
+          '--- 待合拢摘要结束 ---',
+        ].join('\n')
+      : [
+          `请将下面这段历史记录（seq ${run.startSeq}-${run.endSeq}）压缩为一条备忘摘要。`,
+          '硬性要求：',
+          `- 总字数严格不超过 ${maxSummaryChars} 字；`,
+          `- 人称固定：${selfDesc}，写自己时用「我」，写和我说话的人时用${userRef}；`,
+          ...profileRules,
+          '- 只输出摘要正文，不要开场白、不要解释、不要加评价；尽量带上具体日期/时间或场景。',
+          ...customPromptLines,
+          '',
+          '--- 原始片段开始 ---',
+          transcript,
+          '--- 原始片段结束 ---',
+        ].join('\n')
+
+    const maxTokens = Math.min(4096, Math.max(800, Math.ceil(maxSummaryChars * 2.5)))
+    const messages = [
+      {
+        id: randomUUID(),
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: promptBody,
+          },
+        ],
+        source: { kind: 'user' },
+      },
+    ]
+
+    const purpose = resolveSummarizationPurpose(route)
+    const ac = new AbortController()
+    const timeoutMs = Number.isFinite(config?.llmTimeoutMs) ? config.llmTimeoutMs : 45000
+    const timer = setTimeout(() => {
+      ac.abort(new Error(`LLM summarization timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+
+    const startedAt = Date.now()
+    try {
+      let stream
+      if (typeof llm.prepareCall === 'function') {
+        const call = await llm.prepareCall(
+          { provider: route.provider, model: route.model, maxTokens },
+          ac.signal,
+          (controls, modelInfo) => {
+            const next = { ...controls }
+            if (
+              Number.isSafeInteger(modelInfo?.defaultMaxTokens) &&
+              modelInfo.defaultMaxTokens > 0 &&
+              next.maxTokens > modelInfo.defaultMaxTokens
+            ) {
+              next.maxTokens = modelInfo.defaultMaxTokens
+            }
+            const effort = selectLightestEffort(modelInfo)
+            if (effort !== undefined) {
+              next.reasoningEffort = effort
+            }
+            return next
+          }
+        )
+        stream = call.stream({
+          ...call.config,
+          system: prompt,
+          messages,
+          sessionId,
+          purpose,
+          signal: ac.signal,
+        })
+      } else {
+        let modelInfo = null
+        try {
+          if (typeof llm.resolveModel === 'function') {
+            modelInfo = await llm.resolveModel(route.provider, route.model)
+          } else if (typeof llm.getModelInfo === 'function') {
+            modelInfo = await llm.getModelInfo(route.provider, route.model)
+          }
+        } catch {
+          modelInfo = null
+        }
+        const effort = selectLightestEffort(modelInfo)
+        stream = llm.stream({
+          provider: route.provider,
+          model: route.model,
+          maxTokens,
+          ...(effort !== undefined ? { reasoningEffort: effort } : {}),
+          system: prompt,
+          messages,
+          sessionId,
+          purpose,
+          signal: ac.signal,
+        })
+      }
+
+      const text = await collectStreamText(stream, ac.signal)
+      if (!text) return null
+
+      const elapsedMs = Date.now() - startedAt
+      log?.(
+        `LLM 摘要完成 (${route.provider}/${route.model}, ${elapsedMs}ms, ${text.length}字)`
+      )
+
+      return {
+        text,
+        model: `${route.provider}/${route.model}`,
+        summarizer: 'llm',
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      log?.(`LLM 摘要失败，回退本地规则: ${message}`)
+      return { text: '', fallbackReason: message }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+}

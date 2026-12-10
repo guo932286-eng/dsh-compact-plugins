@@ -1,0 +1,1561 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import zlib from 'node:zlib'
+
+import {
+  DEFAULT_CONFIG,
+  discoverCompanionSessions,
+  isPathInside,
+  loadConfig,
+  matchTargetSession,
+  normalizeConfig,
+  resolveDshHome,
+  saveConfig,
+} from '../lib/core/config.mjs'
+import {
+  TOMBSTONE_SOURCE_KIND,
+  buildMergedTombstoneText,
+  buildSummary,
+  buildSummaryDetailed,
+  buildTombstoneEvent,
+  computeCutoffSeq,
+  describeCandidateRun,
+  formatRunForLlm,
+  formatSummaryHeader,
+  getActiveSurfaceEvents,
+  hasDialogueContent,
+  hasSummarySourceTag,
+  hasTombstoneNoise,
+  inspectSessionSurface,
+  isEmptyShellTombstoneText,
+  isMachineNoiseUserEvent,
+  isRollupTombstone,
+  isSurfaceEvent,
+  recallRawEvents,
+  validateAndCleanLlmSummary,
+  isWakeSource,
+  isWakeSourceKind,
+  isWakeUserEvent,
+  planCompaction,
+  scrubTombstoneNoiseText,
+  selectRunsForRange,
+  stripMetadataNoise,
+  summarizeRunLocally,
+} from '../lib/core/planner.mjs'
+import {
+  createHostLlmSummarizer,
+  resolveSummarizationPurpose,
+  selectLightestEffort,
+} from '../lib/core/llm-summarizer.mjs'
+import { createNativePanel } from '../lib/core/native-panel.mjs'
+import { createHandler } from '../lib/web-api.mjs'
+import {
+  COMPANION_COMPACT_CONFIG_SCHEMA,
+  COMPANION_COMPACT_OUTPUT_SCHEMA,
+  apply,
+  createConfigToolDefinition,
+  decompressZstdBufferResilient,
+  hasActiveHostCompaction,
+  readSessionFileEvents,
+  runCompactionForSession,
+} from '../lib/index.js'
+
+function createTempDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-companion-compact-'))
+}
+
+function makeTurn(startSeq, turnNum, bodyLen = 120) {
+  const pad = '日常记录'.repeat(Math.ceil(bodyLen / 4)).slice(0, bodyLen)
+  return [
+    { seq: startSeq, type: 'turn/start' },
+    {
+      seq: startSeq + 1,
+      type: 'user/message',
+      content: `第${turnNum}轮用户消息：${pad}`,
+      surfaceOp: { op: 'append' },
+    },
+    {
+      seq: startSeq + 2,
+      type: 'tool/call',
+      content: 'search_notes',
+    },
+    {
+      seq: startSeq + 3,
+      type: 'tool/result',
+      content: `第${turnNum}轮工具返回：${pad}`,
+      surfaceOp: { op: 'append' },
+    },
+    {
+      seq: startSeq + 4,
+      type: 'assistant/message',
+      content: `第${turnNum}轮助手回复：${pad}`,
+      surfaceOp: { op: 'append' },
+    },
+    { seq: startSeq + 5, type: 'turn/end' },
+  ]
+}
+
+function containsKeyDeep(obj, targetKey) {
+  if (!obj || typeof obj !== 'object') return false
+  if (Array.isArray(obj)) {
+    return obj.some((item) => containsKeyDeep(item, targetKey))
+  }
+  for (const [key, value] of Object.entries(obj)) {
+    if (key === targetKey) return true
+    if (containsKeyDeep(value, targetKey)) return true
+  }
+  return false
+}
+
+function mockHttpCall(handler, method, url, bodyObj = undefined) {
+  return new Promise((resolve, reject) => {
+    const req = new EventEmitter()
+    req.method = method
+    req.url = url
+    req.headers = { host: 'localhost' }
+    req.destroy = () => {}
+
+    let rawBody = ''
+    let statusCode = 0
+    let headers = {}
+    const res = {
+      writableEnded: false,
+      writeHead(code, hdrs) {
+        statusCode = code
+        headers = hdrs || {}
+      },
+      end(chunk) {
+        if (chunk) rawBody += String(chunk)
+        res.writableEnded = true
+        let json = null
+        try {
+          json = JSON.parse(rawBody)
+        } catch {
+          json = null
+        }
+        resolve({ status: statusCode, headers, text: rawBody, json })
+      },
+    }
+
+    Promise.resolve(handler(req, res)).catch(reject)
+
+    queueMicrotask(() => {
+      if (bodyObj !== undefined) {
+        req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'))
+      }
+      req.emit('end')
+    })
+  })
+}
+
+test('1. 基础阈值、保留最近 N 轮与开放回合保护（即使 keepRecentTurns=0）', () => {
+  const shortEvents = [...makeTurn(1, 1, 20), ...makeTurn(10, 2, 20), ...makeTurn(20, 3, 20)]
+  const shortPlan = planCompaction(shortEvents, {
+    ...DEFAULT_CONFIG,
+    enabled: true,
+    thresholdChars: 5000,
+    keepRecentTurns: 1,
+  })
+  assert.equal(shortPlan.shouldCompact, false)
+  assert.equal(shortPlan.reason, 'below_threshold')
+
+  const events = [
+    ...makeTurn(1, 1, 100),
+    ...makeTurn(10, 2, 100),
+    ...makeTurn(20, 3, 100),
+    ...makeTurn(30, 4, 100),
+  ]
+  const plan = planCompaction(events, {
+    ...DEFAULT_CONFIG,
+    enabled: true,
+    thresholdChars: 300,
+    keepRecentTurns: 2,
+  })
+  assert.equal(plan.shouldCompact, true)
+  assert.equal(plan.cutoffSeq, 20)
+  assert.equal(plan.runs.length, 1)
+  assert.deepEqual(plan.runs[0].sourceEventSeqs, [2, 4, 5, 11, 13, 14])
+
+  // Open turn protection even when keepRecentTurns=0
+  const openEvents = [
+    ...makeTurn(1, 1, 100),
+    { seq: 10, type: 'turn/start' },
+    { seq: 11, type: 'user/message', content: '正在进行的第2轮', surfaceOp: 'append' },
+  ]
+  assert.equal(computeCutoffSeq(openEvents, 0), 10)
+  const openPlan = planCompaction(openEvents, {
+    ...DEFAULT_CONFIG,
+    enabled: true,
+    thresholdChars: 100,
+    keepRecentTurns: 0,
+  })
+  assert.equal(openPlan.shouldCompact, true)
+  assert.ok(openPlan.runs.every((r) => r.endSeq < 10), '绝不能折叠未结束的当前轮')
+})
+
+test('2. 遇到 system/message 与最新 runtime-context 自动分段，且墓碑结构合法', async () => {
+  const events = [
+    { seq: 1, type: 'system/message', content: '宿主系统提示词', surfaceOp: { op: 'append' } },
+    ...makeTurn(2, 1, 100),
+    {
+      seq: 9,
+      type: 'user/message',
+      content: '运行时上下文整份快照',
+      source: { kind: 'runtime-context' },
+      surfaceOp: { op: 'append' },
+    },
+    ...makeTurn(10, 2, 100),
+    { seq: 18, type: 'system/message', content: '增量系统提示词更新', surfaceOp: { op: 'append' } },
+    ...makeTurn(20, 3, 100),
+  ]
+
+  const config = {
+    ...DEFAULT_CONFIG,
+    enabled: true,
+    thresholdChars: 200,
+    keepRecentTurns: 1,
+    maxSummaryChars: 200,
+  }
+  const plan = planCompaction(events, config)
+  assert.equal(plan.shouldCompact, true)
+  assert.equal(plan.runs.length, 2)
+  assert.deepEqual(plan.runs[0].sourceEventSeqs, [3, 5, 6])
+  assert.deepEqual(plan.runs[1].sourceEventSeqs, [11, 13, 14])
+
+  const summary = await buildSummary(plan.runs[0], config)
+  const tombstone = buildTombstoneEvent(plan.runs[0], summary)
+  assert.equal(tombstone.type, 'user/message')
+  assert.equal(tombstone.source.kind, TOMBSTONE_SOURCE_KIND)
+  assert.equal(tombstone.source.plugin, 'dsh-companion-compact')
+  assert.deepEqual(tombstone.surfaceOp, {
+    op: 'replace',
+    startSeq: plan.runs[0].startSeq,
+    endSeq: plan.runs[0].endSeq,
+  })
+})
+
+test('3. 跨平台 resolveDshHome（兼容函数与字符串）、snapshotEvents 冻结安全与非 glob .zstd 兜底读取', async () => {
+  const tmpDir = createTempDir()
+  const fakeDshHome = path.join(tmpDir, 'custom-dsh')
+  const wsDir = path.join(fakeDshHome, 'sessions', 'ws-alpha', 'session-zstd-1')
+  fs.mkdirSync(wsDir, { recursive: true })
+
+  // ctx.get('dshHomePath') 为函数形态
+  const fnCtx = { get: (k) => (k === 'dshHomePath' ? () => fakeDshHome : null) }
+  assert.equal(resolveDshHome(fnCtx), path.resolve(fakeDshHome))
+
+  // ctx.get('dshHomePath') 为字符串形态
+  const strCtx = { get: (k) => (k === 'dshHomePath' ? fakeDshHome : null) }
+  assert.equal(resolveDshHome(strCtx), path.resolve(fakeDshHome))
+
+  // 非 glob 读取 session.v4.jsonl.zstd
+  const zstdEvents = [
+    { type: 'session', id: 'session-zstd-1' },
+    ...makeTurn(1, 1, 120),
+    ...makeTurn(10, 2, 120),
+    {
+      seq: 18,
+      type: 'user/message',
+      surfaceOp: { op: 'replace', startSeq: 2, endSeq: 5 },
+      sourceEventSeqs: [[2, 5]],
+      data: { content: [{ type: 'text', text: '[短期记忆摘要 seq 2-5 · 本地兜底]\n- 用户：早安' }], source: { kind: TOMBSTONE_SOURCE_KIND } },
+    },
+  ]
+  const rawJsonl = zstdEvents.map((e) => JSON.stringify(e)).join('\n') + '\n'
+  fs.writeFileSync(
+    path.join(wsDir, 'session.v4.jsonl.zstd'),
+    zlib.zstdCompressSync(Buffer.from(rawJsonl, 'utf8'))
+  )
+
+  const readBack = readSessionFileEvents('session-zstd-1', fakeDshHome)
+  assert.ok(Array.isArray(readBack))
+  const tomb = readBack.find((e) => e.seq === 18)
+  assert.deepEqual(tomb.sourceEventSeqs, [2, 3, 4, 5])
+
+  // snapshotEvents() 返回深度冻结对象时，runCompactionForSession 不抛错
+  const configPath = path.join(fakeDshHome, 'companion-compact', 'config.json')
+  saveConfig({ enabled: true, targetMode: 'all', thresholdChars: 200, keepRecentTurns: 1, useLlm: false }, configPath)
+  const frozenEvents = Object.freeze(
+    [...makeTurn(1, 1, 140), ...makeTurn(10, 2, 140)].map((e) => Object.freeze({ ...e }))
+  )
+  const nativeCalls = []
+  const res = await runCompactionForSession(
+    fnCtx,
+    {
+      header: { id: 'session-frozen-test', cwd: tmpDir },
+      snapshotEvents: () => frozenEvents,
+      append: (type, data, opts) => nativeCalls.push({ type, data, opts }),
+    },
+    { configPath, dshHome: fakeDshHome }
+  )
+  assert.equal(res.executed, true)
+  assert.equal(nativeCalls.length, 1)
+  assert.equal(nativeCalls[0].opts.surfaceOp.op, 'replace')
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('4. 通用会话自动识别（dsh-fish / dsh-dafeiyu-life / bili-whale）、工作区边界与排除规则', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const fishHomeDir = path.join(tmpDir, '.dsh-fish')
+  fs.mkdirSync(path.join(dshHome, 'bili-duty'), { recursive: true })
+  fs.mkdirSync(fishHomeDir, { recursive: true })
+
+  fs.writeFileSync(
+    path.join(fishHomeDir, 'home.json'),
+    JSON.stringify({
+      sessionId: 'session-fish-main',
+      rotatedTo: 'fish-rotated',
+      pressureRoomIds: ['fish-room-1'],
+    })
+  )
+  fs.writeFileSync(
+    path.join(dshHome, 'fish-target-lock.json'),
+    JSON.stringify({ enabled: true, sessionId: 'fish-locked' })
+  )
+  fs.writeFileSync(
+    path.join(dshHome, 'bili-duty', 'config.json'),
+    JSON.stringify({ mainSessionId: 'session-dafeiyu-main' })
+  )
+  fs.writeFileSync(
+    path.join(dshHome, 'whale-session.json'),
+    JSON.stringify({ id: 'whale-main', rotatedFrom: 'whale-old' })
+  )
+
+  const discovery = discoverCompanionSessions({ dshHome, fishHomeDir })
+  assert.equal(discovery.bySessionId.has('fish-main'), true)
+  assert.equal(discovery.bySessionId.has('fish-rotated'), true)
+  assert.equal(discovery.bySessionId.has('fish-room-1'), true)
+  assert.equal(discovery.bySessionId.has('fish-locked'), true)
+  assert.equal(discovery.bySessionId.has('dafeiyu-main'), true)
+  assert.equal(discovery.bySessionId.has('whale-main'), true)
+  assert.equal(discovery.bySessionId.has('whale-old'), true)
+
+  // isPathInside boundary safety
+  assert.equal(isPathInside('/tmp/fish', '/tmp/fish'), true)
+  assert.equal(isPathInside('/tmp/fish/sub', '/tmp/fish'), true)
+  assert.equal(isPathInside('/tmp/fish2', '/tmp/fish'), false)
+  assert.equal(isPathInside('C:\\Users\\fish\\chat', 'C:\\Users\\fish'), true)
+  assert.equal(isPathInside('C:\\Users\\fish2\\chat', 'C:\\Users\\fish'), false)
+
+  const autoCfg = normalizeConfig({
+    targetMode: 'auto',
+    autoDetectPlugins: true,
+    sessionIds: ['manual-custom'],
+    excludeSessionIds: ['fish-room-1'],
+    workdirs: ['/tmp/fish'],
+  })
+
+  // Auto-detected sessions match
+  assert.equal(
+    matchTargetSession({ sessionId: 'dafeiyu-main' }, autoCfg, { dshHome, discovery }).reason,
+    'auto_detected'
+  )
+  assert.equal(
+    matchTargetSession({ sessionId: 'whale-main' }, autoCfg, { dshHome, discovery }).reason,
+    'auto_detected'
+  )
+  // Excluded overrides auto-detected and workdir
+  assert.equal(
+    matchTargetSession({ sessionId: 'fish-room-1', cwd: '/tmp/fish' }, autoCfg, { dshHome, discovery })
+      .matched,
+    false
+  )
+  // Workdir boundary
+  assert.equal(
+    matchTargetSession({ sessionId: 'x-1', cwd: '/tmp/fish/room' }, autoCfg, { dshHome, discovery })
+      .reason,
+    'matched_workdir'
+  )
+  assert.equal(
+    matchTargetSession({ sessionId: 'x-2', cwd: '/tmp/fish2' }, autoCfg, { dshHome, discovery })
+      .matched,
+    false
+  )
+  // Manual mode ignores auto-detected unless explicitly bound
+  const manualCfg = normalizeConfig({ targetMode: 'manual', sessionIds: ['manual-custom'] })
+  assert.equal(
+    matchTargetSession({ sessionId: 'dafeiyu-main' }, manualCfg, { dshHome, discovery }).matched,
+    false
+  )
+  assert.equal(
+    matchTargetSession({ sessionId: 'manual-custom' }, manualCfg, { dshHome, discovery }).matched,
+    true
+  )
+  // All mode skips fishbowl-town ephemeral room unless bound
+  const allCfg = normalizeConfig({ targetMode: 'all', sessionIds: ['town-bound'] })
+  assert.equal(
+    matchTargetSession(
+      { sessionId: 'town-1', cwd: path.join(dshHome, 'fishbowl-town', 'room') },
+      allCfg,
+      { dshHome, discovery }
+    ).reason,
+    'ephemeral_town_session'
+  )
+  assert.equal(
+    matchTargetSession(
+      { sessionId: 'town-bound', cwd: path.join(dshHome, 'fishbowl-town', 'room') },
+      allCfg,
+      { dshHome, discovery }
+    ).matched,
+    true
+  )
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('5. 通用唤醒 source.kind 过滤与自定义 assistantName / userName 抄本标签', () => {
+  assert.equal(isWakeSourceKind('fish-wake'), true)
+  assert.equal(isWakeSourceKind('dafeiyu-wake'), true)
+  assert.equal(isWakeSourceKind('bili-duty'), true)
+  assert.equal(isWakeSourceKind('whale-wake'), true)
+  assert.equal(isWakeSourceKind('my-wake'), true)
+  assert.equal(isWakeSourceKind('custom-ping', ['custom-*']), true)
+  assert.equal(isWakeSourceKind('user', ['user']), false)
+
+  // normalizeConfig strips 'user' from ignoreSourceKinds
+  assert.deepEqual(normalizeConfig({ ignoreSourceKinds: ['user', 'USER', 'my-wake'] }).ignoreSourceKinds, [
+    'my-wake',
+  ])
+
+  const wakeOnlyRun = {
+    startSeq: 1,
+    endSeq: 2,
+    rawChars: 300,
+    events: [
+      {
+        seq: 1,
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: '去刷一条B站视频写日记' }], source: { kind: 'dafeiyu-wake' } },
+      },
+      {
+        seq: 2,
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: '自主巡检模板' }], source: { kind: 'custom-cron' } },
+      },
+    ],
+  }
+  assert.equal(hasDialogueContent(wakeOnlyRun.events, { ignoreSourceKinds: ['custom-*'] }), false)
+
+  const mixedRun = {
+    startSeq: 10,
+    endSeq: 14,
+    rawChars: 600,
+    events: [
+      ...wakeOnlyRun.events,
+      {
+        seq: 12,
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: '今天降温了，记得加衣服' }], source: { kind: 'user' } },
+      },
+      {
+        seq: 13,
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '好哒，我已经穿上小外套啦' }] } },
+      },
+    ],
+  }
+  const customCfg = {
+    assistantName: '小鲸鱼',
+    userName: '主人',
+    ignoreSourceKinds: ['custom-*'],
+    maxSummaryChars: 300,
+  }
+  const transcript = formatRunForLlm(mixedRun, 4000, customCfg)
+  assert.ok(transcript.includes('[自主唤醒]'))
+  assert.ok(!transcript.includes('去刷一条B站视频写日记'), '唤醒模板文本绝不能当作主人原话')
+  assert.ok(transcript.includes('主人：今天降温了，记得加衣服'))
+  assert.ok(transcript.includes('小鲸鱼：好哒，我已经穿上小外套啦'))
+
+  const localSummary = summarizeRunLocally(mixedRun, customCfg)
+  assert.ok(localSummary.includes('- 主人：今天降温了，记得加衣服'))
+  assert.ok(!localSummary.includes('去刷一条B站视频写日记'))
+})
+
+test('6. 兼容 local-fish-compact 历史墓碑、去噪合并空壳、原话优先、LLM 轻量档与失败回退', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+  saveConfig(
+    {
+      enabled: true,
+      targetMode: 'manual',
+      sessionIds: ['compat-session'],
+      thresholdChars: 200,
+      keepRecentTurns: 1,
+      maxSummaryChars: 400,
+      useLlm: true,
+    },
+    configPath
+  )
+
+  assert.equal(
+    selectLightestEffort({
+      reasoning: {
+        efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }],
+      },
+    }),
+    'off'
+  )
+
+  const stripped = stripMetadataNoise(
+    'Time sampled while preparing turn 12, step 1: 2026-12-09T18:54:25+08:00[Asia/Shanghai]\n' +
+      'Browser time zone for this request: unavailable.\n' +
+      '其实我今天特别累。'
+  )
+  assert.equal(stripped, '其实我今天特别累。')
+
+  const dirtyText = [
+    '[短期记忆摘要 seq 10-20]',
+    '- 用户：你知道我今天有多力竭吗',
+    '- 用户：Time sampled while preparing turn 5, step 1: 2026-12-06T17:44:58+08:00',
+    '- 用户：<system-reminder> A skill is a reusable set…',
+  ].join('\n')
+  assert.equal(hasTombstoneNoise(dirtyText), true)
+  assert.equal(
+    scrubTombstoneNoiseText(dirtyText),
+    '[短期记忆摘要 seq 10-20]\n- 用户：你知道我今天有多力竭吗'
+  )
+  assert.equal(hasSummarySourceTag('[短期记忆摘要 seq 10-20 · 模型]\n- OK'), true)
+  assert.equal(formatSummaryHeader(1, 5, 'local'), '[短期记忆摘要 seq 1-5 · 本地兜底]')
+  assert.equal(
+    isEmptyShellTombstoneText('[短期记忆摘要 seq 21-25]\n- 本段主要为中间过程记录。\n- （已折叠 2 条工具调用返回）'),
+    true
+  )
+  assert.equal(
+    buildMergedTombstoneText(
+      '[短期记忆摘要 seq 10-20]\n- 用户：聊了买菜\n- （已折叠 2 条工具调用返回）',
+      10,
+      25,
+      'llm',
+      3
+    ),
+    '[短期记忆摘要 seq 10-25 · 模型]\n- 用户：聊了买菜\n- （已折叠 5 条工具调用返回）'
+  )
+
+  // Test backward compatibility with legacy plugin:local-fish-compact tombstones + multi-tool pairing + LLM + fallback
+  const pad = '买菜做饭聊日常'.repeat(20)
+  const events = [
+    { seq: 0, type: 'system/message', content: 'sys', surfaceOp: 'append' },
+    {
+      seq: 30,
+      type: 'user/message',
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 3 },
+      sourceEventSeqs: [1, 3],
+      data: {
+        content: [{ type: 'text', text: '[短期记忆摘要 seq 1-3]\n- 本段主要为中间过程记录。' }],
+        source: { kind: 'plugin:local-fish-compact', plugin: 'local-fish-compact' },
+      },
+    },
+    {
+      seq: 31,
+      type: 'user/message',
+      surfaceOp: { op: 'replace', startSeq: 4, endSeq: 8 },
+      sourceEventSeqs: [4, 8],
+      data: {
+        content: [{ type: 'text', text: '[短期记忆摘要 seq 4-8]\n- 用户：记得吃晚饭' }],
+        source: { kind: 'local-fish-compact', plugin: 'local-fish-compact' },
+      },
+    },
+    { seq: 32, type: 'turn/start' },
+    { seq: 33, type: 'user/message', content: `聊一聊：${pad}`, surfaceOp: 'append' },
+    { seq: 34, type: 'assistant/message', content: `回复：${pad}`, surfaceOp: 'append' },
+    { seq: 35, type: 'turn/end' },
+    { seq: 36, type: 'turn/start' },
+    { seq: 37, type: 'user/message', content: '最新一轮保持原文', surfaceOp: 'append' },
+    { seq: 38, type: 'turn/end' },
+  ]
+
+  const surface = { nodes: getActiveSurfaceEvents(events).map((e) => e.seq) }
+  const appended = []
+  const mockLlmFail = {
+    async *stream() {
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: 'quota exceeded' } } }
+    },
+  }
+  const res = await runCompactionForSession(
+    { llm: mockLlmFail },
+    {
+      id: 'compat-session',
+      log: [
+        ...events,
+        { seq: 39, type: 'request/header', data: { header: { config: { provider: 'ds', model: 'flash' } } } },
+      ],
+      surface,
+      appendEvent: (ev) => appended.push(ev),
+    },
+    { configPath, dshHome }
+  )
+
+  assert.equal(res.executed, true)
+  assert.equal(appended.length, 2)
+  assert.equal(appended[0].source.summarizer, 'coalesce')
+  assert.equal(appended[0].content[0].text, '[短期记忆摘要 seq 1-8 · 本地兜底]\n- 用户：记得吃晚饭')
+  assert.equal(appended[1].source.summarizer, 'local')
+  assert.equal(appended[1].source.fallbackReason, 'quota exceeded')
+  assert.ok(appended[1].content[0].text.startsWith('[短期记忆摘要 seq 33-34 · 本地兜底]'))
+
+  // Concurrent surface mutation aborts safely
+  const raceEvents = [...makeTurn(1, 1, 140), ...makeTurn(10, 2, 140)]
+  const raceAppended = []
+  const raceSurface = { nodes: [2, 4, 5, 11, 13, 14] }
+  const raceRes = await runCompactionForSession(
+    {},
+    {
+      id: 'compat-session',
+      log: raceEvents,
+      surface: raceSurface,
+      appendEvent: (ev) => raceAppended.push(ev),
+    },
+    {
+      configPath,
+      dshHome,
+      summarizer: async () => {
+        raceSurface.nodes = [999, 11, 13, 14]
+        return '- 并发修改后应放弃'
+      },
+    }
+  )
+  assert.equal(raceRes.reason, 'skipped_contended_or_changed')
+  assert.equal(raceAppended.length, 0)
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('7. companion_compact_config 工具 Schema 无禁忌字段，绑定/排队 compact_now 与 apply 多面注册正常', async () => {
+  for (const forbidden of ['anyOf', 'oneOf', 'minimum', 'maximum']) {
+    assert.equal(containsKeyDeep(COMPANION_COMPACT_CONFIG_SCHEMA, forbidden), false)
+    assert.equal(containsKeyDeep(COMPANION_COMPACT_OUTPUT_SCHEMA, forbidden), false)
+  }
+
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+
+  let registeredTool = null
+  let eventHandler = null
+  let registeredPanel = null
+  let registeredWeb = null
+  const injectedDeps = []
+  const mockCtx = {
+    get: (k) => (k === 'dshHomePath' ? () => dshHome : null),
+    inject(deps, cb) {
+      injectedDeps.push(deps)
+      if (deps.includes('tools')) {
+        cb({
+          tools: {
+            register(def) {
+              registeredTool = def
+            },
+          },
+        })
+      } else if (deps.includes('llm')) {
+        cb({ llm: null })
+      } else if (deps.includes('dshGo')) {
+        cb({
+          dshGo: {
+            panel(id, def) {
+              registeredPanel = { id, def }
+            },
+          },
+        })
+      } else if (deps.includes('webServer')) {
+        cb({
+          webServer: {
+            register(routeDef) {
+              registeredWeb = routeDef
+            },
+          },
+          connection: { requestRejection: () => 0 },
+        })
+      }
+    },
+    on(eventName, handler) {
+      if (eventName === 'session/event') {
+        eventHandler = handler
+      }
+    },
+  }
+
+  apply(mockCtx, { configPath, dshHome })
+  assert.equal(registeredTool?.name, 'companion_compact_config')
+  assert.equal(registeredPanel?.id, 'compact')
+  assert.equal(registeredWeb?.path, '/companion-compact/api')
+  assert.equal(typeof eventHandler, 'function')
+  assert.deepEqual(injectedDeps, [['tools'], ['llm'], ['dshGo'], ['webServer', 'connection']])
+
+  const pad = '随便聊两句日常琐事'.repeat(15)
+  const smallSessionEvents = [...makeTurn(1, 1, 100), ...makeTurn(10, 2, 100)]
+  const appended = []
+  const mockExec = {
+    agent: {
+      session: {
+        header: { id: 'session-custom-companion', cwd: path.join(tmpDir, 'my-companion') },
+        snapshotEvents: () => smallSessionEvents,
+        appendEvent: (ev) => appended.push(ev),
+      },
+    },
+  }
+
+  // bind current session via exec.agent.session
+  const bindRes = await registeredTool.execute({ action: 'bind' }, mockExec)
+  assert.equal(bindRes.ok, true)
+  assert.equal(bindRes.currentSessionId, 'custom-companion')
+  assert.ok(loadConfig(configPath).sessionIds.includes('custom-companion'))
+
+  // bind_workdir via exec.agent.session
+  const wdRes = await registeredTool.execute({ action: 'bind_workdir' }, mockExec)
+  assert.equal(wdRes.ok, true)
+  assert.equal(loadConfig(configPath).workdirs.length, 1)
+
+  // status reflects match
+  const statusRes = await registeredTool.execute({ action: 'status' }, mockExec)
+  assert.equal(statusRes.ok, true)
+  assert.equal(statusRes.matched, true)
+  assert.equal(statusRes.matchReason, 'bound_session')
+
+  // bind/unbind/bind_workdir reject foreign sessionId / workdir
+  const foreignBind = await registeredTool.execute(
+    { action: 'bind', sessionId: 'other-session' },
+    mockExec
+  )
+  assert.equal(foreignBind.ok, false)
+
+  const foreignWd = await registeredTool.execute(
+    { action: 'bind_workdir', workdir: path.join(tmpDir, 'other-dir') },
+    mockExec
+  )
+  assert.equal(foreignWd.ok, false)
+
+  // unbind excludes session, and compact_now respects excludeSessionIds + cross-session lock + enabled
+  const unbindRes = await registeredTool.execute({ action: 'unbind' }, mockExec)
+  assert.equal(unbindRes.ok, true)
+  assert.ok(loadConfig(configPath).excludeSessionIds.includes('custom-companion'))
+
+  const blockedExcluded = await registeredTool.execute(
+    { action: 'compact_now', force: true },
+    mockExec
+  )
+  assert.equal(blockedExcluded.ok, false)
+
+  const blockedCross = await registeredTool.execute(
+    { action: 'compact_now', sessionId: 'other-session', force: true },
+    mockExec
+  )
+  assert.equal(blockedCross.ok, false)
+
+  // Re-bind current session; verify enabled=false rejects compact_now, then enabled=true succeeds
+  await registeredTool.execute({ action: 'bind' }, mockExec)
+  await registeredTool.execute({ action: 'off' }, mockExec)
+  const blockedDisabled = await registeredTool.execute(
+    { action: 'compact_now', force: true },
+    mockExec
+  )
+  assert.equal(blockedDisabled.ok, false)
+  await registeredTool.execute({ action: 'on' }, mockExec)
+
+  // compact_now with force:true queues and runs on turn/end even below thresholdChars
+  saveConfig({ thresholdChars: 999999, keepRecentTurns: 1, useLlm: false }, configPath)
+  const compactNowRes = await registeredTool.execute({ action: 'compact_now', force: true }, mockExec)
+  assert.equal(compactNowRes.ok, true)
+  assert.equal(compactNowRes.queuedSessionId, 'custom-companion')
+  assert.equal(compactNowRes.force, true)
+  assert.equal(compactNowRes.preview.shouldCompact, true)
+  assert.equal(appended.length, 0, 'compact_now 在工具调用当步不应直接改写 surface')
+
+  eventHandler(mockExec.agent.session, { type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(appended.length, 1, 'turn/end 后应自动兑现 compact_now 强制折叠')
+
+  // autoCompact: false prevents automatic turn/end compaction unless compact_now is queued
+  smallSessionEvents.push(...makeTurn(20, 3, 120))
+  saveConfig(
+    { enabled: true, autoCompact: false, thresholdChars: 100, keepRecentTurns: 1, useLlm: false },
+    configPath
+  )
+  eventHandler(mockExec.agent.session, { type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(appended.length, 1, 'autoCompact=false 时普通 turn/end 不应自动压缩')
+
+  const manualWhenAutoOff = await registeredTool.execute({ action: 'compact_now' }, mockExec)
+  assert.equal(manualWhenAutoOff.ok, true)
+  eventHandler(mockExec.agent.session, { type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(appended.length, 2, 'autoCompact=false 时手动 compact_now 仍应正常执行')
+
+  // Native panel actions also work cleanly (including toggle-auto)
+  const nativePanel = createNativePanel(mockCtx, { configPath, dshHome })
+  const zhView = nativePanel.view({ sessionId: 'custom-companion' }, { locale: 'zh-CN' })
+  assert.equal(zhView.type, 'stack')
+  const toggleAutoOut = nativePanel.actions['toggle-auto'](
+    { sessionId: 'custom-companion' },
+    { locale: 'zh-CN' }
+  )
+  assert.equal(loadConfig(configPath).autoCompact, true)
+  assert.ok(toggleAutoOut.toast.includes('自动'))
+  const presetOut = nativePanel.actions.preset(
+    { sessionId: 'custom-companion' },
+    { locale: 'en-US', value: { value: '90k_12' } }
+  )
+  assert.equal(loadConfig(configPath).thresholdChars, 90000)
+  assert.equal(loadConfig(configPath).keepRecentTurns, 12)
+  assert.ok(presetOut.toast.includes('90k'))
+
+  void pad
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('8. Web API /companion-compact/api/* 信任栅栏（503/401/403）与完整 CRUD 路由', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+
+  // 503 when connection service missing
+  const noConnHandler = createHandler({ get: () => null }, { configPath, dshHome })
+  const res503 = await mockHttpCall(noConnHandler, 'GET', '/companion-compact/api/status')
+  assert.equal(res503.status, 503)
+
+  // 401 when requestRejection returns 401
+  const reject401Handler = createHandler(
+    { get: (k) => (k === 'connection' ? { requestRejection: () => 401 } : null) },
+    { configPath, dshHome }
+  )
+  const res401 = await mockHttpCall(reject401Handler, 'GET', '/companion-compact/api/status')
+  assert.equal(res401.status, 401)
+
+  // 403 when requestRejection returns { status: 403 }
+  const reject403Handler = createHandler(
+    { get: (k) => (k === 'connection' ? { requestRejection: () => ({ status: 403 }) } : null) },
+    { configPath, dshHome }
+  )
+  const res403 = await mockHttpCall(reject403Handler, 'POST', '/companion-compact/api/config', { enabled: false })
+  assert.equal(res403.status, 403)
+
+  // 200 authorized CRUD
+  const okCtx = {
+    get(key) {
+      if (key === 'connection') return { requestRejection: () => 0 }
+      if (key === 'dshHomePath') return () => dshHome
+      if (key === 'sessionQuery') {
+        return {
+          listSessions: async () => [
+            {
+              sessionId: 'session-web-1',
+              title: '日常陪伴',
+              cwd: '/tmp/my-fish',
+              model: 'deepseek-flash',
+              updatedAt: Date.now(),
+            },
+          ],
+        }
+      }
+      return null
+    },
+  }
+  const okHandler = createHandler(okCtx, { configPath, dshHome })
+
+  const st = await mockHttpCall(okHandler, 'GET', '/companion-compact/api/status')
+  assert.equal(st.status, 200)
+  assert.equal(st.json.ok, true)
+  assert.equal(st.json.data.sessions.length, 1)
+
+  const cfgRes = await mockHttpCall(okHandler, 'POST', '/companion-compact/api/config', {
+    targetMode: 'manual',
+    assistantName: '小鲸鱼',
+    userName: '老大',
+    thresholdChars: 42000,
+  })
+  assert.equal(cfgRes.status, 200)
+  assert.equal(cfgRes.json.data.config.targetMode, 'manual')
+  assert.equal(cfgRes.json.data.config.assistantName, '小鲸鱼')
+  assert.equal(cfgRes.json.data.config.thresholdChars, 42000)
+
+  const bindRes = await mockHttpCall(okHandler, 'POST', '/companion-compact/api/session', {
+    op: 'bind',
+    sessionId: 'session-web-1',
+  })
+  assert.equal(bindRes.status, 200)
+  assert.equal(bindRes.json.data.sessions[0].matched, true)
+  assert.equal(bindRes.json.data.sessions[0].isExplicitlyBound, true)
+
+  const wdAddRes = await mockHttpCall(okHandler, 'POST', '/companion-compact/api/workdir', {
+    op: 'add',
+    workdir: '/tmp/my-fish',
+  })
+  assert.equal(wdAddRes.status, 200)
+  assert.equal(wdAddRes.json.data.config.workdirs.length, 1)
+
+  const wdRmRes = await mockHttpCall(okHandler, 'POST', '/companion-compact/api/workdir', {
+    op: 'remove',
+    workdir: '/tmp/my-fish',
+  })
+  assert.equal(wdRmRes.status, 200)
+  assert.equal(wdRmRes.json.data.config.workdirs.length, 0)
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('9. 深度兼容护栏：dsh-fish 桥接防误判、prompt() 唤醒 rpcId 精准过滤、antigravity 路由适配与宿主 compaction/start 并发让路', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+
+  // 1. Tombstone source.fish === 'compact' prevents dsh-fish /claim promotion & unclaimed auto-claim
+  const sampleRun = {
+    startSeq: 1,
+    endSeq: 5,
+    rawChars: 420,
+    sourceEventSeqs: [1, 2, 3, 4, 5],
+    events: makeTurn(1, 1, 100),
+  }
+  const tomb = buildTombstoneEvent(sampleRun, '[短期记忆摘要 seq 1-5 · 本地兜底]\n- 用户：早安')
+  assert.equal(tomb.source.fish, 'compact')
+  const wouldDshFishClaimPromote =
+    tomb.source.kind.startsWith('plugin:') &&
+    !tomb.source.kind.startsWith('plugin:dsh-fish') &&
+    !tomb.source.fish
+  assert.equal(wouldDshFishClaimPromote, false)
+
+  // 2. isWakeSource covers prompt() rpcId wakes, plugin injections, fish notes, and preserves real user/DM/bridge chat
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'bili-whale-1796800000' }), true)
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'bili-whale-listen-123' }), true)
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'bili-whale-live-123' }), true)
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'wake-fresh-123' }), true)
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'proactive-123' }), true)
+  assert.equal(isWakeSource({ kind: 'user', fish: 'note' }), true)
+  assert.equal(isWakeSource({ kind: 'user', plugin: 'fishbowl-town' }), true)
+  assert.equal(isWakeSource({ kind: 'plugin:dsh-dafeiyu-life' }), true)
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'my-bot-123' }, ['rpc:my-bot-*']), true)
+
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'bili-whale-dm-999' }), false)
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'say-2026-12-10' }), false)
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'uuid-1', clientTimeZone: 'Asia/Shanghai' }), false)
+  assert.equal(isWakeSource({ kind: 'plugin:dsh-onebot-qq', bridge: true }), false)
+
+  // Ensure bili-whale scheduled wake text is not kept as owner words while bili-whale-dm-* is kept
+  const whaleRun = {
+    startSeq: 10,
+    endSeq: 15,
+    rawChars: 400,
+    events: [
+      {
+        seq: 10,
+        type: 'user/message',
+        data: {
+          content: [{ type: 'text', text: '定时巡检B站评论区并写日记' }],
+          source: { kind: 'user', rpcId: 'bili-whale-1796800000' },
+        },
+      },
+      {
+        seq: 11,
+        type: 'user/message',
+        data: {
+          content: [{ type: 'text', text: '【主人私信】今晚回家给你带小鱼干' }],
+          source: { kind: 'user', rpcId: 'bili-whale-dm-999' },
+        },
+      },
+      {
+        seq: 12,
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '好耶，等你回来！' }] } },
+      },
+    ],
+  }
+  const whaleTranscript = formatRunForLlm(whaleRun, 4000, DEFAULT_CONFIG)
+  assert.ok(!whaleTranscript.includes('定时巡检B站评论区并写日记'))
+  assert.ok(whaleTranscript.includes('【主人私信】今晚回家给你带小鱼干'))
+  const whaleLocal = summarizeRunLocally(whaleRun, DEFAULT_CONFIG)
+  assert.ok(!whaleLocal.includes('定时巡检B站评论区并写日记'))
+  assert.ok(whaleLocal.includes('【主人私信】今晚回家给你带小鱼干'))
+
+  // 3. isMachineNoiseUserEvent covers memory/snapshot forms while sparing own tombstones and bridged chat
+  assert.equal(
+    isMachineNoiseUserEvent({
+      type: 'user/message',
+      data: { source: { kind: 'dsh-mnemon', form: 'memory-snapshot' } },
+    }),
+    true
+  )
+  assert.equal(
+    isMachineNoiseUserEvent({
+      type: 'user/message',
+      data: { source: { kind: 'fishbowl-town-context', form: 'snapshot' } },
+    }),
+    true
+  )
+  assert.equal(
+    isMachineNoiseUserEvent({
+      type: 'user/message',
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 5 },
+      data: tomb,
+    }),
+    false
+  )
+  assert.equal(
+    isMachineNoiseUserEvent({
+      type: 'user/message',
+      data: { source: { kind: 'plugin:qq', form: 'snapshot', bridge: true } },
+    }),
+    false
+  )
+
+  // 4. createHostLlmSummarizer adapts purpose for antigravity while preserving compaction for others
+  assert.equal(resolveSummarizationPurpose({ provider: 'antigravity', model: 'gemini-4-neon' }), 'session-title')
+  assert.equal(resolveSummarizationPurpose({ provider: 'deepseek-official', model: 'deepseek-flash' }), 'compaction')
+
+  const capturedStreams = []
+  const mockLlm = {
+    async *stream(opts) {
+      capturedStreams.push(opts)
+      yield { type: 'text-delta', index: 0, text: '- 对方说今天天气真好。' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  const agySummarizer = createHostLlmSummarizer({
+    llm: mockLlm,
+    session: { requestHeader: () => ({ config: { provider: 'antigravity', model: 'gemini-4-neon' } }) },
+    config: { ...DEFAULT_CONFIG, useLlm: true },
+    sessionId: 'agy-sess',
+  })
+  const agyOut = await agySummarizer({
+    run: whaleRun,
+    prompt: '自定义陪伴压缩准则：保住情绪',
+    maxSummaryChars: 300,
+  })
+  assert.equal(agyOut.summarizer, 'llm')
+  assert.equal(capturedStreams[0].purpose, 'session-title')
+  assert.equal(capturedStreams[0].messages[0].source.kind, 'user')
+  assert.ok(capturedStreams[0].messages[0].content[0].text.includes('自定义陪伴压缩准则：保住情绪'))
+
+  const dsSummarizer = createHostLlmSummarizer({
+    llm: mockLlm,
+    session: { requestHeader: () => ({ config: { provider: 'deepseek-official', model: 'deepseek-flash' } }) },
+    config: { ...DEFAULT_CONFIG, useLlm: true },
+    sessionId: 'ds-sess',
+  })
+  await dsSummarizer({
+    run: whaleRun,
+    prompt: '自定义陪伴压缩准则：保住情绪',
+    maxSummaryChars: 300,
+  })
+  assert.equal(capturedStreams[1].purpose, 'compaction')
+  assert.equal(capturedStreams[1].messages[0].source.kind, 'user')
+
+  // 5. hasActiveHostCompaction and runCompactionForSession defer when compaction/start is active
+  saveConfig(
+    {
+      enabled: true,
+      targetMode: 'manual',
+      sessionIds: ['host-guard-session'],
+      thresholdChars: 200,
+      keepRecentTurns: 1,
+      useLlm: false,
+    },
+    configPath
+  )
+  const baseEvents = [...makeTurn(1, 1, 140), ...makeTurn(10, 2, 140)]
+  const activeCompactEvents = [...baseEvents, { seq: 19, type: 'compaction/start', data: { compactionId: 'c1' } }]
+  assert.equal(hasActiveHostCompaction(activeCompactEvents), true)
+
+  const appended = []
+  const pausedRes = await runCompactionForSession(
+    {},
+    {
+      id: 'host-guard-session',
+      log: activeCompactEvents,
+      appendEvent: (ev) => appended.push(ev),
+    },
+    { configPath, dshHome }
+  )
+  assert.equal(pausedRes.executed, false)
+  assert.equal(pausedRes.reason, 'host_compaction_active')
+  assert.equal(appended.length, 0)
+
+  const closedCompactEvents = [...activeCompactEvents, { seq: 20, type: 'compaction/end', data: { compactionId: 'c1' } }]
+  assert.equal(hasActiveHostCompaction(closedCompactEvents), false)
+  const resumedRes = await runCompactionForSession(
+    {},
+    {
+      id: 'host-guard-session',
+      log: closedCompactEvents,
+      appendEvent: (ev) => appended.push(ev),
+    },
+    { configPath, dshHome }
+  )
+  assert.equal(resumedRes.executed, true)
+  assert.equal(appended.length, 1)
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('10. v0.1.2 生态与系统加固：裸 sid/残帧 zstd 恢复、bili-whale v1.1/perch/world/fish-soul/SCHEDULE REMINDER 过滤与非推理模型保护', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const perchHomeDir = path.join(tmpDir, '.dsh-perch')
+  fs.mkdirSync(dshHome, { recursive: true })
+  fs.mkdirSync(perchHomeDir, { recursive: true })
+
+  // 1. Bare <sid> dir + multi-frame + torn trailing frame recovery
+  const bareDir = path.join(dshHome, 'sessions', 'ws-bare', 'bare-zstd-1')
+  fs.mkdirSync(bareDir, { recursive: true })
+  const f1 = zlib.zstdCompressSync(
+    Buffer.from(
+      `${JSON.stringify({ type: 'session', id: 'bare-zstd-1' })}\n${JSON.stringify({ seq: 1, type: 'user/message', content: '第一帧用户消息', surfaceOp: 'append' })}\n`,
+      'utf8'
+    )
+  )
+  const f2 = zlib.zstdCompressSync(
+    Buffer.from(
+      `${JSON.stringify({ seq: 2, type: 'assistant/message', content: '第二帧回复', surfaceOp: 'append' })}\n`,
+      'utf8'
+    )
+  )
+  const tornTail = zlib.zstdCompressSync(
+    Buffer.from(`${JSON.stringify({ seq: 3, type: 'user/message', content: '未落盘半帧' })}\n`, 'utf8')
+  ).subarray(0, 7)
+  const combinedBuf = Buffer.concat([f1, f2, tornTail])
+  assert.ok(decompressZstdBufferResilient(combinedBuf).includes('第一帧用户消息'))
+  fs.writeFileSync(path.join(bareDir, 'session.v4.jsonl.zstd'), combinedBuf)
+  const bareRead = readSessionFileEvents('bare-zstd-1', dshHome)
+  assert.ok(Array.isArray(bareRead))
+  assert.equal(bareRead.length, 2)
+  assert.equal(bareRead[1].seq, 2)
+
+  // 2. Scoped whale-session-*.json + .dsh-perch/home.json discovery
+  fs.writeFileSync(
+    path.join(dshHome, 'whale-session-0123456789abcdef01234567.json'),
+    JSON.stringify({ id: 'whale-scoped-1' })
+  )
+  fs.writeFileSync(
+    path.join(perchHomeDir, 'home.json'),
+    JSON.stringify({ sessionId: 'perch-main-1', rotatedTo: 'perch-main-2' })
+  )
+  const disc = discoverCompanionSessions({ dshHome, perchHomeDir })
+  assert.equal(disc.bySessionId.has('whale-scoped-1'), true)
+  assert.equal(disc.bySessionId.has('perch-main-1'), true)
+  assert.equal(disc.bySessionId.has('perch-main-2'), true)
+  assert.deepEqual(disc.summary.dshPerch, ['perch-main-1', 'perch-main-2'])
+
+  // 3. Expanded wake & machine noise filters while preserving real DMs and external bridges
+  for (const rid of [
+    'bili-whale-self:item-1',
+    'bili-whale-afterglow:1765330000',
+    'afterglow:a1b2c3d4',
+    'bili-whale-wake:morning:1',
+    'bili-whale-activity-42',
+    'bili-whale-echo:bv123',
+    'scaffold-123',
+  ]) {
+    assert.equal(isWakeSource({ kind: 'user', rpcId: rid }), true, `应识别唤醒 rpcId: ${rid}`)
+  }
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'bili-whale-dm-999' }), false)
+  assert.equal(isWakeSource({ kind: 'user', rpcId: 'whale-private:ev-1' }), false)
+  assert.equal(isWakeSource({ kind: 'fish-soul/proactive' }), true)
+  assert.equal(isWakeSource({ kind: 'fish-soul/qq' }), false)
+  assert.equal(isWakeSource({ kind: 'fish-soul/bili' }), false)
+  assert.equal(isWakeSource({ kind: 'fish-soul/douyin' }), false)
+  assert.equal(isWakeSource({ kind: 'dsh-world-life', alarmWake: true }), true)
+  assert.equal(
+    isMachineNoiseUserEvent({ type: 'user/message', data: { source: { kind: 'dsh-world-reply-nudge' } } }),
+    true
+  )
+  assert.equal(
+    isWakeUserEvent({
+      type: 'user/message',
+      data: {
+        content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nschedule_id_json: "s1"' }],
+        source: { kind: 'user' },
+      },
+    }),
+    true
+  )
+  assert.equal(
+    isWakeUserEvent({
+      type: 'user/message',
+      data: {
+        content: [{ type: 'text', text: '[SCHEDULE REMINDER] bridged message' }],
+        source: { kind: 'plugin:qq', bridge: true },
+      },
+    }),
+    false
+  )
+
+  // 4. llm.stream fallback omits reasoningEffort when model has no reasoning capability
+  const callsNoReasoning = []
+  const noReasoningLlm = {
+    async *stream(opts) {
+      callsNoReasoning.push(opts)
+      yield { type: 'text-delta', index: 0, text: '- 摘要' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  const summ = createHostLlmSummarizer({
+    llm: noReasoningLlm,
+    session: { requestHeader: () => ({ config: { provider: 'openai', model: 'gpt-4o-mini' } }) },
+    config: { ...DEFAULT_CONFIG, useLlm: true },
+  })
+  await summ({
+    run: { startSeq: 1, endSeq: 2, events: makeTurn(1, 1, 80) },
+    prompt: 'test',
+    maxSummaryChars: 200,
+  })
+  assert.equal('reasoningEffort' in callsNoReasoning[0], false)
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('11. 网页工作台完整链路：inspect / 选区切片 / preview / confirm=true 压缩写入 / logs 与 client.js 挂载', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+  saveConfig({ enabled: true, autoCompact: false, thresholdChars: 50000, keepRecentTurns: 1, useLlm: false }, configPath)
+
+  // Build a session with 2 separate runs (split by a system/message boundary) + 1 trailing kept turn
+  const sessionEvents = [
+    { seq: 0, type: 'system/message', content: 'sys', surfaceOp: { op: 'append' } },
+    ...makeTurn(1, 1, 90),
+    ...makeTurn(8, 2, 90),
+    { seq: 15, type: 'system/message', content: 'mid-sys', surfaceOp: { op: 'append' } },
+    ...makeTurn(16, 3, 90),
+    ...makeTurn(23, 4, 90),
+  ]
+
+  // Verify pure range slicing + selection helpers
+  const preInspect = inspectSessionSurface(sessionEvents, { thresholdChars: 50000, keepRecentTurns: 1 })
+  assert.equal(preInspect.metrics.totalTurns, 4)
+  assert.equal(preInspect.candidateRuns.length, 2)
+  const desc0 = describeCandidateRun(
+    planCompaction(sessionEvents, { thresholdChars: 50000, keepRecentTurns: 1 }, { ignoreThreshold: true }).runs[0]
+  )
+  assert.equal(desc0.startSeq, 2)
+  assert.equal(desc0.endSeq, 12)
+
+  const rawPlan = planCompaction(sessionEvents, { thresholdChars: 50000, keepRecentTurns: 1 }, { ignoreThreshold: true })
+  const emptyPicked = selectRunsForRange(rawPlan.runs, { selectedRanges: [] })
+  assert.equal(emptyPicked.length, 0)
+  const windowSliced = selectRunsForRange(rawPlan.runs, { seqStart: 2, seqEnd: 6 })
+  assert.equal(windowSliced.length, 1)
+  assert.deepEqual(windowSliced[0].sourceEventSeqs, [2, 4, 5])
+
+  // Mock writable cold session resolved via sessionController.resolveAgent
+  const coldSession = {
+    header: { id: 'session-wb-1', title: '小鱼工作台测试', cwd: tmpDir },
+    log: [...sessionEvents],
+    surface: { nodes: getActiveSurfaceEvents(sessionEvents).map((e) => e.seq) },
+    appendEvent(ev) {
+      const nextSeq = this.log[this.log.length - 1].seq + 1
+      const stored = { ...ev, seq: nextSeq }
+      this.log.push(stored)
+      this.surface.nodes = getActiveSurfaceEvents(this.log).map((e) => e.seq)
+    },
+  }
+
+  const inFlightSessions = new Set()
+  let resolvedCold = 0
+  const wbCtx = {
+    get(key) {
+      if (key === 'connection') return { requestRejection: () => 0 }
+      if (key === 'dshHomePath') return () => dshHome
+      if (key === 'sessionController') {
+        return {
+          list: async () => ({
+            items: [{ sessionId: 'session-wb-1', title: '小鱼工作台测试', cwd: tmpDir, updatedAt: Date.now() }],
+          }),
+          resolveAgent: async (id) => {
+            resolvedCold += 1
+            return id === 'session-wb-1' ? { agent: { session: coldSession } } : null
+          },
+        }
+      }
+      return null
+    },
+  }
+  const handler = createHandler(wbCtx, {
+    configPath,
+    dshHome,
+    inFlightSessions,
+    getEvents: async (_sess, sid) => (sid === 'session-wb-1' ? coldSession.log : []),
+  })
+
+  // autoCompact toggle via POST /config
+  const cfgSet = await mockHttpCall(handler, 'POST', '/companion-compact/api/config', { autoCompact: false })
+  assert.equal(cfgSet.status, 200)
+  assert.equal(cfgSet.json.data.config.autoCompact, false)
+
+  // GET /session/inspect
+  const insRes = await mockHttpCall(handler, 'GET', '/companion-compact/api/session/inspect?sessionId=session-wb-1&keepRecentTurns=1')
+  assert.equal(insRes.status, 200)
+  assert.equal(insRes.json.data.candidateRuns.length, 2)
+  assert.equal(resolvedCold, 0, 'inspect 不应唤醒冷会话 Agent')
+
+  // POST /session/preview (checks only second run, seq 17-20)
+  const targetRange = {
+    startSeq: insRes.json.data.candidateRuns[1].startSeq,
+    endSeq: insRes.json.data.candidateRuns[1].endSeq,
+  }
+  const prevRes = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/preview', {
+    sessionId: 'session-wb-1',
+    selectedRanges: [targetRange],
+    keepRecentTurns: 1,
+    useLlm: false,
+  })
+  assert.equal(prevRes.status, 200)
+  assert.equal(prevRes.json.data.previews.length, 1)
+  assert.equal(coldSession.log.length, sessionEvents.length, 'preview 绝不改写会话日志')
+
+  // POST /session/compact requires confirm:true
+  const noConfirm = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/compact', {
+    sessionId: 'session-wb-1',
+    selectedRanges: [targetRange],
+  })
+  assert.equal(noConfirm.status, 409)
+
+  // POST /session/compact with confirm:true writes ONLY selected range
+  const doCompact = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/compact', {
+    sessionId: 'session-wb-1',
+    selectedRanges: [targetRange],
+    keepRecentTurns: 1,
+    useLlm: false,
+    confirm: true,
+  })
+  assert.equal(doCompact.status, 200)
+  assert.equal(resolvedCold >= 1, true)
+  assert.equal(doCompact.json.data.result.executed, true)
+  assert.equal(doCompact.json.data.result.count, 1)
+  assert.equal(doCompact.json.data.result.tombstones[0].startSeq, targetRange.startSeq)
+  assert.equal(doCompact.json.data.inspection.existingSummaries.length, 1)
+
+  // GET /logs & POST /logs/clear
+  const stateLog = path.join(dshHome, 'companion-compact', 'debug.log')
+  fs.mkdirSync(path.dirname(stateLog), { recursive: true })
+  fs.writeFileSync(stateLog, '2026-12-10T10:00:00Z line1\n2026-12-10T10:00:01Z line2\n')
+  const logsRes = await mockHttpCall(handler, 'GET', '/companion-compact/api/logs')
+  assert.equal(logsRes.status, 200)
+  assert.equal(logsRes.json.data.lines.length, 2)
+  const clrNoConfirm = await mockHttpCall(handler, 'POST', '/companion-compact/api/logs/clear', {})
+  assert.equal(clrNoConfirm.status, 409)
+  const clrOk = await mockHttpCall(handler, 'POST', '/companion-compact/api/logs/clear', { confirm: true })
+  assert.equal(clrOk.status, 200)
+  assert.equal(fs.readFileSync(stateLog, 'utf8'), '')
+
+  // Client.js load + React section smoke render
+  const clientCode = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const loadedEntries = []
+  const fakeWindow = { __ModuleLoader__: { load: (e) => loadedEntries.push(e) } }
+  new Function('window', clientCode)(fakeWindow)
+  assert.equal(loadedEntries.length, 1)
+  const hookReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+    useEffect: () => {},
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+    useRef: (init) => ({ current: init }),
+  }
+  const clientMod = loadedEntries[0].factory((id) => (id === 'react' ? hookReact : {}))
+  assert.equal(typeof clientMod.apply, 'function')
+  assert.equal(clientMod.sectionId, 'dsh-companion-compact')
+  const renderedTree = clientMod.CompanionCompactSection()
+  assert.equal(renderedTree.props.className, 'dcc')
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('12. v0.1.3 互补升级：只读 recall 工具与 Web API、旧摘要二级合拢不套娃与折后质检兜底', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+  fs.mkdirSync(path.dirname(configPath), { recursive: true })
+
+  // 构建 12 条一级有效摘要 + 底层原始对话 + 最近 1 轮
+  const events = []
+  let seq = 1
+  for (let i = 0; i < 12; i += 1) {
+    events.push({ seq: seq++, type: 'turn/start' })
+    const rawStart = seq
+    events.push({
+      seq: seq++,
+      type: 'user/message',
+      time: 1796800000000 + i * 60000,
+      content: `第${i + 1}段原话：约定下周一起去海边看日出，暗号「蓝鲸${i + 1}」。`,
+      surfaceOp: 'append',
+    })
+    events.push({
+      seq: seq++,
+      type: 'tool/result',
+      time: 1796800005000 + i * 60000,
+      content: '冗长的工具输出文本'.repeat(25),
+      surfaceOp: 'append',
+    })
+    const rawEnd = seq
+    events.push({
+      seq: seq++,
+      type: 'assistant/message',
+      time: 1796800010000 + i * 60000,
+      content: `收到，蓝鲸${i + 1}和看日出我都记好啦。`,
+      surfaceOp: 'append',
+    })
+    events.push({ seq: seq++, type: 'turn/end' })
+    events.push({
+      seq: seq++,
+      type: 'user/message',
+      content: `[短期记忆摘要 seq ${rawStart}-${rawEnd} · 模型]\n- 2026-12-09：对方约定看日出，暗号「蓝鲸${i + 1}」。`,
+      surfaceOp: { op: 'replace', startSeq: rawStart, endSeq: rawEnd },
+      source: { kind: TOMBSTONE_SOURCE_KIND, origin: 'llm', model: 'deepseek/chat' },
+    })
+  }
+  events.push({ seq: seq++, type: 'turn/start' })
+  events.push({ seq: seq++, type: 'user/message', content: '最新问题', surfaceOp: 'append' })
+  events.push({ seq: seq++, type: 'assistant/message', content: '最新回答', surfaceOp: 'append' })
+  events.push({ seq: seq++, type: 'turn/end' })
+
+  const sid = 'session-comp-v013'
+  saveConfig(
+    {
+      enabled: true,
+      targetMode: 'manual',
+      sessionIds: [sid],
+      thresholdChars: 200,
+      keepRecentTurns: 1,
+      rollupEnabled: true,
+      rollupMinTombstones: 10,
+      rollupKeepRecentTombstones: 6,
+      rollupBatchSize: 4,
+      rollupMaxSummaryChars: 800,
+    },
+    configPath
+  )
+
+  // 1. 工具层 recall：严格锁死当前会话，禁止跨会话偷看
+  const toolDef = createConfigToolDefinition({
+    configPath,
+    dshHome,
+    getEvents: async () => events,
+  })
+  const crossDenied = await toolDef.execute(
+    { action: 'recall', sessionId: 'other-session', startSeq: 2, endSeq: 4 },
+    { agent: { session: { id: sid } } }
+  )
+  assert.equal(crossDenied.ok, false)
+  assert.match(crossDenied.error, /禁止跨会话/)
+
+  const selfRecall = await toolDef.execute(
+    { action: 'recall', startSeq: 2, endSeq: 4 },
+    { agent: { session: { id: sid } } }
+  )
+  assert.equal(selfRecall.ok, true)
+  assert.match(selfRecall.recall.text, /蓝鲸1/)
+  assert.equal(selfRecall.recall.text.includes('冗长的工具输出文本'), false)
+
+  // 2. Web API /session/recall（区间与关键词检索）
+  const liveSession = {
+    id: sid,
+    header: { id: sid, title: '陪伴主会话' },
+    log: events,
+    appendEvent: (ev) => {
+      const nextEv = { ...ev, seq: seq++ }
+      events.push(nextEv)
+    },
+  }
+  const fakeCtx = {
+    get: (k) => {
+      if (k === 'agents') return { get: (id) => (id === sid ? { session: liveSession } : null) }
+      if (k === 'connection') return { requestRejection: () => null }
+      return null
+    },
+  }
+  const webHandler = createHandler(fakeCtx, { configPath, dshHome })
+  const invoke = async (method, urlPath) => {
+    const req = new EventEmitter()
+    req.method = method
+    req.url = urlPath
+    req.headers = { host: '127.0.0.1' }
+    let statusCode = 0
+    let rawBody = ''
+    const res = {
+      writableEnded: false,
+      writeHead(code) {
+        statusCode = code
+      },
+      end(chunk) {
+        rawBody += String(chunk || '')
+        this.writableEnded = true
+      },
+    }
+    await webHandler(req, res)
+    return { statusCode, body: JSON.parse(rawBody || '{}') }
+  }
+
+  const httpRange = await invoke(
+    'GET',
+    `/companion-compact/api/session/recall?sessionId=${encodeURIComponent(sid)}&startSeq=2&endSeq=4`
+  )
+  assert.equal(httpRange.statusCode, 200)
+  assert.equal(httpRange.body.ok, true)
+  assert.match(httpRange.body.data.text, /蓝鲸1/)
+
+  const httpSearch = await invoke(
+    'GET',
+    `/companion-compact/api/session/recall?sessionId=${encodeURIComponent(sid)}&query=${encodeURIComponent('蓝鲸10')}`
+  )
+  assert.equal(httpSearch.statusCode, 200)
+  assert.equal(httpSearch.body.data.mode, 'search')
+  assert.match(httpSearch.body.data.text, /蓝鲸10/)
+
+  // 3. 二级合拢 + 折后质检剥离客套开场白 + 不套娃
+  const compRes = await runCompactionForSession(fakeCtx, liveSession, {
+    configPath,
+    dshHome,
+    summarizer: async ({ isRollup }) => {
+      assert.equal(isRollup, true)
+      return {
+        text: '好的，以下是阶段总览：\n- 2026-12-09：对方多次约定去海边看日出，暗号「蓝鲸1-4」。',
+        model: 'deepseek/chat',
+        summarizer: 'llm',
+      }
+    },
+  })
+  assert.equal(compRes.executed, true)
+  assert.equal(compRes.tombstones.length, 1)
+  assert.equal(isRollupTombstone(compRes.tombstones[0]), true)
+  assert.match(compRes.tombstones[0].content[0].text, /^\[阶段记忆总览 seq 2-\d+ · 模型\]/)
+  assert.equal(compRes.tombstones[0].content[0].text.includes('好的，以下是阶段总览'), false)
+
+  // 二级合拢后不再重复合拢（剩余一级仅 8 条 < 10）
+  const cfg = loadConfig(configPath)
+  const planAfter = planCompaction(events, cfg)
+  assert.equal(planAfter.runs.some((r) => r.kind === 'rollup'), false)
+
+  // 4. 折后质检拦截敷衍摘要并平滑回退本地规则
+  const badCheck = validateAndCleanLlmSummary('抱歉，我无法完成此任务。', { kind: 'summarize', events: [] }, cfg)
+  assert.equal(badCheck.ok, false)
+  const longRun = {
+    kind: 'summarize',
+    startSeq: 200,
+    endSeq: 202,
+    rawChars: 700,
+    events: [
+      { seq: 200, type: 'user/message', content: '下周三下午三点要去做年度体检，早上不能吃早饭，记得提醒我。'.repeat(20), surfaceOp: 'append' },
+      { seq: 201, type: 'assistant/message', content: '记好了，周三早上准时提醒你。', surfaceOp: 'append' },
+    ],
+  }
+  const fb = await buildSummaryDetailed(longRun, cfg, async () => ({
+    text: '简单提了一下下周的体检安排。',
+    model: 'deepseek/chat',
+    summarizer: 'llm',
+  }))
+  assert.equal(fb.origin, 'local')
+  assert.match(fb.fallbackReason, /llm_quality_check_failed:under_summarized/)
+  assert.match(fb.text, /年度体检/)
+
+  // 5. inspectSessionSurface 应透出已有二级总览标记 isRollup=true
+  const snap = inspectSessionSurface(events, cfg)
+  assert.ok(snap.existingSummaries.some((s) => s.isRollup === true))
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
