@@ -1274,13 +1274,37 @@ function formatTimePlus8(timeMs) {
   return `${yyyy}-${mm}-${dd} ${hh}:${mi}`
 }
 
+const MULTILINE_FENCED_CODE_RE =
+  /(^|\r?\n)([ \t]*```[^\r\n`]*\r?\n(?:[\s\S]*?\r?\n)?[ \t]*```)(?=[ \t]*(?:\r?\n|$))/g
+const SINGLELINE_FENCED_CODE_RE =
+  /(^|\r?\n)([ \t]*```[^\r\n`]+```)(?=[ \t]*(?:\r?\n|$))/g
+
+function replaceFencedCodeBlocks(raw, replacer) {
+  const input = String(raw ?? '')
+  if (!input.includes('```')) return input
+  let out = input.replace(MULTILINE_FENCED_CODE_RE, (_full, lead, block) => {
+    return `${lead}${replacer(block)}`
+  })
+  if (out.includes('```')) {
+    out = out.replace(SINGLELINE_FENCED_CODE_RE, (_full, lead, block) => {
+      return `${lead}${replacer(block)}`
+    })
+  }
+  return out
+}
+
 function sanitizeTranscriptText(raw) {
   let t = stripMetadataNoise(raw)
   if (!t) return ''
-  if (t.includes('"attachmentId"') || t.includes('"mediaType"') || /^\{.*"type"\s*:/.test(t)) {
+  const compactCheck = t.replace(/\s+/g, ' ').trim()
+  if (
+    compactCheck.includes('"attachmentId"') ||
+    compactCheck.includes('"mediaType"') ||
+    /^\{.*"type"\s*:/.test(compactCheck)
+  ) {
     return '[图片/附件]'
   }
-  t = t.replace(/```[\s\S]*?```/g, (block) => (block.length > 200 ? '[代码块]' : block))
+  t = replaceFencedCodeBlocks(t, (block) => (block.length > 200 ? '[代码块]' : block))
   t = t.replace(/\s+/g, ' ').trim()
   return t
 }
@@ -1728,13 +1752,18 @@ export function summarizeRunLocally(run, rawConfig = {}) {
   const seen = new Set()
 
   const clean = (raw, max) => {
-    let t = stripMetadataNoise(raw).replace(/\s+/g, ' ').trim()
+    let t = stripMetadataNoise(raw)
     if (!t) return ''
-    if (t.includes('"attachmentId"') || t.includes('"mediaType"') || /^\{.*"type"\s*:/.test(t)) {
+    const compactCheck = t.replace(/\s+/g, ' ').trim()
+    if (
+      compactCheck.includes('"attachmentId"') ||
+      compactCheck.includes('"mediaType"') ||
+      /^\{.*"type"\s*:/.test(compactCheck)
+    ) {
       return '[图片 / 附件]'
     }
-    if (t.includes('```')) t = t.replace(/```[\s\S]*?```/g, '[代码]')
-    t = t.replace(/^[-•\s]+/, '')
+    t = replaceFencedCodeBlocks(t, () => '[代码]')
+    t = t.replace(/\s+/g, ' ').trim().replace(/^[-•\s]+/, '')
     return t.length > max ? `${t.slice(0, max)}…` : t
   }
 

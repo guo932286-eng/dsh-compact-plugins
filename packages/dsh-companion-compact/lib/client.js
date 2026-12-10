@@ -166,10 +166,11 @@
         const [recallQuery, setRecallQuery] = useState('')
         const [recallIncludeTools, setRecallIncludeTools] = useState(false)
 
-        // 日志状态
+        // 日志与自检状态
         const [showLogs, setShowLogs] = useState(false)
         const [logData, setLogData] = useState(null)
         const [confirmClearLog, setConfirmClearLog] = useState(false)
+        const [selfCheckData, setSelfCheckData] = useState(null)
 
         const alive = useRef(true)
         const workbenchRef = useRef(null)
@@ -454,6 +455,22 @@
             setNote('已清空调试日志')
           } catch (e) {
             if (alive.current) setErr(String(e?.message || e || '清空日志失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }
+
+        const runSelfCheckUi = async () => {
+          setBusy('self-check')
+          setErr('')
+          setNote('')
+          try {
+            const res = await http('GET', '/self-check')
+            if (!alive.current) return
+            setSelfCheckData(res)
+            setNote(res?.summary || (res?.ok ? '自检通过' : '自检完成，请查看异常项'))
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '运行自检失败'))
           } finally {
             if (alive.current) setBusy('')
           }
@@ -1414,15 +1431,17 @@
                 h('div', { className: 'dcc-row', key: 'presets' }, [
                   h('span', { className: 'dcc-sub', key: 'lb' }, '快捷档位：'),
                   [
-                    ['紧凑 40k / 6轮', 40000, 6],
-                    ['均衡 60k / 8轮', 60000, 8],
-                    ['宽松 90k / 12轮', 90000, 12],
-                  ].map(([label, tc, kr]) =>
+                    ['紧凑 40k / 6轮', 40000, 6, '紧凑触发：满 4 万字折叠，保留最近 6 轮'],
+                    ['均衡 60k / 8轮', 60000, 8, '均衡推荐：满 6 万字折叠，保留最近 8 轮'],
+                    ['宽松 90k / 12轮', 90000, 12, '长窗口记忆：满 9 万字折叠，保留最近 12 轮'],
+                    ['自检 2k / 2轮', 2000, 2, '仅用于快速测试自检压缩链路（2000 字即触发），正式使用请切回 40k~90k 档'],
+                  ].map(([label, tc, kr, tip]) =>
                     h(
                       'button',
                       {
                         key: label,
                         type: 'button',
+                        title: tip,
                         className:
                           'dcc-btn sm ' +
                           (cfg.thresholdChars === tc && cfg.keepRecentTurns === kr ? 'on' : ''),
@@ -1670,6 +1689,17 @@
                   h(
                     'button',
                     {
+                      key: 'sc',
+                      type: 'button',
+                      className: 'dcc-btn',
+                      disabled: Boolean(busy),
+                      onClick: runSelfCheckUi,
+                    },
+                    busy === 'self-check' ? '自检中…' : '一键自检'
+                  ),
+                  h(
+                    'button',
+                    {
                       key: 'lg',
                       type: 'button',
                       className: 'dcc-btn',
@@ -1682,6 +1712,33 @@
                     showLogs ? '收起调试日志' : '查看调试日志'
                   ),
                 ]),
+
+                selfCheckData
+                  ? h(
+                      'div',
+                      {
+                        key: 'sc-box',
+                        className: 'dcc-banner ' + (selfCheckData.ok ? 'good' : 'warn'),
+                        style: { display: 'flex', flexDirection: 'column', gap: '6px' },
+                      },
+                      [
+                        h('div', { className: 'dcc-between', key: 'sch' }, [
+                          h('strong', { key: 't' }, selfCheckData.summary || '自检结果'),
+                          h(
+                            'span',
+                            { className: 'dcc-sub', key: 'd' },
+                            (selfCheckData.durationMs ?? 0) + 'ms · 零 Token 消耗'
+                          ),
+                        ]),
+                        ...(Array.isArray(selfCheckData.checks) ? selfCheckData.checks : []).map((chk) =>
+                          h('div', { key: chk.id, style: { fontSize: '12px' } }, [
+                            h('strong', { key: 's' }, (chk.ok ? '✓ ' : '✗ ') + chk.label + '：'),
+                            chk.detail,
+                          ])
+                        ),
+                      ]
+                    )
+                  : null,
 
                 showLogs
                   ? h('div', { key: 'log-box', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '4px' } }, [

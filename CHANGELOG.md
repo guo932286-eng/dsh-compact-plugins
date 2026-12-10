@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-10（v1.0.4）
+
+### `dsh-companion-compact` v0.1.7 & `dsh-workfish-compact` v0.1.4
+- **修复 `clean()` / `sanitizeTranscriptText()` 围栏代码块误折叠正文正则（两版同步）**：新增按行边界匹配的 `replaceFencedCodeBlocks()` 并在折叠空白前执行，彻底避免正文复述/引用 `` `t.replace(/```[\s\S]*?```/g, '[代码]')` `` 时把正文与替换模板误匹配进 `[代码]`。
+- **工具鱼版：本地兜底规则三档完整分化（`work` / `hybrid` / `companion`）**：`summarizeRunLocally()` 不再只判断 `compactProfile !== 'companion'`；改为 `work` 档工程锚点置顶（更多文件/命令/报错配额 + 最多 2 句技术回复）、`hybrid` 档主人原话优先后附精简锚点 + 单句回复、`companion` 档去锚点并收紧回复长度。
+- **内置零 Token 一键自检（`self_check`）与「自检 2k / 2轮」快捷档位（两版同步）**：新增只读健康自检 `runSelfCheck()`，验证配置优先级、多帧 `.zstd` 解析、唤醒/桥过滤、代码块安全折叠、工具鱼三档分化与零失败防误报，同时接入工具 `action: "self_check"`、Web API `GET /self-check`、网页「一键自检」按钮及手机 `dsh-go` 原生面板；快捷档位新增「自检 2k / 2轮」方便快速验机。
+- **补全严格 `OUTPUT_SCHEMA` 字段与测试包自测（两版同步）**：`COMPANION_COMPACT_OUTPUT_SCHEMA` 与 `WORKFISH_COMPACT_OUTPUT_SCHEMA` 补齐 `warnings`、`summaryPriority` 与 `selfCheck`（严格 `additionalProperties: false` 且无 `anyOf`）；`package.json` `"files"` 新增 `"test"`，下载离线包解包后可直接运行 `npm test`。
+
 ## 2026-12-10（v1.0.3）
 
 ### `dsh-companion-compact` v0.1.6 & `dsh-workfish-compact` v0.1.3

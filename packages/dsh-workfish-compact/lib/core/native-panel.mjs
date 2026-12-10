@@ -11,11 +11,13 @@ import {
   saveConfig,
   unbindSessionInConfig,
 } from './config.mjs'
+import { runSelfCheck } from './self-check.mjs'
 
 const PRESETS = Object.freeze([
   { value: '50k_6', thresholdChars: 50000, keepRecentTurns: 6, zh: '50k / 6轮', en: '50k / 6t' },
   { value: '70k_8', thresholdChars: 70000, keepRecentTurns: 8, zh: '70k / 8轮', en: '70k / 8t' },
   { value: '100k_12', thresholdChars: 100000, keepRecentTurns: 12, zh: '100k / 12轮', en: '100k / 12t' },
+  { value: '2k_2', thresholdChars: 2000, keepRecentTurns: 2, zh: '自检 2k / 2轮', en: 'Test 2k / 2t' },
 ])
 
 function profileText(zh, profile) {
@@ -209,6 +211,11 @@ export function createNativePanel(ctx, options = {}) {
         label: L(zh, '切换模式', 'Mode'),
         action: 'cycle-mode',
         icon: 'settings',
+      },
+      {
+        label: L(zh, '自检', 'Self-check'),
+        action: 'self-check',
+        icon: 'check',
       },
     ]
 
@@ -420,6 +427,25 @@ export function createNativePanel(ctx, options = {}) {
         toast: clip(L(zh, `已切到 ${found.zh}`, `Preset: ${found.en}`), 40),
         refresh: true,
         patch: snap.data,
+      }
+    },
+
+    'self-check'(scope, event) {
+      const zh = isZh(event?.locale)
+      const res = runSelfCheck(ctx, options)
+      const snap = buildPanelSnapshot(ctx, scope, options, event?.locale)
+      return {
+        toast: clip(
+          res.ok
+            ? L(zh, `自检通过 ${res.passed}/${res.total}`, `Self-check OK ${res.passed}/${res.total}`)
+            : L(zh, `自检异常 ${res.passed}/${res.total}`, `Self-check fail ${res.passed}/${res.total}`),
+          40
+        ),
+        refresh: true,
+        patch: {
+          ...snap.data,
+          calloutText: res.summary,
+        },
       }
     },
   }

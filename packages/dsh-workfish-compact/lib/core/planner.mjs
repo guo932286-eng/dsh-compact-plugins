@@ -1281,13 +1281,37 @@ function formatTimePlus8(timeMs) {
   return `${yyyy}-${mm}-${dd} ${hh}:${mi}`
 }
 
+const MULTILINE_FENCED_CODE_RE =
+  /(^|\r?\n)([ \t]*```[^\r\n`]*\r?\n(?:[\s\S]*?\r?\n)?[ \t]*```)(?=[ \t]*(?:\r?\n|$))/g
+const SINGLELINE_FENCED_CODE_RE =
+  /(^|\r?\n)([ \t]*```[^\r\n`]+```)(?=[ \t]*(?:\r?\n|$))/g
+
+function replaceFencedCodeBlocks(raw, replacer) {
+  const input = String(raw ?? '')
+  if (!input.includes('```')) return input
+  let out = input.replace(MULTILINE_FENCED_CODE_RE, (_full, lead, block) => {
+    return `${lead}${replacer(block)}`
+  })
+  if (out.includes('```')) {
+    out = out.replace(SINGLELINE_FENCED_CODE_RE, (_full, lead, block) => {
+      return `${lead}${replacer(block)}`
+    })
+  }
+  return out
+}
+
 function sanitizeTranscriptText(raw, { preserveCodeHead = false } = {}) {
   let t = stripMetadataNoise(raw)
   if (!t) return ''
-  if (t.includes('"attachmentId"') || t.includes('"mediaType"') || /^\{.*"type"\s*:/.test(t)) {
+  const compactCheck = t.replace(/\s+/g, ' ').trim()
+  if (
+    compactCheck.includes('"attachmentId"') ||
+    compactCheck.includes('"mediaType"') ||
+    /^\{.*"type"\s*:/.test(compactCheck)
+  ) {
     return '[图片/附件]'
   }
-  t = t.replace(/```[\s\S]*?```/g, (block) => {
+  t = replaceFencedCodeBlocks(t, (block) => {
     const threshold = preserveCodeHead ? 300 : 200
     if (block.length <= threshold) return block
     if (!preserveCodeHead) return '[代码块]'
@@ -2238,6 +2262,14 @@ export function summarizeRunLocally(run, rawConfig = {}) {
   const config = normalizeConfig(rawConfig)
   const events = Array.isArray(run?.events) ? run.events : []
   const userLabel = config.userName || '用户'
+  const isWorkProfile = config.compactProfile === 'work'
+  const isCompanionProfile = config.compactProfile === 'companion'
+
+  const userMaxChars = isWorkProfile ? 180 : 220
+  const bridgedMaxChars = isWorkProfile ? 100 : 110
+  const replyPreMaxChars = isWorkProfile ? 170 : isCompanionProfile ? 85 : 105
+  const replyMaxChars = isWorkProfile ? 150 : isCompanionProfile ? 65 : 90
+  const replySentenceLimit = isWorkProfile ? 2 : 1
 
   const primaryUserLines = []
   const bridgedUserLines = []
@@ -2247,13 +2279,18 @@ export function summarizeRunLocally(run, rawConfig = {}) {
   const seen = new Set()
 
   const clean = (raw, max) => {
-    let t = stripMetadataNoise(raw).replace(/\s+/g, ' ').trim()
+    let t = stripMetadataNoise(raw)
     if (!t) return ''
-    if (t.includes('"attachmentId"') || t.includes('"mediaType"') || /^\{.*"type"\s*:/.test(t)) {
+    const compactCheck = t.replace(/\s+/g, ' ').trim()
+    if (
+      compactCheck.includes('"attachmentId"') ||
+      compactCheck.includes('"mediaType"') ||
+      /^\{.*"type"\s*:/.test(compactCheck)
+    ) {
       return '[图片 / 附件]'
     }
-    if (t.includes('```')) t = t.replace(/```[\s\S]*?```/g, '[代码]')
-    t = t.replace(/^[-•\s]+/, '')
+    t = replaceFencedCodeBlocks(t, () => '[代码]')
+    t = t.replace(/\s+/g, ' ').trim().replace(/^[-•\s]+/, '')
     return t.length > max ? `${t.slice(0, max)}…` : t
   }
 
@@ -2266,7 +2303,7 @@ export function summarizeRunLocally(run, rawConfig = {}) {
       if (isMachineNoiseUserEvent(event)) continue
       if (isWakeUserEvent(event, config.ignoreSourceKinds)) continue
       const bridged = isBridgedUserEvent(event)
-      const t = clean(extractEventText(event), bridged ? 110 : 220)
+      const t = clean(extractEventText(event), bridged ? bridgedMaxChars : userMaxChars)
       if (!t || seen.has(t)) continue
       seen.add(t)
       if (isTrivialUserUtterance(t)) {
@@ -2277,11 +2314,17 @@ export function summarizeRunLocally(run, rawConfig = {}) {
         primaryUserLines.push(`- ${userLabel}：${t}`)
       }
     } else if (event.type === 'assistant/message') {
-      const t = clean(extractAssistantText(event), 90)
+      const t = clean(extractAssistantText(event), replyPreMaxChars)
       if (!t || seen.has(t)) continue
       seen.add(t)
-      const first = t.split(/(?<=[。！？])/)[0] || t
-      secondaryLines.push(`- 回复：${first.length > 70 ? `${first.slice(0, 70)}…` : first}`)
+      const sentences = t
+        .split(/(?<=[。！？])/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const excerpt = sentences.slice(0, replySentenceLimit).join(' ') || t
+      secondaryLines.push(
+        `- 回复：${excerpt.length > replyMaxChars ? `${excerpt.slice(0, replyMaxChars)}…` : excerpt}`
+      )
     } else if (event.type === 'developer/message') {
       const t = clean(extractEventText(event), 80)
       if (!t || seen.has(t)) continue
@@ -2301,26 +2344,39 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     return true
   }
 
-  // 第一优先级：主人亲口说过的原话绝不被短口令、桥接转发或长回复挤掉
-  for (const line of primaryUserLines) {
-    if (!tryAppend(line)) break
-  }
-
-  // 第二优先级（工具鱼干活锚点）：保留改动文件、关键命令与报错证据（受 compactProfile 与 includeToolDigest 控制）
-  if (config.compactProfile !== 'companion' && config.includeToolDigest !== false) {
+  const appendWorkAnchors = () => {
+    if (isCompanionProfile || config.includeToolDigest === false) return
     const anchors = extractWorkAnchors(run)
+    const fileLimit = isWorkProfile ? 8 : 6
+    const commitLimit = isWorkProfile ? 4 : 3
+    const cmdLimit = isWorkProfile ? 4 : 2
+    const errLimit = isWorkProfile ? 3 : 2
     if (anchors.modifiedFiles.length > 0) {
-      tryAppend(`- [改动文件] ${anchors.modifiedFiles.slice(0, 6).join(', ')}`)
+      tryAppend(`- [改动文件] ${anchors.modifiedFiles.slice(0, fileLimit).join(', ')}`)
     }
     if (anchors.commits.length > 0) {
-      tryAppend(`- [提交] ${anchors.commits.slice(0, 4).join(', ')}`)
+      tryAppend(`- [提交] ${anchors.commits.slice(0, commitLimit).join(', ')}`)
     }
     if (anchors.commands.length > 0) {
-      tryAppend(`- [命令] ${anchors.commands.slice(0, 3).join('；')}`)
+      tryAppend(`- [命令] ${anchors.commands.slice(0, cmdLimit).join('；')}`)
     }
     if (anchors.errors.length > 0) {
-      tryAppend(`- [报错] ${anchors.errors.slice(0, 2).join(' | ')}`)
+      tryAppend(`- [报错] ${anchors.errors.slice(0, errLimit).join(' | ')}`)
     }
+  }
+
+  if (isWorkProfile) {
+    // work 档：干活工程锚点优先，确保改动/命令/报错不被长聊天挤掉
+    appendWorkAnchors()
+    for (const line of primaryUserLines) {
+      if (!tryAppend(line)) break
+    }
+  } else {
+    // hybrid / companion 档：主人亲口说过的原话优先；hybrid 在其后附加精简工程锚点
+    for (const line of primaryUserLines) {
+      if (!tryAppend(line)) break
+    }
+    appendWorkAnchors()
   }
 
   // 第三优先级：空间有余时附带简短回复/备忘；有主人直发发言时桥接消息降权排在回复之后

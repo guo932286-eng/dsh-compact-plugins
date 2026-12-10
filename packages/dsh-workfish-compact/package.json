@@ -1,6 +1,6 @@
 {
   "name": "dsh-workfish-compact",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "DSH 通用工具鱼（干活+陪伴双轨）长对话记忆压缩插件：支持工具输出精华提取、工程锚点自动抽取与折后补漏、按 seq/关键词只读回查原话、旧摘要二级合拢及网页完整工作台。",
   "license": "MIT",
   "author": "guo932286-eng",
@@ -22,6 +22,7 @@
   },
   "files": [
     "lib",
+    "test",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"

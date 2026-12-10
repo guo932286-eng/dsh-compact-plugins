@@ -19,6 +19,7 @@ import {
   unbindSessionInConfig,
 } from './core/config.mjs'
 import { inspectSessionSurface, recallRawEvents } from './core/planner.mjs'
+import { runSelfCheck } from './core/self-check.mjs'
 import { listSessions, makeSessionAlias } from './core/sessions.mjs'
 import { readSessionFileEvents, resolveSessionEvents, runCompactionForSession } from './index.js'
 
@@ -699,6 +700,13 @@ const ROUTES = [
         fs.writeFileSync(logPath, '', 'utf8')
       }
       return { cleared: true, logPath }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/self-check$/,
+    async run({ ctx, options }) {
+      return runSelfCheck(ctx, options)
     },
   },
 ]

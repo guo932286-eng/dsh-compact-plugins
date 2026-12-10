@@ -25,19 +25,19 @@
 
 ## 快速安装
 
-从下方任意镜像下载 `dsh-workfish-compact-0.1.3.tgz`：
+从下方任意镜像下载 `dsh-workfish-compact-0.1.4.tgz`：
 - **国内免梯子直链（Gitee 发行版）**：https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases
 - **GitHub Releases**：https://github.com/guo932286-eng/dsh-compact-plugins/releases
 
 下载后安装并重启 DSH 即可：
 
 ```sh
-dsh plugin --profile web add ./dsh-workfish-compact-0.1.3.tgz
+dsh plugin --profile web add ./dsh-workfish-compact-0.1.4.tgz
 ```
 
-- **网页端设置页**：进入 DSH 设置 →「**工具鱼记忆压缩**」，支持总开关、自动/仅手动模式切换、`hybrid / work / companion` 风格切换、会话检视与选区预览/压缩、一键回查原话、二级合拢参数与调试日志。
-- **手机端 `dsh-go` 原生面板**：在会话页或功能抽屉打开「工具鱼记忆压缩」面板，一键开关、切档位、切手动模式或绑定会话。
-- **对话工具**：`workfish_compact_config`（支持 `status / on / off / bind / unbind / bind_workdir / unbind_workdir / set / compact_now / recall`）。
+- **网页端设置页**：进入 DSH 设置 →「**工具鱼记忆压缩**」，支持总开关、自动/仅手动模式切换、`hybrid / work / companion` 风格切换、会话检视与选区预览/压缩、一键回查原话、一键零 Token 自检、二级合拢参数与调试日志。
+- **手机端 `dsh-go` 原生面板**：在会话页或功能抽屉打开「工具鱼记忆压缩」面板，一键开关、切档位（含「自检 2k / 2轮」）、一键自检、切手动模式或绑定会话。
+- **对话工具**：`workfish_compact_config`（支持 `status / on / off / bind / unbind / bind_workdir / unbind_workdir / set / compact_now / recall / self_check`）。
 
 > **共存提醒**：若已安装纯陪伴版 `dsh-companion-compact` 或 `billion-context` / `dsh-world`，请避免在同一条会话上同时启用两套自动压缩，可在网页端按会话绑定/排除各自负责的窗口。
 

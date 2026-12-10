@@ -63,6 +63,7 @@ import {
   hasActiveHostCompaction,
   readSessionFileEvents,
   runCompactionForSession,
+  runSelfCheck,
 } from '../lib/index.js'
 
 function createTempDir() {
@@ -1776,4 +1777,139 @@ test('14. 泛化 bridge-<uuid> 唤醒识别与 bridge: true 外部聊天桥降�
     { ...DEFAULT_CONFIG, useLlm: false, maxSummaryChars: 600 }
   )
   assert.match(pureBridged, /- 桥接：群友苍玄/)
+})
+
+test('15. v0.1.7 代码块安全折叠、严格 OUTPUT_SCHEMA、一键自检与 2k 自检档位', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+  saveConfig({ useLlm: false, summaryPrompt: '自定义规则测试', debug: false }, configPath)
+
+  // 1. 行首围栏才折叠，行内复述 `t.replace(/```[\s\S]*?```/g, '[代码]')` 绝不误伤
+  const fenceRun = {
+    startSeq: 1,
+    endSeq: 3,
+    events: [
+      {
+        seq: 1,
+        type: 'user/message',
+        data: {
+          content: [
+            {
+              type: 'text',
+              text: "我在看 clean() 里的正则 `t.replace(/```[\\s\\S]*?```/g, '[代码]')`，后面再附一段真代码块：\n```js\nconst hidden = 'secret-code-line'\n```\n\n再来一个单行块：\n```bash echo single_fence_hidden```",
+            },
+          ],
+          source: { kind: 'user' },
+        },
+      },
+      {
+        seq: 2,
+        type: 'assistant/message',
+        content: '收到，已经按行边界拆开匹配。',
+      },
+    ],
+  }
+  const localText = summarizeRunLocally(fenceRun, { useLlm: false, maxSummaryChars: 600 })
+  assert.ok(localText.includes("t.replace(/```[\\s\\S]*?```/g, '[代码]')"), '行内复述反引号正应原样保留')
+  assert.equal(localText.includes("[代码]'))"), false, '绝不应把正文截断拼出 [代码]))')
+  assert.equal(localText.includes('secret-code-line'), false, '多行真代码块应被折叠')
+  assert.equal(localText.includes('single_fence_hidden'), false, '独立单行真代码块应被折叠')
+  assert.ok(localText.includes('[代码]'))
+
+  const longCode = 'x'.repeat(240)
+  const transcript = formatRunForLlm(
+    {
+      startSeq: 1,
+      endSeq: 2,
+      events: [
+        {
+          seq: 1,
+          type: 'user/message',
+          data: {
+            content: [
+              {
+                type: 'text',
+                text: `不要误伤 \`t.replace(/\`\`\`[\\s\\S]*?\`\`\`/g, '[代码]')\`\n\`\`\`js\n${longCode}\n\`\`\``,
+              },
+            ],
+            source: { kind: 'user' },
+          },
+        },
+      ],
+    },
+    4000,
+    DEFAULT_CONFIG
+  )
+  assert.ok(transcript.includes("t.replace(/```[\\s\\S]*?```/g, '[代码]')"))
+  assert.ok(transcript.includes('[代码块]'))
+  assert.equal(transcript.includes(longCode), false)
+
+  // 2. 严格 OUTPUT_SCHEMA 无禁忌字段，且全覆盖 status / set / self_check 返回键
+  const schemaJson = JSON.stringify(COMPANION_COMPACT_OUTPUT_SCHEMA)
+  for (const forbidden of ['anyOf', 'oneOf', 'allOf']) {
+    assert.equal(schemaJson.includes(`"${forbidden}"`), false)
+  }
+  const assertMatchesStrictSchema = (val, schema, pathLabel = 'root') => {
+    if (!schema || typeof val !== 'object' || val === null) return
+    if (schema.type === 'array' && Array.isArray(val) && schema.items) {
+      val.forEach((item, idx) => assertMatchesStrictSchema(item, schema.items, `${pathLabel}[${idx}]`))
+      return
+    }
+    if (schema.type === 'object' && schema.additionalProperties === false) {
+      const props = schema.properties || {}
+      for (const k of Object.keys(val)) {
+        assert.ok(Object.hasOwn(props, k), `${pathLabel}.${k} 未在 OUTPUT_SCHEMA 中声明`)
+        assertMatchesStrictSchema(val[k], props[k], `${pathLabel}.${k}`)
+      }
+    }
+  }
+
+  const fakeCtx = {
+    get(key) {
+      if (key === 'connection') return { requestRejection: () => 0 }
+      if (key === 'dshHomePath') return () => dshHome
+      return null
+    },
+  }
+  const tool = createConfigToolDefinition({ ctx: fakeCtx, configPath, dshHome })
+  const statusOut = await tool.execute({ action: 'status' }, {})
+  const setOut = await tool.execute({ action: 'set', useLlm: false, summaryPrompt: '测试提示词' }, {})
+  const selfCheckOut = await tool.execute({ action: 'self_check' }, {})
+
+  assertMatchesStrictSchema(statusOut, COMPANION_COMPACT_OUTPUT_SCHEMA, 'status')
+  assertMatchesStrictSchema(setOut, COMPANION_COMPACT_OUTPUT_SCHEMA, 'set')
+  assertMatchesStrictSchema(selfCheckOut, COMPANION_COMPACT_OUTPUT_SCHEMA, 'self_check')
+  assert.equal(selfCheckOut.ok, true)
+  assert.equal(selfCheckOut.selfCheck.ok, true)
+  assert.equal(selfCheckOut.selfCheck.passed, selfCheckOut.selfCheck.total)
+
+  // 3. runSelfCheck 直接调用 + Web API GET /self-check + 原生面板 2k_2 / self-check
+  const directCheck = runSelfCheck(fakeCtx, { configPath, dshHome })
+  assert.equal(directCheck.ok, true)
+  assert.equal(directCheck.effectiveMode, 'local')
+
+  const handler = createHandler(fakeCtx, { configPath, dshHome })
+  const webCheck = await mockHttpCall(handler, 'GET', '/companion-compact/api/self-check')
+  assert.equal(webCheck.status, 200)
+  assert.equal(webCheck.json.data.ok, true)
+  assert.equal(webCheck.json.data.passed, webCheck.json.data.total)
+
+  const panel = createNativePanel(fakeCtx, { configPath, dshHome })
+  const preset2k = panel.actions.preset(
+    { sessionId: 'custom-companion' },
+    { locale: 'zh-CN', value: '2k_2' }
+  )
+  assert.equal(loadConfig(configPath).thresholdChars, 2000)
+  assert.equal(loadConfig(configPath).keepRecentTurns, 2)
+  assert.match(preset2k.toast, /2k/)
+
+  const panelCheck = panel.actions['self-check'](
+    { sessionId: 'custom-companion' },
+    { locale: 'zh-CN' }
+  )
+  assert.match(panelCheck.toast, /自检通过/)
+  assert.match(panelCheck.patch.calloutText, /自检通过/)
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
 })

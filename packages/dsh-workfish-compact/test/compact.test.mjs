@@ -40,6 +40,7 @@ import {
   WORKFISH_COMPACT_OUTPUT_SCHEMA,
   createConfigToolDefinition,
   runCompactionForSession,
+  runSelfCheck,
 } from '../lib/index.js'
 
 function createTempDir() {
@@ -764,4 +765,178 @@ test('5. 工具鱼版：不把源码当报错、脱敏用户目录与内部陪�
   assert.equal(localBridged.includes('桥唤醒噪音'), false)
   assert.match(localBridged, /- 用户：今天先把工具鱼/)
   assert.ok(localBridged.indexOf('- 回复：') < localBridged.indexOf('- 桥接：'))
+})
+
+test('6. v0.1.4 本地三档分化（work/hybrid/companion）、代码块安全折叠、严格 OUTPUT_SCHEMA 与一键自检', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'workfish-compact', 'config.json')
+  saveConfig({ useLlm: false, summaryPrompt: '自定义规则测试', debug: false }, configPath)
+
+  // 1. 同一段 run 下 work / hybrid / companion 三档在本地模式下输出明显分化，且行内反引号正则不被误伤
+  const workAndChatRun = {
+    startSeq: 1,
+    endSeq: 6,
+    events: [
+      {
+        seq: 1,
+        type: 'user/message',
+        data: {
+          content: [
+            {
+              type: 'text',
+              text: "排查 `t.replace(/```[\\s\\S]*?```/g, '[代码]')` 别误伤正文，然后把三档策略也拆分清楚\n```js\nconst innerFence = 'should_fold'\n```",
+            },
+          ],
+          source: { kind: 'user' },
+        },
+      },
+      {
+        seq: 2,
+        type: 'assistant/message',
+        data: {
+          content: [
+            {
+              type: 'tool_use',
+              id: 'call_wf_1',
+              name: 'edit_file',
+              input: { Path: '/tmp/demo/src/planner.mjs' },
+            },
+          ],
+        },
+      },
+      {
+        seq: 3,
+        type: 'tool/result',
+        data: {
+          toolCallId: 'call_wf_1',
+          content: [{ type: 'text', text: 'Applied 1 edit to /tmp/demo/src/planner.mjs' }],
+        },
+      },
+      {
+        seq: 4,
+        type: 'assistant/message',
+        data: {
+          content: [
+            {
+              type: 'text',
+              text: '我已经改成了按行围栏匹配，正文里复述的正则不会被误折叠。同时把 work、hybrid、companion 的锚点顺位和回复配额拉开了差距，避免三档输出完全相同。',
+            },
+          ],
+        },
+      },
+    ],
+  }
+
+  const workOut = summarizeRunLocally(workAndChatRun, {
+    useLlm: false,
+    compactProfile: 'work',
+    includeToolDigest: true,
+    maxSummaryChars: 900,
+  })
+  const hybridOut = summarizeRunLocally(workAndChatRun, {
+    useLlm: false,
+    compactProfile: 'hybrid',
+    includeToolDigest: true,
+    maxSummaryChars: 900,
+  })
+  const companionOut = summarizeRunLocally(workAndChatRun, {
+    useLlm: false,
+    compactProfile: 'companion',
+    includeToolDigest: true,
+    maxSummaryChars: 900,
+  })
+
+  assert.notEqual(workOut, hybridOut)
+  assert.notEqual(hybridOut, companionOut)
+  assert.notEqual(workOut, companionOut)
+  assert.ok(workOut.indexOf('- [改动文件]') >= 0 && workOut.indexOf('- [改动文件]') < workOut.indexOf('- 用户：'))
+  assert.ok(hybridOut.indexOf('- 用户：') >= 0 && hybridOut.indexOf('- 用户：') < hybridOut.indexOf('- [改动文件]'))
+  assert.equal(companionOut.includes('- [改动文件]'), false)
+  assert.ok(workOut.includes('同时把 work'), 'work 档应保留最多 2 句技术回复')
+  assert.equal(hybridOut.includes('同时把 work'), false, 'hybrid 档只取第 1 句回复')
+  assert.ok(hybridOut.includes("t.replace(/```[\\s\\S]*?```/g, '[代码]')"))
+  assert.equal(hybridOut.includes('should_fold'), false)
+
+  // 2. 严格 OUTPUT_SCHEMA 无禁忌字段，且覆盖 status / set / self_check 返回键
+  const schemaJson = JSON.stringify(WORKFISH_COMPACT_OUTPUT_SCHEMA)
+  for (const forbidden of ['anyOf', 'oneOf', 'allOf']) {
+    assert.equal(schemaJson.includes(`"${forbidden}"`), false)
+  }
+  const assertMatchesStrictSchema = (val, schema, pathLabel = 'root') => {
+    if (!schema || typeof val !== 'object' || val === null) return
+    if (schema.type === 'array' && Array.isArray(val) && schema.items) {
+      val.forEach((item, idx) => assertMatchesStrictSchema(item, schema.items, `${pathLabel}[${idx}]`))
+      return
+    }
+    if (schema.type === 'object' && schema.additionalProperties === false) {
+      const props = schema.properties || {}
+      for (const k of Object.keys(val)) {
+        assert.ok(Object.hasOwn(props, k), `${pathLabel}.${k} 未在 OUTPUT_SCHEMA 中声明`)
+        assertMatchesStrictSchema(val[k], props[k], `${pathLabel}.${k}`)
+      }
+    }
+  }
+
+  const fakeCtx = {
+    get(key) {
+      if (key === 'connection') return { requestRejection: () => 0 }
+      if (key === 'dshHomePath') return () => dshHome
+      return null
+    },
+  }
+  const tool = createConfigToolDefinition({ ctx: fakeCtx, configPath, dshHome })
+  const statusOut = await tool.execute({ action: 'status' }, {})
+  const setOut = await tool.execute({ action: 'set', useLlm: false, summaryPrompt: '测试提示词' }, {})
+  const selfCheckOut = await tool.execute({ action: 'self_check' }, {})
+
+  assertMatchesStrictSchema(statusOut, WORKFISH_COMPACT_OUTPUT_SCHEMA, 'status')
+  assertMatchesStrictSchema(setOut, WORKFISH_COMPACT_OUTPUT_SCHEMA, 'set')
+  assertMatchesStrictSchema(selfCheckOut, WORKFISH_COMPACT_OUTPUT_SCHEMA, 'self_check')
+  assert.equal(selfCheckOut.ok, true)
+  assert.equal(selfCheckOut.selfCheck.ok, true)
+  assert.equal(selfCheckOut.selfCheck.passed, 6)
+
+  // 3. runSelfCheck + Web API GET /self-check + 原生面板 2k_2 / self-check
+  const directCheck = runSelfCheck(fakeCtx, { configPath, dshHome })
+  assert.equal(directCheck.ok, true)
+  assert.equal(directCheck.total, 6)
+
+  const handler = createHandler(fakeCtx, { configPath, dshHome })
+  const req = new EventEmitter()
+  req.method = 'GET'
+  req.url = '/workfish-compact/api/self-check'
+  req.headers = { host: '127.0.0.1' }
+  let statusCode = 0
+  let rawBody = ''
+  const res = {
+    writableEnded: false,
+    writeHead(code) {
+      statusCode = code
+    },
+    end(chunk) {
+      rawBody += String(chunk || '')
+      this.writableEnded = true
+    },
+  }
+  const p = handler(req, res)
+  req.emit('end')
+  await p
+  const parsed = JSON.parse(rawBody || '{}')
+  assert.equal(statusCode, 200)
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.data.ok, true)
+  assert.equal(parsed.data.passed, 6)
+
+  const panel = createNativePanel(fakeCtx, { configPath, dshHome })
+  const preset2k = panel.actions.preset({ sessionId: 'wf-1' }, { locale: 'zh-CN', value: '2k_2' })
+  assert.equal(loadConfig(configPath).thresholdChars, 2000)
+  assert.equal(loadConfig(configPath).keepRecentTurns, 2)
+  assert.match(preset2k.toast, /2k/)
+
+  const panelCheck = panel.actions['self-check']({ sessionId: 'wf-1' }, { locale: 'zh-CN' })
+  assert.match(panelCheck.toast, /自检通过/)
+  assert.match(panelCheck.patch.calloutText, /6\/6 项自检通过/)
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
 })

@@ -59,7 +59,7 @@
 下载后执行：
 
 ```sh
-dsh plugin --profile web add ./dsh-companion-compact-0.1.6.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.1.7.tgz
 ```
 
 ### 方式二：从本地目录链接安装
@@ -87,7 +87,7 @@ dsh plugin --profile web add dsh-companion-compact
 2. **手机 `dsh-go` 原生面板**：在对话详情页「插件」或「全部功能」里打开「**短期记忆压缩**」
    - 支持直接开关总控与「切为仅手动 / 开启自动触发」、绑定/排除当前会话与切换常用档位。
 3. **对话工具 `companion_compact_config`**：在聊天里让助手操作**当前对话会话**
-   - 支持 `action`: `status` / `on` / `off` / `bind` / `unbind` / `bind_workdir` / `unbind_workdir` / `set` / `compact_now`。
+   - 支持 `action`: `status` / `on` / `off` / `bind` / `unbind` / `bind_workdir` / `unbind_workdir` / `set` / `compact_now` / `recall` / `self_check`；网页设置页与手机面板均支持「自检 2k / 2轮」快捷档位与「一键自检」（零 Token 只读验机）。
    - **安全边界**：`compact_now`、`bind`、`unbind` 与 `bind_workdir` / `unbind_workdir` 严格锁定仅允许操作**当前对话会话及其所属工作区**，拒绝跨会话触发，并严格遵守 `excludeSessionIds` 与全局 `enabled` 总开关；跨会话统一管理请使用受鉴权保护的网页工作台。
    - *提示*：如果使用 `@ssamurias/dsh-fish` 且开启了 `tools.restrict: true`，需在 `tools.allow` 中放行 `companion_compact_config` 才能通过对话调用该工具（不放行也不影响自动压缩本身及网页/手机面板操作）。
 
