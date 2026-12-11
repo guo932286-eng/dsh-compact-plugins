@@ -384,6 +384,9 @@ export function positionalSeqRange(event) {
     }
   } else if (isOwnTombstone(event)) {
     return parseSummaryHeaderRange(extractEventText(event), event.seq, event.seq)
+  } else if (isDropCarrier(event)) {
+    const origin = DROP_CARRIER_ORIGINS.get(event)
+    if (origin) return [...origin.range]
   }
   if (
     event?.surfaceOp?.op === 'replace' &&
@@ -598,6 +601,8 @@ export function isRollupTombstone(event) {
 export function isAnyTombstone(event) {
   if (isOwnTombstone(event)) return true
   if (!event || event.type !== 'user/message') return false
+  // 并入了清理段的真人原话仍是普通用户消息，不是墓碑
+  if (isDropCarrier(event)) return false
   return event.surfaceOp?.op === 'replace' || sourceOf(event)?.kind === 'compact-checkpoint'
 }
 
@@ -912,6 +917,7 @@ export function trimBalancedRunEvents(events = []) {
 }
 
 export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
+  indexDropCarrierOrigins(events)
   const config = normalizeConfig(rawConfig)
 
   if (!config.enabled && !planOptions?.ignoreDisabled) {
@@ -1117,20 +1123,13 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
   }
 
   let cutoffSurfaceIdx = activeSurface.length
-  if (config.keepRecentTurns > 0) {
-    const foundIdx = activeSurface.findIndex(
-      (e) => !isAnyTombstone(e) && e.surfaceOp?.op !== 'replace' && e.seq >= cutoffSeq
-    )
-    if (foundIdx !== -1) {
-      cutoffSurfaceIdx = foundIdx
-    }
-  } else {
-    const foundIdx = activeSurface.findIndex(
-      (e) => !isAnyTombstone(e) && e.surfaceOp?.op !== 'replace' && e.seq >= cutoffSeq
-    )
-    if (foundIdx !== -1) {
-      cutoffSurfaceIdx = foundIdx
-    }
+  const isCutoffAnchor = (e) =>
+    !isAnyTombstone(e) &&
+    (e.surfaceOp?.op !== 'replace' || isDropCarrier(e)) &&
+    positionalSeqRange(e)[0] >= cutoffSeq
+  const foundIdx = activeSurface.findIndex(isCutoffAnchor)
+  if (foundIdx !== -1) {
+    cutoffSurfaceIdx = foundIdx
   }
 
   const hasStructuredToolCalls = sorted.some((e) => toolCallCount(e) > 0)
@@ -1168,6 +1167,9 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
     const endSeq = runEvents[runEvents.length - 1].seq
     const surfaceNodes = runEvents.map((e) => e.seq)
     const sourceEventSeqs = [...surfaceNodes].sort((a, b) => a - b)
+    const runRanges = runEvents.map((ev) => positionalSeqRange(ev))
+    const displayStartSeq = Math.min(...runRanges.map((r) => r[0]))
+    const displayEndSeq = Math.max(...runRanges.map((r) => r[1]))
     const rawChars = runEvents.reduce((sum, e) => sum + getEventCharLength(e), 0)
     const isNoiseOnly = runEvents.every(
       (e) => isMachineNoiseUserEvent(e) || isWakeUserEvent(e, config.ignoreSourceKinds)
@@ -1183,6 +1185,9 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
         kind: 'summarize',
         startSeq,
         endSeq,
+        ...(displayStartSeq !== startSeq || displayEndSeq !== endSeq
+          ? { displayStartSeq, displayEndSeq }
+          : {}),
         surfaceStartIdx,
         surfaceEndIdx,
         surfaceNodes,
@@ -1559,7 +1564,7 @@ export function formatRunForLlm(run, maxInputChars = 12000, rawConfig = {}) {
       continue
     }
 
-    const timeTag = formatTimePlus8(event.time)
+    const timeTag = formatTimePlus8(eventTimeOf(event))
     const prefix = timeTag ? `[${timeTag}] ` : ''
 
     if (event.type === 'user/message') {
@@ -1828,7 +1833,7 @@ export function recallRawEvents(events = [], options = {}) {
     const hits = []
     for (const ev of sorted) {
       if (!isSurfaceEvent(ev)) continue
-      if (isAnyTombstone(ev)) continue
+      if (isAnyTombstone(ev) || isDropCarrier(ev)) continue
       if (ev.type === 'system/message') continue
       if (ev.type === 'user/message') {
         if (isMachineNoiseUserEvent(ev) || isWakeUserEvent(ev, config.ignoreSourceKinds)) continue
@@ -1893,7 +1898,7 @@ export function recallRawEvents(events = [], options = {}) {
   for (const ev of sorted) {
     if (ev.seq < lo || ev.seq > hi) continue
     if (!isSurfaceEvent(ev)) continue
-    if (isAnyTombstone(ev)) continue
+    if (isAnyTombstone(ev) || isDropCarrier(ev)) continue
     if (ev.type === 'system/message') continue
 
     const timeTag = formatTimePlus8(ev.time)
@@ -2402,9 +2407,10 @@ export function describeCandidateRun(run, rawConfig = {}) {
 
   for (const ev of events) {
     if (!ev) continue
-    if (typeof ev.time === 'number' && Number.isFinite(ev.time) && ev.time > 0) {
-      if (ev.time < minTime) minTime = ev.time
-      if (ev.time > maxTime) maxTime = ev.time
+    const evTime = eventTimeOf(ev)
+    if (typeof evTime === 'number' && Number.isFinite(evTime) && evTime > 0) {
+      if (evTime < minTime) minTime = evTime
+      if (evTime > maxTime) maxTime = evTime
     }
     if (ev.type === 'tool/result' || ev.type === 'tool/call') {
       toolCount += 1
@@ -2461,6 +2467,7 @@ export function describeCandidateRun(run, rawConfig = {}) {
  * 盘点会话当前活跃 surface 状态、已有摘要墓碑及全部可选压缩片段。
  */
 export function inspectSessionSurface(events = [], rawConfig = {}, inspectOptions = {}) {
+  indexDropCarrierOrigins(events)
   const baseConfig = normalizeConfig(rawConfig)
   const effectiveConfig = Number.isFinite(inspectOptions?.keepRecentTurns)
     ? normalizeConfig({
@@ -2630,7 +2637,11 @@ export function computeProtectedSurfaceIndices(activeSurface = [], openTurnStart
       protectedMap.set(idx, 'latest_agent_instructions')
     } else if (isSkillCatalogEvent(ev) && idx === latestSkillCatalogIdx) {
       protectedMap.set(idx, 'latest_skill_catalog')
-    } else if (openTurnStartSeq !== null && typeof ev.seq === 'number' && ev.seq >= openTurnStartSeq) {
+    } else if (
+      openTurnStartSeq !== null &&
+      typeof ev.seq === 'number' &&
+      positionalSeqRange(ev)[0] >= openTurnStartSeq
+    ) {
       protectedMap.set(idx, 'open_turn')
     }
   }
@@ -2867,6 +2878,7 @@ function findTurnSpanForSeq(turnSpans = [], seq) {
  * 盘点活跃 surface 尾部各轮次的文本/思考链长度、工具配对组、保护状态与循环风险标签。
  */
 export function inspectTailSurface(events = [], rawConfig = {}, tailOptions = {}) {
+  indexDropCarrierOrigins(events)
   const baseConfig = normalizeConfig(rawConfig)
   const effectiveConfig = Number.isFinite(tailOptions?.keepRecentTurns)
     ? normalizeConfig({
@@ -2950,10 +2962,13 @@ export function inspectTailSurface(events = [], rawConfig = {}, tailOptions = {}
     let turnInProtectedTail = false
     let minSeq = Infinity
     let maxSeq = -Infinity
+    let minPosSeq = Infinity
 
     const nodes = bucket.entries.map(({ idx, ev }) => {
       if (ev.seq < minSeq) minSeq = ev.seq
       if (ev.seq > maxSeq) maxSeq = ev.seq
+      const posStart = positionalSeqRange(ev)[0]
+      if (posStart < minPosSeq) minPosSeq = posStart
 
       const isDrop = isDropTombstone(ev)
       const isTomb = isAnyTombstone(ev)
@@ -2980,8 +2995,8 @@ export function inspectTailSurface(events = [], rawConfig = {}, tailOptions = {}
         Boolean(ev?.data?.isError || messageRecordOf(ev)?.isError || ev?.data?.error)
       const inProtectedTail =
         !isTomb &&
-        ev.surfaceOp?.op !== 'replace' &&
-        (Number.isFinite(cutoffSeq) ? ev.seq >= cutoffSeq : true)
+        (ev.surfaceOp?.op !== 'replace' || isDropCarrier(ev)) &&
+        (Number.isFinite(cutoffSeq) ? posStart >= cutoffSeq : true)
       if (inProtectedTail) turnInProtectedTail = true
 
       totalTextChars += textChars
@@ -3088,7 +3103,7 @@ export function inspectTailSurface(events = [], rawConfig = {}, tailOptions = {}
         seq: ev.seq,
         type: ev.type,
         roleLabel,
-        time: formatTimePlus8(ev.time),
+        time: formatTimePlus8(eventTimeOf(ev)),
         textChars,
         reasoningChars,
         toolCallCount: calls,
@@ -3107,7 +3122,7 @@ export function inspectTailSurface(events = [], rawConfig = {}, tailOptions = {}
       }
     })
 
-    if (!turnInProtectedTail && Number.isFinite(cutoffSeq) && minSeq >= cutoffSeq) {
+    if (!turnInProtectedTail && Number.isFinite(cutoffSeq) && minPosSeq >= cutoffSeq) {
       turnInProtectedTail = true
     }
 
@@ -3198,17 +3213,298 @@ export function buildDropTombstoneEvent(seg) {
       ...(Number.isFinite(seg?.reasoningChars) && seg.reasoningChars > 0
         ? { reasoningChars: seg.reasoningChars }
         : {}),
-      prunedCount: Array.isArray(seg?.surfaceNodes) ? seg.surfaceNodes.length : events.length || 1,
+      prunedCount:
+        Number.isFinite(seg?.prunedCount) && seg.prunedCount > 0
+          ? seg.prunedCount
+          : Array.isArray(seg?.surfaceNodes)
+            ? seg.surfaceNodes.length
+            : events.length || 1,
       displayStartSeq,
       displayEndSeq,
     },
   }
 }
 
+// ---------------------------------------------------------------------------
+// 0 Token 清理（drop）落盘策略
+//
+// DSH v4 会话格式下，轮次外唯一合法的 surface 替换类型是 user/message；而 DSH
+// deriveEventMessage 对 user/message 不判空，空占位会让模型每次请求多带一条空 user 消息。
+// 因此 drop 优先「并入相邻的真人用户消息」（前一条优先）：把清理段连同紧挨着的那条用户消息一起替换成
+// 它的原样副本（source / content 逐字沿用，只换新 id），模型侧零额外消息、来源账本不变；
+// 没有可并入的邻居时才退回空占位，并与紧挨着的旧空占位合并成一次替换，避免空壳累积。
+// ---------------------------------------------------------------------------
+
+/** 只有真人原话（source.kind === 'user'）才允许作为并入载体。 */
+export const DROP_CARRIER_SOURCE_KINDS = Object.freeze(new Set(['user']))
+
+/**
+ * 判定事件是否为「并入了 0 Token 清理段」的真人用户消息载体：
+ * user/message + replace + 真人 source + 非空内容。任何墓碑生产者都不会产出这种形态。
+ */
+export function isDropCarrier(event) {
+  if (!event || event.type !== 'user/message') return false
+  if (event.surfaceOp?.op !== 'replace') return false
+  if (!DROP_CARRIER_SOURCE_KINDS.has(sourceOf(event)?.kind)) return false
+  const c = contentOf(event)
+  return Array.isArray(c) && c.length > 0
+}
+
+// 载体 → 原消息（位置 / 时间）的索引：载体是新追加的事件，seq 与 time 都是清理那一刻的；
+// 工作台分轮、摘要时间戳等需要沿用被并入原话的位置与时间。按对象身份缓存，事件重新加载后自动重建。
+const DROP_CARRIER_ORIGINS = new WeakMap()
+
+function sameJsonValue(a, b) {
+  try {
+    return JSON.stringify(a) === JSON.stringify(b)
+  } catch {
+    return false
+  }
+}
+
+export function indexDropCarrierOrigins(events = []) {
+  if (!Array.isArray(events) || events.length === 0) return
+  const carriers = events
+    .filter((e) => e && typeof e.seq === 'number' && isDropCarrier(e) && !DROP_CARRIER_ORIGINS.has(e))
+    .sort((a, b) => a.seq - b.seq)
+  if (carriers.length === 0) return
+  const bySeq = new Map()
+  for (const e of events) {
+    if (e && typeof e.seq === 'number') bySeq.set(e.seq, e)
+  }
+  for (const ev of carriers) {
+    const content = contentOf(ev)
+    const source = sourceOf(ev)
+    let origin = null
+    for (const s of Array.isArray(ev.sourceEventSeqs) ? ev.sourceEventSeqs : []) {
+      const cand = bySeq.get(s)
+      if (!cand || cand === ev || cand.type !== 'user/message') continue
+      if (sameJsonValue(contentOf(cand), content) && sameJsonValue(sourceOf(cand), source)) {
+        origin = cand
+        break
+      }
+    }
+    if (!origin) continue
+    const inherited = DROP_CARRIER_ORIGINS.get(origin)
+    DROP_CARRIER_ORIGINS.set(
+      ev,
+      inherited
+        ? { range: [...inherited.range], time: inherited.time }
+        : { range: [origin.seq, origin.seq], time: origin.time }
+    )
+  }
+}
+
+/** 事件的「原始时间」：载体沿用被并入原话的时间，其余事件即自身 time。 */
+export function eventTimeOf(event) {
+  if (event && typeof event === 'object') {
+    const origin = DROP_CARRIER_ORIGINS.get(event)
+    if (origin && Number.isFinite(origin.time)) return origin.time
+  }
+  return event?.time
+}
+
+function isMergeableEmptyDrop(event) {
+  if (!event || event.type !== 'user/message') return false
+  if (!isDropTombstone(event)) return false
+  const c = contentOf(event)
+  return Array.isArray(c) && c.length === 0
+}
+
+function isAbsorbableUserNeighbor(event) {
+  if (!event || event.type !== 'user/message') return false
+  if (isProtectedEvent(event) || isAnyTombstone(event) || isMachineNoiseUserEvent(event)) return false
+  if (event.surfaceOp?.op === 'replace' && !isDropCarrier(event)) return false
+  const rec = messageRecordOf(event)
+  if (!rec || typeof rec !== 'object') return false
+  if (rec.role !== undefined && rec.role !== 'user') return false
+  if (!DROP_CARRIER_SOURCE_KINDS.has(rec.source?.kind)) return false
+  if (!Array.isArray(rec.content) || rec.content.length === 0) return false
+  return true
+}
+
+function cloneJsonValue(value) {
+  try {
+    return JSON.parse(JSON.stringify(value))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 基于实时 surface 规划一次 drop 的实际写入方式。
+ * - mode 'absorb'：并入紧挨着的真人用户消息（优先前一条，其次后一条）；
+ * - mode 'empty'：退回空占位（已吞并紧挨着的旧空占位）。
+ * 「紧挨着」按 surface 下标严格相邻判断，区间内每个节点都属于本次删除集合或被合并的旧空占位。
+ */
+export function planDropWrite(events = [], seg = null, options = {}) {
+  if (!seg) return null
+  indexDropCarrierOrigins(events)
+  const active = getActiveSurfaceEvents(Array.isArray(events) ? events : [])
+  const seqs = active.map((e) => e.seq)
+  const s0 = seqs.indexOf(seg.startSeq)
+  const s1 = seqs.indexOf(seg.endSeq)
+  if (s0 === -1 || s1 === -1 || s0 > s1) return null
+  if (Array.isArray(seg.surfaceNodes) && seg.surfaceNodes.length > 0) {
+    const slice = seqs.slice(s0, s1 + 1)
+    if (
+      slice.length !== seg.surfaceNodes.length ||
+      slice.some((seq, idx) => seq !== seg.surfaceNodes[idx])
+    ) {
+      return null
+    }
+  }
+  const forbidden =
+    options?.forbiddenNeighborSeqs instanceof Set
+      ? options.forbiddenNeighborSeqs
+      : Array.isArray(options?.forbiddenNeighborSeqs)
+        ? new Set(options.forbiddenNeighborSeqs)
+        : null
+  const claimed =
+    options?.claimedSeqs instanceof Set
+      ? options.claimedSeqs
+      : Array.isArray(options?.claimedSeqs)
+        ? new Set(options.claimedSeqs)
+        : null
+
+  let lo = s0
+  let hi = s1
+  while (
+    lo - 1 >= 0 &&
+    isMergeableEmptyDrop(active[lo - 1]) &&
+    (!claimed || !claimed.has(active[lo - 1].seq))
+  ) {
+    lo -= 1
+  }
+  while (
+    hi + 1 < active.length &&
+    isMergeableEmptyDrop(active[hi + 1]) &&
+    (!claimed || !claimed.has(active[hi + 1].seq))
+  ) {
+    hi += 1
+  }
+
+  const mergedDrops = [...active.slice(lo, s0), ...active.slice(s1 + 1, hi + 1)]
+  let prunedCount = Array.isArray(seg.surfaceNodes) ? seg.surfaceNodes.length : Number(seg.nodeCount || 0)
+  let rawChars = Number(seg.rawChars || 0)
+  let reasoningChars = Number(seg.reasoningChars || 0)
+  let displayStartSeq = Number.isFinite(seg.displayStartSeq) ? seg.displayStartSeq : seg.startSeq
+  let displayEndSeq = Number.isFinite(seg.displayEndSeq) ? seg.displayEndSeq : seg.endSeq
+  for (const ev of mergedDrops) {
+    const src = sourceOf(ev) || {}
+    prunedCount += Number.isFinite(src.prunedCount) && src.prunedCount > 0 ? src.prunedCount : 1
+    rawChars += Number.isFinite(src.rawChars) ? src.rawChars : 0
+    reasoningChars += Number.isFinite(src.reasoningChars) ? src.reasoningChars : 0
+    const r = positionalSeqRange(ev)
+    displayStartSeq = Math.min(displayStartSeq, r[0])
+    displayEndSeq = Math.max(displayEndSeq, r[1])
+  }
+
+  const next = active[hi + 1]
+  const prev = active[lo - 1]
+  let mode = 'empty'
+  let direction = null
+  let neighbor = null
+  let first = lo
+  let last = hi
+  const canAbsorb = (ev) =>
+    isAbsorbableUserNeighbor(ev) &&
+    (!forbidden || !forbidden.has(ev.seq)) &&
+    (!claimed || !claimed.has(ev.seq))
+  // 优先并入前一条（通常就是发起被清理这一轮的那句话），其次后一条；保持更新的用户消息 seq 不动
+  if (canAbsorb(prev)) {
+    mode = 'absorb'
+    direction = 'prev'
+    neighbor = prev
+    first = lo - 1
+  } else if (canAbsorb(next)) {
+    mode = 'absorb'
+    direction = 'next'
+    neighbor = next
+    last = hi + 1
+  }
+
+  const surfaceNodes = seqs.slice(first, last + 1)
+  const sourceEventSeqs = [
+    ...new Set([...(Array.isArray(seg.sourceEventSeqs) ? seg.sourceEventSeqs : []), ...surfaceNodes]),
+  ].sort((a, b) => a - b)
+
+  return {
+    mode,
+    direction,
+    neighbor,
+    neighborSeq: neighbor ? neighbor.seq : null,
+    startSeq: seqs[first],
+    endSeq: seqs[last],
+    surfaceNodes,
+    sourceEventSeqs,
+    mergedDropSeqs: mergedDrops.map((e) => e.seq),
+    prunedCount,
+    rawChars,
+    reasoningChars,
+    displayStartSeq,
+    displayEndSeq,
+  }
+}
+
+/**
+ * 把 drop 区间并入相邻真人用户消息：逐字沿用原消息（含 source / content / 其余字段），只换新 id。
+ * absorbed / messageData 为运行时字段，写入宿主时由 runtime 负责剥离。
+ */
+export function buildAbsorbedDropEvent(writePlan) {
+  if (!writePlan || writePlan.mode !== 'absorb' || !writePlan.neighbor) return null
+  const rec = messageRecordOf(writePlan.neighbor)
+  const data = cloneJsonValue(rec)
+  if (!data || typeof data !== 'object' || !Array.isArray(data.content)) return null
+  const id = randomUUID()
+  return {
+    type: 'user/message',
+    id,
+    role: data.role || 'user',
+    content: data.content,
+    source: data.source,
+    messageData: { ...data, id },
+    surfaceOp: {
+      op: 'replace',
+      startSeq: writePlan.startSeq,
+      endSeq: writePlan.endSeq,
+    },
+    sourceEventSeqs: [...writePlan.sourceEventSeqs],
+    absorbed: {
+      direction: writePlan.direction,
+      neighborSeq: writePlan.neighborSeq,
+      prunedCount: writePlan.prunedCount,
+      rawChars: writePlan.rawChars,
+      reasoningChars: writePlan.reasoningChars,
+      displayStartSeq: writePlan.displayStartSeq,
+      displayEndSeq: writePlan.displayEndSeq,
+      mergedDropSeqs: [...writePlan.mergedDropSeqs],
+    },
+  }
+}
+
+/** 空占位兜底：吞并紧挨着的旧空占位后生成一条合并后的占位。 */
+export function buildMergedDropTombstoneEvent(seg, writePlan) {
+  if (!writePlan || writePlan.mode !== 'empty') return buildDropTombstoneEvent(seg)
+  return buildDropTombstoneEvent({
+    ...seg,
+    startSeq: writePlan.startSeq,
+    endSeq: writePlan.endSeq,
+    surfaceNodes: writePlan.surfaceNodes,
+    sourceEventSeqs: writePlan.sourceEventSeqs,
+    prunedCount: writePlan.prunedCount,
+    rawChars: writePlan.rawChars,
+    reasoningChars: writePlan.reasoningChars,
+    displayStartSeq: writePlan.displayStartSeq,
+    displayEndSeq: writePlan.displayEndSeq,
+  })
+}
+
 /**
  * 按选中的 seq 列表规划尾巴清理/排毒区间：强制锁定保护节点、原子扩展工具配对组并合并为最少连续段。
  */
 export function planTailPrune(events = [], rawSeqs = [], rawConfig = {}, pruneOptions = {}) {
+  indexDropCarrierOrigins(events)
   const config = normalizeConfig(rawConfig)
   if (!Array.isArray(rawSeqs)) {
     return {

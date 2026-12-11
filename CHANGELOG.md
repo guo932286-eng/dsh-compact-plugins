@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-11（v1.0.10）
+
+- **双插件统一升级至 `dsh-companion-compact@0.2.3` / `dsh-workfish-compact@0.2.3`（0 Token 清理不再留下空 user 消息）**：
+  - **问题**：旧版「彻底移除（drop）」写入 `user/message` + `content: []` 占位。DSH `deriveEventMessage` 对 `user/message` 不判空，每清理一段，模型请求里就多一条空 user 消息，并且会随清理次数累积。
+  - **为什么不改成 `developer/message`**：DSH v4 会话格式要求 `developer/message` 必须挂在进行中的 turn/step 内（`assertReleasedV4Relationships`），而排毒只允许在空闲时执行，照改会导致会话重启后无法加载。轮次外唯一合法的替换类型是 `user/message`。
+  - **新落盘策略**：
+    - **优先并入相邻真人原话**：清理段在 surface 上严格紧挨着一条真人用户消息（`source.kind === 'user'`，前一条优先、其次后一条）时，把两者一起替换成这条消息的原样副本——除新 `id` 外 `source` / `content` / 其余字段逐字沿用（桥接标记、`createdAt` 等全部保留，来源账本不变），模型侧零额外消息；
+    - **空占位兜底并合并**：旁边没有可并入的真人原话时（如被工具返回、自主唤醒、受保护注入包围）才写空占位，并把紧挨着的旧空占位吞进同一次替换；并入时同样会顺带清掉紧挨着的旧空占位；
+    - 扩展后的替换区间写入前再次与宿主实时 surface 逐节点核对，不一致即退回原单段占位；多段清理中间隔着旧空占位时，后续待删的真人消息会被纳入 `forbiddenNeighborSeqs`，绝不会误吸为载体导致漏删；同一轮多段写入同步维护 `claimedSeqs`，在真实宿主上相邻异常段会按最新 `snapshotEvents()` 链式并入新载体（零空消息），在非同步回写的代理/离线宿主上若检测到旧 `seq` 已被前段占用则自动退空占位，杜绝重叠覆盖。
+  - **规划器识别修复**：并入后的消息（`user/message` + `replace` + 真人 source）按普通用户消息处理，不再被当作外部墓碑；`keepRecentTurns` 保护线、工作台分轮、`planCompaction` 显示序号与摘要时间戳均沿用被并入原话的位置与时间；原话回查跳过副本避免重复。
+  - **跨平台测试与真实宿主 V4 契约**：新增零外部依赖的跨平台全量回归测试（Windows / macOS / Linux 均 100% 运行不跳过），覆盖前/后向并入、链式二次并入、空占位合并、多段防误吸与保护线联动；同时保留独立的真实 DSH `Session` + `restoreReleasedV4Artifact` V4 重载契约测试，支持跨平台自动发现及 `DSH_NODE_MODULES` / `DSH_ROOT` 环境变量指定路径。
+
 ## 2026-12-11（v1.0.9）
 
 - **双插件统一升级至 `dsh-companion-compact@0.2.2` / `dsh-workfish-compact@0.2.2`（会话真实标题识别 + 网页端一键升级与手动跳转下载）**：

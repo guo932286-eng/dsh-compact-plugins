@@ -14,13 +14,16 @@ import {
 import { createHostLlmSummarizer } from './llm-summarizer.mjs'
 import {
   PLUGIN_NAME,
+  buildAbsorbedDropEvent,
   buildDropTombstoneEvent,
+  buildMergedDropTombstoneEvent,
   buildSummaryDetailed,
   buildTombstoneEvent,
   findOpenTurnStartSeq,
   getActiveSurfaceEvents,
   hasActiveHostCompaction,
   planCompaction,
+  planDropWrite,
   planTailPrune,
   redactSensitiveText,
   selectRunsForRange,
@@ -499,7 +502,17 @@ export function isRunStillOnSurface(session, run, liveEvents = null) {
   return false
 }
 
-async function appendTombstoneToSession(ctx, session, sessionId, tombstone, customAppendEvent) {
+const RUNTIME_ONLY_TOMBSTONE_KEYS = Object.freeze(['absorbed', 'messageData'])
+
+/** 剥离只在插件内部使用的字段，避免写进宿主日志。 */
+export function toWireTombstone(tombstone) {
+  const wire = { ...tombstone }
+  for (const key of RUNTIME_ONLY_TOMBSTONE_KEYS) delete wire[key]
+  return wire
+}
+
+async function appendTombstoneToSession(ctx, session, sessionId, rawTombstone, customAppendEvent) {
+  const tombstone = toWireTombstone(rawTombstone)
   if (typeof customAppendEvent === 'function') {
     await customAppendEvent(session, tombstone, sessionId)
     return { appended: true }
@@ -513,12 +526,14 @@ async function appendTombstoneToSession(ctx, session, sessionId, tombstone, cust
     if (session.append.length >= 2) {
       await session.append(
         tombstone.type,
-        {
-          id: tombstone.id,
-          role: 'user',
-          content: tombstone.content,
-          source: tombstone.source,
-        },
+        rawTombstone?.messageData && typeof rawTombstone.messageData === 'object'
+          ? { ...rawTombstone.messageData, id: tombstone.id }
+          : {
+              id: tombstone.id,
+              role: 'user',
+              content: tombstone.content,
+              source: tombstone.source,
+            },
         { surfaceOp: tombstone.surfaceOp, sourceEventSeqs: tombstone.sourceEventSeqs }
       )
     } else {
@@ -1049,6 +1064,10 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
       }
     }
 
+    const plannedSeqSet = new Set(
+      prunePlan.segments.flatMap((s) => (Array.isArray(s.surfaceNodes) ? s.surfaceNodes : []))
+    )
+
     if (options.dryRun) {
       const previews = []
       for (const seg of prunePlan.segments) {
@@ -1066,6 +1085,14 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
             savedReasoningChars: seg.reasoningChars,
             summarizer: 'drop',
             origin: 'drop',
+            absorbInto: (() => {
+              try {
+                const wp = planDropWrite(events, seg, { forbiddenNeighborSeqs: plannedSeqSet })
+                return wp?.mode === 'absorb' ? wp.direction : null
+              } catch {
+                return null
+              }
+            })(),
             text: '',
           })
         } else {
@@ -1107,6 +1134,7 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
     }
 
     const tombstones = []
+    const claimedSeqs = new Set()
     let releasedTextChars = 0
     let releasedReasoningChars = 0
     let prunedNodes = 0
@@ -1116,7 +1144,8 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
       let tombstone
       let afterChars = 0
       if (mode === 'drop') {
-        tombstone = buildDropTombstoneEvent(seg)
+        // drop 的实际写法依赖实时 surface（并入相邻用户消息 / 合并旧空占位），见下方校验之后
+        tombstone = null
       } else {
         const summaryResult = await buildSummaryDetailed(
           seg,
@@ -1184,6 +1213,36 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
         continue
       }
 
+      if (mode === 'drop') {
+        const writePlan = planDropWrite(liveEvents, seg, {
+          forbiddenNeighborSeqs: plannedSeqSet,
+          claimedSeqs,
+        })
+        if (writePlan && (writePlan.startSeq !== seg.startSeq || writePlan.endSeq !== seg.endSeq)) {
+          // 扩展后的区间同样必须与宿主实时 surface 逐节点一致，否则不并入
+          const extended = {
+            startSeq: writePlan.startSeq,
+            endSeq: writePlan.endSeq,
+            surfaceNodes: writePlan.surfaceNodes,
+          }
+          if (!isRunStillOnSurface(session, extended, liveEvents)) {
+            dbg(`尾巴清理 seq ${seg.startSeq}-${seg.endSeq}：扩展区间与宿主 surface 不一致，退回单段空占位`)
+            tombstone = buildDropTombstoneEvent(seg)
+          }
+        }
+        if (!tombstone && writePlan?.mode === 'absorb') {
+          tombstone = buildAbsorbedDropEvent(writePlan)
+        }
+        if (!tombstone) {
+          tombstone = writePlan ? buildMergedDropTombstoneEvent(seg, writePlan) : buildDropTombstoneEvent(seg)
+        }
+        if (tombstone.absorbed) {
+          dbg(`尾巴清理 seq ${seg.startSeq}-${seg.endSeq}：并入${tombstone.absorbed.direction === 'next' ? '后' : '前'}一条用户消息 seq ${tombstone.absorbed.neighborSeq}（0 空消息）`)
+        } else if (writePlan?.mergedDropSeqs?.length) {
+          dbg(`尾巴清理 seq ${seg.startSeq}-${seg.endSeq}：无可并入的用户消息，合并相邻旧空占位 ${writePlan.mergedDropSeqs.join(',')}`)
+        }
+      }
+
       let res
       try {
         res = await appendTombstoneToSession(ctx, session, sessionId, tombstone, options.appendEvent)
@@ -1209,6 +1268,14 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
       }
 
       tombstones.push(tombstone)
+      if (Array.isArray(tombstone?.sourceEventSeqs)) {
+        for (const s of tombstone.sourceEventSeqs) {
+          if (typeof s === 'number') claimedSeqs.add(s)
+        }
+      }
+      if (tombstone?.absorbed && typeof tombstone.absorbed.neighborSeq === 'number') {
+        claimedSeqs.add(tombstone.absorbed.neighborSeq)
+      }
       prunedNodes += seg.nodeCount
       releasedTextChars += mode === 'drop' ? seg.rawChars : Math.max(0, seg.rawChars - afterChars)
       releasedReasoningChars += seg.reasoningChars

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -39,6 +40,8 @@ import {
   hasTombstoneNoise,
   inspectSessionSurface,
   inspectTailSurface,
+  isAnyTombstone,
+  isDropCarrier,
   isDropTombstone,
   isEmptyShellTombstoneText,
   isMachineNoiseUserEvent,
@@ -56,6 +59,9 @@ import {
   selectRunsForRange,
   stripMetadataNoise,
   summarizeRunLocally,
+  isOwnTombstone,
+  planDropWrite,
+  eventTimeOf,
 } from '../lib/core/planner.mjs'
 import {
   createHostLlmSummarizer,
@@ -3001,7 +3007,39 @@ test('19. v0.2.1 尾巴筛查、思考链剥离、工具配对保护与双模式
   assert.equal(surfaceAfterDrop.some((e) => e.seq === 4 || e.seq === 7 || e.seq === 8), false)
   assert.equal(surfaceAfterDrop.some((e) => e.seq === 16), true)
   assert.equal(surfaceAfterDrop.some((e) => e.seq === 17 || e.seq === 18), false)
-  assert.ok(surfaceAfterDrop.filter((e) => isDropTombstone(e)).length === 2)
+  // 两段都紧挨着真人用户消息：[4,7,8] 并入前一条 seq 3，[17,18] 并入后一条 seq 23；不再产生任何空占位
+  assert.equal(surfaceAfterDrop.filter((e) => isDropTombstone(e)).length, 0)
+  assert.equal(surfaceAfterDrop.some((e) => e.seq === 3 || e.seq === 23), false)
+  assert.equal(execDrop.json.data.result.tombstones[0].absorbedInto, 'prev')
+  assert.equal(execDrop.json.data.result.tombstones[0].absorbedSeq, 3)
+  assert.equal(execDrop.json.data.result.tombstones[1].absorbedInto, 'next')
+  assert.equal(execDrop.json.data.result.tombstones[1].absorbedSeq, 23)
+  const carriers = surfaceAfterDrop.filter((e) => isDropCarrier(e))
+  assert.equal(carriers.length, 2)
+  const origin3 = events.find((e) => e.seq === 3)
+  const origin23 = events.find((e) => e.seq === 23)
+  const carrier3 = carriers.find((e) => e.surfaceOp.startSeq === 3)
+  const carrier23 = carriers.find((e) => e.surfaceOp.endSeq === 23)
+  // 并入后的副本：source / content 逐字沿用，只换新 id，运行时字段不落进日志
+  assert.deepEqual(carrier3.source, origin3.data.source)
+  assert.deepEqual(carrier3.content, origin3.data.content)
+  assert.notEqual(carrier3.id, origin3.data.id)
+  assert.deepEqual(carrier3.sourceEventSeqs, [3, 4, 7, 8])
+  assert.deepEqual(carrier3.surfaceOp, { op: 'replace', startSeq: 3, endSeq: 8 })
+  assert.deepEqual(carrier23.source, origin23.data.source)
+  assert.deepEqual(carrier23.content, origin23.data.content)
+  assert.deepEqual(carrier23.sourceEventSeqs, [17, 18, 23])
+  assert.deepEqual(carrier23.surfaceOp, { op: 'replace', startSeq: 17, endSeq: 23 })
+  for (const c of carriers) {
+    assert.equal('absorbed' in c, false)
+    assert.equal('messageData' in c, false)
+    assert.equal(isAnyTombstone(c), false)
+  }
+  // surface 顺序保持：并入的用户消息仍在原来的相对位置
+  assert.deepEqual(
+    surfaceAfterDrop.map((e) => e.seq),
+    [0, carrier3.seq, 11, 16, carrier23.seq, 24]
+  )
 
   // planCompaction 绝不能把 drop 占位重新膨胀成文本摘要
   const planAfterDrop = planCompaction(events, {
@@ -3023,7 +3061,7 @@ test('19. v0.2.1 尾巴筛查、思考链剥离、工具配对保护与双模式
   // 6. 测试模式二（强压选中尾巴）：绕过 keepRecentTurns 与 MIN_RUN_CHARS，剥离思考链并压成备忘
   const dryCompact = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/prune', {
     sessionId: 'tail-detox-sess',
-    seqs: [23, 24],
+    seqs: [carrier23.seq, 24],
     mode: 'compact',
     dryRun: true,
     useLlm: false,
@@ -3035,7 +3073,7 @@ test('19. v0.2.1 尾巴筛查、思考链剥离、工具配对保护与双模式
 
   const execCompact = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/prune', {
     sessionId: 'tail-detox-sess',
-    seqs: [23, 24],
+    seqs: [carrier23.seq, 24],
     mode: 'compact',
     dryRun: false,
     confirm: true,
@@ -3045,7 +3083,7 @@ test('19. v0.2.1 尾巴筛查、思考链剥离、工具配对保护与双模式
   assert.equal(execCompact.json.data.result.executed, true)
   assert.match(execCompact.json.data.result.tombstones[0].text, /下午三点要开组会/)
   const surfaceAfterCompact = getActiveSurfaceEvents(events)
-  assert.equal(surfaceAfterCompact.some((e) => e.seq === 23 || e.seq === 24), false)
+  assert.equal(surfaceAfterCompact.some((e) => e.seq === carrier23.seq || e.seq === 24), false)
 
   // 7. 未闭合活跃轮次护栏：追加 turn/start 后禁止清理活跃轮次
   events.push({ seq: events.length, type: 'turn/start', data: { turn: 4 } })
@@ -3070,9 +3108,10 @@ test('19. v0.2.1 尾巴筛查、思考链剥离、工具配对保护与双模式
   assert.equal(openBlocked.status, 409)
   assert.equal(openBlocked.json.code, 'open_turn_protected')
 
-  // 8. 若本机安装了真实 DSH 宿主运行时，在真实 Session + V4 持久化校验器上验证双模式 0 报错
-  if (fs.existsSync('/opt/dsh/node_modules/@deepseek-ai/dsh-session/lib/index.js')) {
-    const dshSession = await import('/opt/dsh/node_modules/@deepseek-ai/dsh-session/lib/index.js')
+  // 8. 若本机安装了真实 DSH 宿主运行时（跨平台自动发现，支持 DSH_NODE_MODULES / DSH_ROOT），验证双模式 0 报错
+  const realDsh = await loadDshRuntimeModules()
+  if (realDsh?.dshSession) {
+    const { dshSession, v4 } = realDsh
     const realSeed = [
       { type: 'turn/start', seq: 0, time: Date.now(), data: { turn: 1 } },
       { type: 'step/start', seq: 1, time: Date.now(), data: { turn: 1, step: 1 } },
@@ -3216,10 +3255,40 @@ test('19. v0.2.1 尾巴筛查、思考链剥离、工具配对保护与双模式
       forceTargetMatch: true,
     })
     assert.equal(realDrop.executed, true)
-    // Session.create(..., isSeeded:false) 会在 seq=18 插入 session/end-seed；4 与 6 配对，[4, 6, 9] 合并为 1 段并生成 seq=19
-    assert.deepEqual([...realSession.surface.nodes], [2, 3, 19, 14, 15])
+    // Session.create(..., isSeeded:false) 会在 seq=18 插入 session/end-seed；4 与 6 配对，[4, 6, 9] 合并为 1 段；
+    // 段前紧挨着发起本轮的真人用户消息 seq 3 → 并入它，生成 seq=19（user/message 原样副本）
+    assert.deepEqual([...realSession.surface.nodes], [2, 19, 14, 15])
+    const realEventsAfterDrop = realSession.snapshotEvents()
+    const realCarrier = realEventsAfterDrop.find((e) => e.seq === 19)
+    const realOrigin3 = realEventsAfterDrop.find((e) => e.seq === 3)
+    assert.equal(realCarrier.type, 'user/message')
+    assert.deepEqual(realCarrier.surfaceOp, { op: 'replace', startSeq: 3, endSeq: 9 })
+    assert.deepEqual(realCarrier.sourceEventSeqs, [3, 4, 6, 9])
+    // 来源账本不变：除 id 外逐字等于原消息
+    const { id: carrierId, ...carrierRest } = realCarrier.data
+    const { id: originId, ...originRest } = realOrigin3.data
+    assert.notEqual(carrierId, originId)
+    assert.deepEqual(carrierRest, originRest)
+    assert.equal(isDropCarrier(realCarrier), true)
+    assert.equal(isAnyTombstone(realCarrier), false)
+    // 模型侧（agent-loop 用 deriveMessages 组请求）：零空消息、真人原话一条不少
     const derivedAfterDrop = realSession.deriveMessages()
-    assert.deepEqual(derivedAfterDrop[2].content, [])
+    assert.equal(
+      derivedAfterDrop.some((m) => Array.isArray(m?.content) && m.content.length === 0),
+      false
+    )
+    assert.deepEqual(
+      derivedAfterDrop.map((m) => m.role),
+      ['system', 'user', 'user', 'assistant']
+    )
+    assert.deepEqual(derivedAfterDrop[1].content, realOrigin3.data.content)
+    // 写盘后重新加载：并入后的日志必须过 V4 关系校验
+    if (v4) {
+      v4.restoreReleasedV4Artifact(
+        { header: realSession.header, inheritedEventCount: 0, events: realEventsAfterDrop },
+        dshSession.KNOWN_SESSION_EVENT_TYPES
+      )
+    }
 
     // 真实 Session 上再执行 compact 模式（强压 turn 2）
     const realCompact = await runTailPruneForSession(fakeCtx, realSession, {
@@ -3232,12 +3301,11 @@ test('19. v0.2.1 尾巴筛查、思考链剥离、工具配对保护与双模式
       forceTargetMatch: true,
     })
     assert.equal(realCompact.executed, true)
-    assert.deepEqual([...realSession.surface.nodes], [2, 3, 19, 20])
+    assert.deepEqual([...realSession.surface.nodes], [2, 19, 20])
     const folded = dshSession.foldSurface(realSession.snapshotEvents())
-    assert.deepEqual(folded.nodes, [2, 3, 19, 20])
+    assert.deepEqual(folded.nodes, [2, 19, 20])
 
-    if (fs.existsSync('/opt/dsh/node_modules/@deepseek-ai/dsh-session-format-v3-to-v4/lib/index.js')) {
-      const v4 = await import('/opt/dsh/node_modules/@deepseek-ai/dsh-session-format-v3-to-v4/lib/index.js')
+    if (v4) {
       v4.restoreReleasedV4Artifact(
         {
           header: realSession.header,
@@ -3678,4 +3746,697 @@ test('低 I/O 缓存优化：冷归档 LRU 命中与自动失效、单会话检�
 
   clearSessionReadCache()
   fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+function resolveDshRuntimePaths() {
+  const tryFile = (p) => {
+    if (!p || typeof p !== 'string') return null
+    const abs = path.resolve(p)
+    try {
+      return fs.statSync(abs).isFile() ? abs : null
+    } catch {
+      return null
+    }
+  }
+
+  const findInBase = (baseDir, pkgName) => {
+    if (!baseDir || typeof baseDir !== 'string') return null
+    const shortName = pkgName.replace(/^@deepseek-ai\//, '')
+    const candidates = [
+      path.join(baseDir, pkgName, 'lib', 'index.js'),
+      path.join(baseDir, pkgName, 'index.js'),
+      path.join(baseDir, shortName, 'lib', 'index.js'),
+      path.join(baseDir, shortName, 'index.js'),
+      path.join(baseDir, 'node_modules', pkgName, 'lib', 'index.js'),
+      path.join(baseDir, 'lib', 'node_modules', pkgName, 'lib', 'index.js'),
+      path.join(baseDir, 'resources', 'app', 'node_modules', pkgName, 'lib', 'index.js'),
+      path.join(baseDir, 'resources', 'app.asar.unpacked', 'node_modules', pkgName, 'lib', 'index.js'),
+    ]
+    for (const c of candidates) {
+      const hit = tryFile(c)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const bases = []
+  const pushBase = (dir) => {
+    if (!dir || typeof dir !== 'string') return
+    const resolved = path.resolve(dir)
+    if (!bases.includes(resolved)) bases.push(resolved)
+  }
+
+  // 1. 显式环境变量（跨平台指定，Windows/macOS/Linux 均无需改测试源码）
+  pushBase(process.env.DSH_NODE_MODULES)
+  pushBase(process.env.DSH_ROOT)
+  pushBase(process.env.DSH_INSTALL_DIR)
+
+  // 2. 通过 PATH 里的 dsh 可执行文件向上探测安装目录
+  const pathEnv = process.env.PATH || process.env.Path || ''
+  const binNames = process.platform === 'win32' ? ['dsh.cmd', 'dsh.exe', 'dsh.bat', 'dsh'] : ['dsh']
+  for (const dir of pathEnv.split(path.delimiter).filter(Boolean)) {
+    for (const name of binNames) {
+      const binPath = path.join(dir, name)
+      if (!tryFile(binPath)) continue
+      let realBin = binPath
+      try {
+        realBin = fs.realpathSync(binPath)
+      } catch {
+        // ignore symlink error
+      }
+      let cur = path.dirname(realBin)
+      for (let depth = 0; depth < 5; depth += 1) {
+        pushBase(cur)
+        const parent = path.dirname(cur)
+        if (parent === cur) break
+        cur = parent
+      }
+    }
+  }
+
+  // 3. 常见跨平台默认安装目录
+  const home = os.homedir()
+  if (home) pushBase(path.join(home, '.dsh', 'profiles', 'web'))
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      pushBase(path.join(process.env.LOCALAPPDATA, 'Programs', 'dsh'))
+      pushBase(path.join(process.env.LOCALAPPDATA, 'Programs', 'DSH'))
+      pushBase(path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness'))
+    }
+    if (process.env.APPDATA) {
+      pushBase(path.join(process.env.APPDATA, 'npm'))
+    }
+    if (process.env.PROGRAMFILES) {
+      pushBase(path.join(process.env.PROGRAMFILES, 'dsh'))
+      pushBase(path.join(process.env.PROGRAMFILES, 'DSH'))
+    }
+  } else if (process.platform === 'darwin') {
+    pushBase('/Applications/DSH.app/Contents/Resources/app')
+    pushBase('/opt/homebrew/lib')
+    pushBase('/usr/local/lib')
+  } else {
+    pushBase('/opt/dsh')
+    pushBase('/usr/local/lib')
+    pushBase('/usr/lib')
+  }
+
+  const resolvePkg = (envFileKey, pkgName) => {
+    const direct = tryFile(process.env[envFileKey])
+    if (direct) return direct
+    try {
+      const req = createRequire(import.meta.url)
+      const hit = tryFile(req.resolve(pkgName))
+      if (hit) return hit
+    } catch {
+      // not resolvable via default node resolution
+    }
+    for (const b of bases) {
+      const hit = findInBase(b, pkgName)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  return {
+    sessionLib: resolvePkg('DSH_SESSION_MODULE', '@deepseek-ai/dsh-session'),
+    v4Lib: resolvePkg('DSH_V4_MODULE', '@deepseek-ai/dsh-session-format-v3-to-v4'),
+  }
+}
+
+let _cachedDshRuntimePromise = null
+async function loadDshRuntimeModules() {
+  if (!_cachedDshRuntimePromise) {
+    _cachedDshRuntimePromise = (async () => {
+      const { sessionLib, v4Lib } = resolveDshRuntimePaths()
+      if (!sessionLib) return null
+      const dshSession = await import(pathToFileURL(sessionLib).href)
+      const v4 = v4Lib ? await import(pathToFileURL(v4Lib).href) : null
+      return { dshSession, v4, sessionLib, v4Lib }
+    })()
+  }
+  return _cachedDshRuntimePromise
+}
+
+/**
+ * 零外部依赖、跨平台（Windows/macOS/Linux）复刻 DSH 0.2.x Session v4 契约：
+ * - 三参 append(type, data, opts) + surface.nodes 替换校验；
+ * - deriveMessages() 与 DSH surface.js 逐分支一致（user/message 不判空，system/developer/assistant 空内容判 null）；
+ * - 强校验 source.kind 非空且不为 'plugin'，且禁止在轮次外追加 developer/message。
+ */
+function createCompatDshSession(id, seedEvents, header) {
+  const events = seedEvents.map((ev) => structuredClone(ev))
+  const surfaceNodes = []
+  const bySeq = new Map()
+  let openTurn = false
+  let openStep = false
+
+  const applyEventToState = (ev) => {
+    bySeq.set(ev.seq, ev)
+    if (ev.type === 'turn/start') openTurn = true
+    else if (ev.type === 'turn/end') {
+      openTurn = false
+      openStep = false
+    } else if (ev.type === 'step/start') openStep = true
+    else if (ev.type === 'step/end') openStep = false
+
+    if (ev.surfaceOp === 'append') {
+      surfaceNodes.push(ev.seq)
+    } else if (ev.surfaceOp && ev.surfaceOp.op === 'replace') {
+      const { startSeq, endSeq } = ev.surfaceOp
+      if (startSeq >= ev.seq || endSeq >= ev.seq) {
+        throw new Error(`surface replace at seq ${ev.seq}: startSeq and endSeq must reference earlier events`)
+      }
+      const sIdx = surfaceNodes.indexOf(startSeq)
+      const eIdx = surfaceNodes.indexOf(endSeq)
+      if (sIdx === -1 || eIdx === -1 || sIdx > eIdx) {
+        throw new Error(`surface replace range [${startSeq}, ${endSeq}] not found in surface`)
+      }
+      surfaceNodes.splice(sIdx, eIdx - sIdx + 1, ev.seq)
+    }
+  }
+
+  for (const ev of events) applyEventToState(ev)
+  const endSeed = { type: 'session/end-seed', seq: events.length, time: Date.now(), data: {} }
+  events.push(endSeed)
+  applyEventToState(endSeed)
+
+  const session = {
+    id,
+    header: structuredClone(header),
+    surface: {
+      get nodes() {
+        return surfaceNodes
+      },
+    },
+    snapshotEvents() {
+      return events.map((ev) => structuredClone(ev))
+    },
+    append(type, data, opts = {}) {
+      const seq = events.length
+      if (type === 'developer/message' && (!openTurn || !openStep)) {
+        throw new Error('developer/message does not match an open turn and step')
+      }
+      if (type === 'user/message') {
+        const src = data?.source
+        if (!src || typeof src.kind !== 'string' || !src.kind || src.kind === 'plugin') {
+          throw new Error('format v4 message requires a producer-owned source kind')
+        }
+      }
+      const ev = {
+        type,
+        seq,
+        time: Date.now(),
+        data: structuredClone(data ?? {}),
+        ...(opts?.surfaceOp !== undefined ? { surfaceOp: structuredClone(opts.surfaceOp) } : {}),
+        ...(opts?.sourceEventSeqs !== undefined
+          ? { sourceEventSeqs: [...opts.sourceEventSeqs] }
+          : {}),
+      }
+      if (ev.surfaceOp && ev.surfaceOp !== 'append') {
+        if (!Array.isArray(ev.sourceEventSeqs) || ev.sourceEventSeqs.length === 0) {
+          throw new Error('sourceEventSeqs must not be empty')
+        }
+      }
+      events.push(ev)
+      applyEventToState(ev)
+      return ev
+    },
+    deriveMessages() {
+      const out = []
+      for (const seq of surfaceNodes) {
+        const ev = bySeq.get(seq)
+        if (!ev) continue
+        if (ev.type === 'user/message') {
+          out.push(ev.data)
+        } else if (
+          ev.type === 'system/message' ||
+          ev.type === 'developer/message' ||
+          ev.type === 'assistant/message'
+        ) {
+          if (Array.isArray(ev.data?.message?.content) && ev.data.message.content.length > 0) {
+            out.push(ev.data.message)
+          }
+        } else if (ev.type === 'tool/result') {
+          out.push(ev.data.message)
+        }
+      }
+      return out
+    },
+  }
+  return session
+}
+
+async function runAbsorbRegressionSuite({ createSession, verifyV4 }) {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'absorb-test', 'config.json')
+  saveConfig({ enabled: true, targetMode: 'all', keepRecentTurns: 8, thresholdChars: 20000, useLlm: false }, configPath)
+  const fakeCtx = {
+    get(key) {
+      if (key === 'connection') return { requestRejection: () => 0 }
+      if (key === 'dshHomePath') return () => dshHome
+      return null
+    },
+  }
+  const now = Date.now()
+  const model = { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }
+  const asst = (seq, turn, step, id, content) => ({
+    type: 'assistant/message',
+    seq,
+    time: now,
+    surfaceOp: 'append',
+    data: { turn, step, stream: [], message: { id, role: 'assistant', content, source: model } },
+  })
+  const user = (seq, id, text, source = { kind: 'user' }, extra = {}) => ({
+    type: 'user/message',
+    seq,
+    time: now,
+    surfaceOp: 'append',
+    data: { id, role: 'user', content: [{ type: 'text', text }], source, ...extra },
+  })
+  const sys = (seq) => ({
+    type: 'system/message',
+    seq,
+    time: now,
+    surfaceOp: 'append',
+    data: {
+      turn: 1,
+      step: 1,
+      message: { id: 's-1', role: 'system', content: [{ type: 'text', text: 'sys' }], source: { kind: 'system-prompt' } },
+    },
+  })
+  const makeHeader = (id) => ({
+    version: 4,
+    id,
+    createdAt: now,
+    cwd: tmpDir,
+    isSeeded: false,
+    delegationDepth: 0,
+  })
+  const assertHealthy = (sess) => {
+    const derived = sess.deriveMessages()
+    if (typeof verifyV4 === 'function') verifyV4(sess)
+    return derived
+  }
+
+  try {
+    // === 场景 1：A/B/C/D/E（前向并入、桥接账本逐字保留、空占位合并、链式二次并入、工作台归属与原话回查）===
+    const seed = [
+      { type: 'turn/start', seq: 0, time: now, data: { turn: 1 } },
+      { type: 'step/start', seq: 1, time: now, data: { turn: 1, step: 1 } },
+      sys(2),
+      {
+        ...user(
+          3,
+          'u-1',
+          '帮我看看日程，顺便记住周六去植物园。',
+          { kind: 'user', bridge: true, from: 'cs_peer' },
+          { createdAt: 1765400000000 }
+        ),
+        time: now - 3600000,
+      },
+      asst(4, 1, 1, 'a-1', [{ type: 'tool-call', id: 'k1', name: 'calendar_get', arguments: '{}' }]),
+      { type: 'tool/call', seq: 5, time: now, data: { turn: 1, step: 1, callId: 'k1', name: 'calendar_get', arguments: '{}' } },
+      {
+        type: 'tool/result',
+        seq: 6,
+        time: now,
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          step: 1,
+          message: { id: 'r-1', role: 'tool', toolCallId: 'k1', content: [{ type: 'text', text: '周六晴' }], source: { kind: 'tool', callId: 'k1' } },
+        },
+      },
+      { type: 'step/end', seq: 7, time: now, data: { turn: 1, step: 1 } },
+      { type: 'step/start', seq: 8, time: now, data: { turn: 1, step: 2 } },
+      asst(9, 1, 2, 'a-2', [{ type: 'reasoning', text: '循环思考'.repeat(300) }]),
+      { type: 'step/end', seq: 10, time: now, data: { turn: 1, step: 2 } },
+      { type: 'step/start', seq: 11, time: now, data: { turn: 1, step: 3 } },
+      asst(12, 1, 3, 'a-3', [{ type: 'text', text: '记好了，周六晴，去植物园。' }]),
+      { type: 'step/end', seq: 13, time: now, data: { turn: 1, step: 3 } },
+      { type: 'turn/end', seq: 14, time: now, data: { turn: 1 } },
+      // 轮 2：自主唤醒消息（非真人原话，不允许作为并入载体）+ 回复
+      { type: 'turn/start', seq: 15, time: now, data: { turn: 2 } },
+      { type: 'step/start', seq: 16, time: now, data: { turn: 2, step: 1 } },
+      user(17, 'u-wake', '（自主醒来）', { kind: 'fish-wake' }),
+      asst(18, 2, 1, 'a-4', [{ type: 'reasoning', text: '醒来空转'.repeat(300) }]),
+      { type: 'step/end', seq: 19, time: now, data: { turn: 2, step: 1 } },
+      { type: 'turn/end', seq: 20, time: now, data: { turn: 2 } },
+    ]
+    const session = createSession('absorb-real', seed, makeHeader('absorb-real'))
+    const run = (seqs) =>
+      runTailPruneForSession(fakeCtx, session, { configPath, dshHome, seqs, mode: 'drop', dryRun: false, forceTargetMatch: true })
+    const nodes = () => [...session.surface.nodes]
+    const ev = (seq) => session.snapshotEvents().find((e) => e.seq === seq)
+
+    // A. 唤醒消息不是真人原话：清理 seq 18 时退回空占位（seq 22）
+    let res = await run([18])
+    assert.equal(res.executed, true)
+    assert.deepEqual(nodes(), [2, 3, 4, 6, 9, 12, 17, 22])
+    assert.equal(isDropTombstone(ev(22)), true)
+    assert.equal(res.tombstones[0].absorbed, undefined)
+
+    // B. 清理 seq 9：前 tool/result、后 assistant → 退回空占位（seq 23）
+    res = await run([9])
+    assert.equal(res.executed, true)
+    assert.deepEqual(nodes(), [2, 3, 4, 6, 23, 12, 17, 22])
+    assert.equal(isDropTombstone(ev(23)), true)
+
+    // C. 清理 seq 12：紧挨旧空占位 23 合并为单条（seq 24），空壳不累积
+    res = await run([12])
+    assert.equal(res.executed, true)
+    assert.deepEqual(nodes(), [2, 3, 4, 6, 24, 17, 22])
+    const merged = ev(24)
+    assert.equal(isDropTombstone(merged), true)
+    assert.deepEqual(merged.surfaceOp, { op: 'replace', startSeq: 23, endSeq: 12 })
+    assert.equal(merged.data.source.prunedCount, 2)
+    let derived = assertHealthy(session)
+    assert.equal(derived.filter((m) => Array.isArray(m?.content) && m.content.length === 0).length, 2)
+
+    // D. 清理工具配对 [4, 6]：并入前一条桥接真人原话 seq 3，同时吞掉右侧旧空占位 24
+    res = await run([4, 6])
+    assert.equal(res.executed, true)
+    assert.equal(res.tombstones[0].absorbed.direction, 'prev')
+    assert.equal(res.tombstones[0].absorbed.neighborSeq, 3)
+    assert.deepEqual(res.tombstones[0].absorbed.mergedDropSeqs, [24])
+    assert.deepEqual(nodes(), [2, 25, 17, 22])
+    const carrier = ev(25)
+    const origin = ev(3)
+    assert.equal(carrier.type, 'user/message')
+    assert.deepEqual(carrier.surfaceOp, { op: 'replace', startSeq: 3, endSeq: 24 })
+    assert.deepEqual(carrier.sourceEventSeqs, [3, 4, 6, 24])
+    const { id: cid, ...carrierRest } = carrier.data
+    const { id: oid, ...originRest } = origin.data
+    assert.notEqual(cid, oid)
+    assert.deepEqual(carrierRest, originRest)
+    assert.equal(carrier.data.source.bridge, true)
+    assert.equal(carrier.data.createdAt, 1765400000000)
+    assert.equal(isDropCarrier(carrier), true)
+    assert.equal(isAnyTombstone(carrier), false)
+    assert.equal(isOwnTombstone(carrier), false)
+    derived = assertHealthy(session)
+    assert.equal(derived.filter((m) => Array.isArray(m?.content) && m.content.length === 0).length, 1)
+    assert.deepEqual(derived[1].content, origin.data.content)
+
+    // E. 链式二次并入：dryRun 与实际清理 seq 17（唤醒）都会并入已有载体 seq 25 并顺手吞掉 seq 22 空占位 → 彻底 0 空消息
+    const dry = await runTailPruneForSession(fakeCtx, session, {
+      configPath,
+      dshHome,
+      seqs: [17],
+      mode: 'drop',
+      dryRun: true,
+      forceTargetMatch: true,
+    })
+    assert.equal(dry.previews[0].absorbInto, 'prev')
+    const liveBeforeChain = session.snapshotEvents()
+    assert.equal(getActiveSurfaceEvents(liveBeforeChain).filter((e) => isAnyTombstone(e)).length, 1)
+    const wpChain = planDropWrite(liveBeforeChain, {
+      startSeq: 17,
+      endSeq: 17,
+      surfaceNodes: [17],
+      sourceEventSeqs: [17],
+      nodeCount: 1,
+      rawChars: 0,
+      reasoningChars: 0,
+    })
+    assert.equal(wpChain.mode, 'absorb')
+    assert.equal(wpChain.neighborSeq, 25)
+    assert.deepEqual(wpChain.surfaceNodes, [25, 17, 22])
+    assert.deepEqual(wpChain.mergedDropSeqs, [22])
+
+    res = await run([17])
+    assert.equal(res.executed, true)
+    assert.deepEqual(nodes(), [2, 26])
+    const carrier2 = ev(26)
+    const { id: cid2, ...carrier2Rest } = carrier2.data
+    assert.notEqual(cid2, cid)
+    assert.notEqual(cid2, oid)
+    assert.deepEqual(carrier2Rest, originRest)
+    derived = assertHealthy(session)
+    assert.equal(derived.filter((m) => Array.isArray(m?.content) && m.content.length === 0).length, 0)
+    assert.deepEqual(derived.map((m) => m.role), ['system', 'user'])
+
+    // 工作台分轮、原话时间与原话回查：二次链式载体仍归第 1 轮、沿用原话时间、回查不重复
+    const snapAfterChain = session.snapshotEvents()
+    const tailView = inspectTailSurface(snapAfterChain, { keepRecentTurns: 8 }, {})
+    const carrierTurn = tailView.turns.find((tt) => tt.nodes.some((n) => n.seq === 26))
+    assert.equal(carrierTurn.turnIndex, 1)
+    const carrierInSnap = snapAfterChain.find((e) => e.seq === 26)
+    assert.equal(eventTimeOf(carrierInSnap), now - 3600000)
+    const recallAll = recallRawEvents(snapAfterChain, { query: '植物园', config: {} })
+    assert.equal(recallAll.items.filter((it) => /日程/.test(it.snippet || it.text || '')).length, 1)
+    const recallRange = recallRawEvents(snapAfterChain, { startSeq: 0, endSeq: 30, config: {} })
+    assert.equal(recallRange.items.filter((it) => /日程/.test(it.text || it.snippet || '')).length, 1)
+
+    // === 场景 2：F. 前一条是受保护 system/message 时，自动后向并入紧邻真人原话（direction === 'next'）===
+    const nextSeed = [
+      { type: 'turn/start', seq: 0, time: now, data: { turn: 1 } },
+      { type: 'step/start', seq: 1, time: now, data: { turn: 1, step: 1 } },
+      sys(2),
+      asst(3, 1, 1, 'an-1', [{ type: 'reasoning', text: '孤立空转'.repeat(200) }]),
+      { type: 'step/end', seq: 4, time: now, data: { turn: 1, step: 1 } },
+      { type: 'turn/end', seq: 5, time: now, data: { turn: 1 } },
+      { type: 'turn/start', seq: 6, time: now, data: { turn: 2 } },
+      { type: 'step/start', seq: 7, time: now, data: { turn: 2, step: 1 } },
+      user(8, 'un-1', '下一轮的真人原话', { kind: 'user', from: 'direct' }),
+      asst(9, 2, 1, 'an-2', [{ type: 'text', text: '收到！' }]),
+      { type: 'step/end', seq: 10, time: now, data: { turn: 2, step: 1 } },
+      { type: 'turn/end', seq: 11, time: now, data: { turn: 2 } },
+    ]
+    const nextSess = createSession('absorb-next', nextSeed, makeHeader('absorb-next'))
+    const nextRes = await runTailPruneForSession(fakeCtx, nextSess, {
+      configPath,
+      dshHome,
+      seqs: [3],
+      mode: 'drop',
+      dryRun: false,
+      forceTargetMatch: true,
+    })
+    assert.equal(nextRes.executed, true)
+    assert.equal(nextRes.tombstones[0].absorbed.direction, 'next')
+    assert.equal(nextRes.tombstones[0].absorbed.neighborSeq, 8)
+    const nextDerived = assertHealthy(nextSess)
+    assert.equal(nextDerived.filter((m) => Array.isArray(m?.content) && m.content.length === 0).length, 0)
+    assert.deepEqual(nextDerived.map((m) => m.role), ['system', 'user', 'assistant'])
+    assert.equal(nextDerived[1].content[0].text, '下一轮的真人原话')
+    assert.equal(nextDerived[1].source.from, 'direct')
+
+    // === 场景 3：G. 多段清理中间隔着旧空占位时，绝不误把后续待删的真人消息当成载体保留下来 ===
+    const multiSeed = [
+      { type: 'turn/start', seq: 0, time: now, data: { turn: 1 } },
+      { type: 'step/start', seq: 1, time: now, data: { turn: 1, step: 1 } },
+      sys(2),
+      asst(3, 1, 1, 'am-1', [{ type: 'text', text: '坏回复 1' }]),
+      asst(4, 1, 1, 'am-2', [{ type: 'reasoning', text: '坏思考'.repeat(200) }]),
+      { type: 'step/end', seq: 5, time: now, data: { turn: 1, step: 1 } },
+      { type: 'turn/end', seq: 6, time: now, data: { turn: 1 } },
+    ]
+    const multiSess = createSession('absorb-multi', multiSeed, makeHeader('absorb-multi'))
+    // 先删 seq 4 → 生成旧空占位 seq 8（左右都没有真人原话）
+    const d1 = await runTailPruneForSession(fakeCtx, multiSess, {
+      configPath,
+      dshHome,
+      seqs: [4],
+      mode: 'drop',
+      dryRun: false,
+      forceTargetMatch: true,
+    })
+    assert.equal(d1.executed, true)
+    assert.deepEqual([...multiSess.surface.nodes], [2, 3, 8])
+    // 追加第 2 轮（真人原话 seq 11 + 回复 seq 12）
+    multiSess.append('turn/start', { turn: 2 })
+    multiSess.append('step/start', { turn: 2, step: 1 })
+    const u2Ev = multiSess.append(
+      'user/message',
+      { id: 'um-2', role: 'user', content: [{ type: 'text', text: '这条也要删掉的发言' }], source: { kind: 'user' } },
+      { surfaceOp: 'append' }
+    )
+    multiSess.append(
+      'assistant/message',
+      { turn: 2, step: 1, stream: [], message: { id: 'am-3', role: 'assistant', content: [{ type: 'text', text: '保留回复' }], source: model } },
+      { surfaceOp: 'append' }
+    )
+    multiSess.append('step/end', { turn: 2, step: 1 })
+    multiSess.append('turn/end', { turn: 2 })
+    // 用户同时选中 seq 3 与 seq u2Ev.seq 删除（中间隔着旧空占位 seq 8 未勾选）
+    const multiRes = await runTailPruneForSession(fakeCtx, multiSess, {
+      configPath,
+      dshHome,
+      seqs: [3, u2Ev.seq],
+      mode: 'drop',
+      dryRun: false,
+      forceTargetMatch: true,
+    })
+    assert.equal(multiRes.executed, true)
+    const multiDerived = assertHealthy(multiSess)
+    assert.equal(
+      multiDerived.some((m) => Array.isArray(m?.content) && m.content.some((p) => p?.text?.includes('这条也要删掉的发言'))),
+      false,
+      '用户明确要求删除的第二段真人消息绝不能被前一段误吸为载体保留下来'
+    )
+    // 三段 [3, 8, u2Ev.seq] 合并为单个空占位，不留多余空壳
+    assert.equal(multiDerived.filter((m) => Array.isArray(m?.content) && m.content.length === 0).length, 1)
+
+    // === 场景 4：H. 载体与 keepRecentTurns 保护线及 planCompaction 联动 ===
+    const pad = '长对话内容用于触发压缩阈值。'.repeat(18)
+    const boundSeed = [
+      { type: 'turn/start', seq: 0, time: now, data: { turn: 1 } },
+      { type: 'step/start', seq: 1, time: now, data: { turn: 1, step: 1 } },
+      sys(2),
+      user(3, 'ub-1', `第一轮：${pad}`),
+      asst(4, 1, 1, 'ab-1-bad', [{ type: 'reasoning', text: '首轮废思考'.repeat(200) }]),
+      asst(5, 1, 1, 'ab-1-ok', [{ type: 'text', text: `首轮正经回复：${pad}` }]),
+      { type: 'step/end', seq: 6, time: now, data: { turn: 1, step: 1 } },
+      { type: 'turn/end', seq: 7, time: now, data: { turn: 1 } },
+      { type: 'turn/start', seq: 8, time: now, data: { turn: 2 } },
+      { type: 'step/start', seq: 9, time: now, data: { turn: 2, step: 1 } },
+      user(10, 'ub-2', `第二轮：${pad}`),
+      asst(11, 2, 1, 'ab-2-ok', [{ type: 'text', text: `二轮正经回复：${pad}` }]),
+      { type: 'step/end', seq: 12, time: now, data: { turn: 2, step: 1 } },
+      { type: 'turn/end', seq: 13, time: now, data: { turn: 2 } },
+      { type: 'turn/start', seq: 14, time: now, data: { turn: 3 } },
+      { type: 'step/start', seq: 15, time: now, data: { turn: 3, step: 1 } },
+      user(16, 'ub-3', `第三轮最新受保护发言：${pad}`),
+      asst(17, 3, 1, 'ab-3-bad', [{ type: 'reasoning', text: '末轮废思考'.repeat(200) }]),
+      { type: 'step/end', seq: 18, time: now, data: { turn: 3, step: 1 } },
+      { type: 'turn/end', seq: 19, time: now, data: { turn: 3 } },
+    ]
+    const boundSess = createSession('absorb-boundary', boundSeed, makeHeader('absorb-boundary'))
+    // 分别清理第 1 轮废思考（并入 seq 3 → 载体 seq 21）与第 3 轮废思考（并入 seq 16 → 载体 seq 22）
+    const b1 = await runTailPruneForSession(fakeCtx, boundSess, {
+      configPath,
+      dshHome,
+      seqs: [4],
+      mode: 'drop',
+      dryRun: false,
+      forceTargetMatch: true,
+    })
+    assert.equal(b1.tombstones[0].absorbed.neighborSeq, 3)
+    const b3 = await runTailPruneForSession(fakeCtx, boundSess, {
+      configPath,
+      dshHome,
+      seqs: [17],
+      mode: 'drop',
+      dryRun: false,
+      forceTargetMatch: true,
+    })
+    assert.equal(b3.tombstones[0].absorbed.neighborSeq, 16)
+    assertHealthy(boundSess)
+
+    const boundEvents = boundSess.snapshotEvents()
+    // keepRecentTurns = 1：第 3 轮载体（原 seq 16，现 seq 22）必须受保护，第 1 轮载体（原 seq 3，现 seq 21）不得误标保护
+    const boundTail = inspectTailSurface(boundEvents, { keepRecentTurns: 1 }, {})
+    const turn1View = boundTail.turns.find((tt) => tt.turnIndex === 1)
+    const turn3View = boundTail.turns.find((tt) => tt.turnIndex === 3)
+    assert.equal(turn1View.inProtectedTail, false)
+    assert.equal(turn1View.nodes.find((n) => n.seq === 21).inProtectedTail, false)
+    assert.equal(turn3View.inProtectedTail, true)
+    assert.equal(turn3View.nodes.find((n) => n.seq === 22).inProtectedTail, true)
+
+    const compPlan = planCompaction(boundEvents, {
+      enabled: true,
+      thresholdChars: 200,
+      keepRecentTurns: 1,
+    })
+    assert.equal(compPlan.shouldCompact, true)
+    assert.equal(compPlan.runs.length, 1)
+    const compactedNodes = compPlan.runs[0].surfaceNodes
+    assert.equal(compactedNodes.includes(21), true, '旧轮载体应正常参与前文压缩')
+    assert.equal(compactedNodes.includes(22), false, '受 keepRecentTurns 保护的最新轮载体不得被压掉')
+    assert.equal(compPlan.runs[0].displayStartSeq, 3)
+    assert.equal(compPlan.runs[0].displayEndSeq, 11)
+
+    // === 场景 5：I. 相邻两段异常夹着同一条真人消息 [bad1, user, bad2] ===
+    // 1) 真实/实时 Session：第 1 段将 [3, 8] 换为载体 seq 13，第 2 段读实时快照链式并入 seq 13（绝不二次引用已摘掉的 seq 8），0 空消息 + 过 V4 重载
+    // 2) 非同步更新的静态 getEvents + appendEvent 宿主：claimedSeqs 拦住已占用的 seq 8，第 2 段自动退空占位，零重叠
+    const sharedSeed = [
+      { type: 'turn/start', seq: 0, time: now, data: { turn: 1 } },
+      { type: 'step/start', seq: 1, time: now, data: { turn: 1, step: 1 } },
+      sys(2),
+      asst(3, 1, 1, 'as-1', [{ type: 'reasoning', text: '异常段一'.repeat(200) }]),
+      { type: 'step/end', seq: 4, time: now, data: { turn: 1, step: 1 } },
+      { type: 'turn/end', seq: 5, time: now, data: { turn: 1 } },
+      { type: 'turn/start', seq: 6, time: now, data: { turn: 2 } },
+      { type: 'step/start', seq: 7, time: now, data: { turn: 2, step: 1 } },
+      user(8, 'us-mid', '夹在两段异常中间的真人消息', { kind: 'user', bridge: true, from: 'cs_mid' }),
+      asst(9, 2, 1, 'as-2', [{ type: 'reasoning', text: '异常段二'.repeat(200) }]),
+      { type: 'step/end', seq: 10, time: now, data: { turn: 2, step: 1 } },
+      { type: 'turn/end', seq: 11, time: now, data: { turn: 2 } },
+    ]
+    const liveSharedSess = createSession('absorb-shared-live', sharedSeed, makeHeader('absorb-shared-live'))
+    const liveSharedRes = await runTailPruneForSession(fakeCtx, liveSharedSess, {
+      configPath,
+      dshHome,
+      seqs: [3, 9],
+      mode: 'drop',
+      dryRun: false,
+      forceTargetMatch: true,
+    })
+    assert.equal(liveSharedRes.executed, true)
+    assert.equal(liveSharedRes.tombstones.length, 2)
+    assert.deepEqual(liveSharedRes.tombstones[0].surfaceOp, { op: 'replace', startSeq: 3, endSeq: 8 })
+    assert.deepEqual(liveSharedRes.tombstones[0].sourceEventSeqs, [3, 8])
+    assert.equal(liveSharedRes.tombstones[1].surfaceOp.startSeq, 13)
+    assert.equal(liveSharedRes.tombstones[1].surfaceOp.endSeq, 9)
+    assert.equal(liveSharedRes.tombstones[1].sourceEventSeqs.includes(8), false, '第 2 段绝不能引用已被第 1 段摘掉的旧 seq 8')
+    assert.deepEqual([...liveSharedSess.surface.nodes], [2, 14])
+    const liveSharedDerived = assertHealthy(liveSharedSess)
+    assert.equal(liveSharedDerived.filter((m) => Array.isArray(m?.content) && m.content.length === 0).length, 0)
+    assert.deepEqual(liveSharedDerived.map((m) => m.role), ['system', 'user'])
+    assert.equal(liveSharedDerived[1].content[0].text, '夹在两段异常中间的真人消息')
+    assert.equal(liveSharedDerived[1].source.bridge, true)
+
+    // 静态/非同步回写宿主模拟：第 2 段因 claimedSeqs 命中 seq 8 自动退回空占位，不产生重叠 replace
+    const staleEvents = sharedSeed.map((ev) => structuredClone(ev))
+    const staleAppended = []
+    const staleRes = await runTailPruneForSession(
+      fakeCtx,
+      { id: 'absorb-shared-stale', header: makeHeader('absorb-shared-stale') },
+      {
+        configPath,
+        dshHome,
+        seqs: [3, 9],
+        mode: 'drop',
+        dryRun: false,
+        forceTargetMatch: true,
+        getEvents: async () => staleEvents,
+        appendEvent: async (_s, ev) => {
+          staleAppended.push(ev)
+        },
+      }
+    )
+    assert.equal(staleRes.executed, true)
+    assert.equal(staleAppended.length, 2)
+    assert.deepEqual(staleAppended[0].surfaceOp, { op: 'replace', startSeq: 3, endSeq: 8 })
+    assert.deepEqual(staleAppended[1].surfaceOp, { op: 'replace', startSeq: 9, endSeq: 9 })
+    assert.equal(staleAppended[1].sourceEventSeqs.includes(8), false)
+    assert.equal(isDropTombstone(staleAppended[1]), true)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
+
+test('0.2.3 排毒落盘：并入相邻真人原话（前/后）/ 链式载体 / 空占位合并 / 多段防误吸 / 保护线与原话回查', async () => {
+  await runAbsorbRegressionSuite({
+    createSession: createCompatDshSession,
+  })
+})
+
+test('0.2.3 排毒落盘（真实 DSH 宿主 Session + V4 重载契约）', async (t) => {
+  const realDsh = await loadDshRuntimeModules()
+  if (!realDsh?.dshSession || !realDsh?.v4) {
+    t.skip('未检测到本机 DSH 运行时；可通过环境变量 DSH_NODE_MODULES 或 DSH_ROOT 指定后复测')
+    return
+  }
+  const { dshSession, v4 } = realDsh
+  await runAbsorbRegressionSuite({
+    createSession: (id, seed, header) => dshSession.Session.create(id, seed, header),
+    verifyV4: (sess) => {
+      v4.restoreReleasedV4Artifact(
+        { header: sess.header, inheritedEventCount: 0, events: sess.snapshotEvents() },
+        dshSession.KNOWN_SESSION_EVENT_TYPES
+      )
+    },
+  })
 })
