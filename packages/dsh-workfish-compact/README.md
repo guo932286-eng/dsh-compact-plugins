@@ -25,17 +25,17 @@
 
 ## 快速安装
 
-从下方任意镜像下载 `dsh-workfish-compact-0.2.0.tgz`：
+从下方任意镜像下载 `dsh-workfish-compact-0.2.2.tgz`：
 - **国内免梯子直链（Gitee 发行版）**：https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases
 - **GitHub Releases**：https://github.com/guo932286-eng/dsh-compact-plugins/releases
 
 下载后安装并重启 DSH 即可：
 
 ```sh
-dsh plugin --profile web add ./dsh-workfish-compact-0.2.0.tgz
+dsh plugin --profile web add ./dsh-workfish-compact-0.2.2.tgz
 ```
 
-- **网页端设置页**：进入 DSH 设置 →「**工具鱼记忆压缩**」（受宿主 `connection.requestRejection`、同源 `Origin` 与 `Content-Type: application/json` 护栏保护），支持总开关、自动/仅手动模式切换、`hybrid / work / companion` 风格切换、跨会话检视与选区预览/压缩、一键跨会话回查原话、一键零 Token 自检、二级合拢参数与调试日志（路径自动脱敏显示）。
+- **网页端设置页**：进入 DSH 设置 →「**工具鱼记忆压缩**」（受宿主 `connection.requestRejection`、同源 `Origin` 与 `Content-Type: application/json` 护栏保护），支持总开关、自动/仅手动模式切换、`hybrid / work / companion` 风格切换、跨会话检视与选区预览/压缩、**「🛡️ 尾巴筛查 / 防循环排毒」双模式清理（`彻底移除 0 Token 蒸发` + `强压选中尾巴` 含工程锚点补漏）**、**「🚀 一键检查更新/安全升级与 Gitee/GitHub 手动跳转下载」**、一键跨会话回查原话、一键零 Token 自检、二级合拢参数与调试日志（路径自动脱敏显示）。
 - **手机端 `dsh-go` 原生面板**：在会话页或功能抽屉打开「工具鱼记忆压缩」面板，一键开关、切档位（含「自检 2k / 2轮」）、一键自检、切手动模式或绑定会话。
 - **对话工具**：`workfish_compact_config`（支持 `status / on / off / bind / unbind / bind_workdir / unbind_workdir / set / compact_now / recall / self_check`；严格禁止跨会话读写，且 `set` 禁止模型改写 `targetMode / summaryPrompt / summarizationProvider / summarizationModel / ignoreSourceKinds` 等高敏感配置，相关高级项请在网页设置页修改）。
 

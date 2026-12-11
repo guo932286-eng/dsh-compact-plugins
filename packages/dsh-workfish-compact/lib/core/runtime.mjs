@@ -14,11 +14,14 @@ import {
 import { createHostLlmSummarizer } from './llm-summarizer.mjs'
 import {
   PLUGIN_NAME,
+  buildDropTombstoneEvent,
   buildSummaryDetailed,
   buildTombstoneEvent,
+  findOpenTurnStartSeq,
   getActiveSurfaceEvents,
   hasActiveHostCompaction,
   planCompaction,
+  planTailPrune,
   redactSensitiveText,
   selectRunsForRange,
 } from './planner.mjs'
@@ -46,6 +49,7 @@ const RELEVANT_EVENT_TYPES = Object.freeze(
     'compaction/end',
     'request/header',
     'model/selection',
+    'session/title',
   ])
 )
 
@@ -137,6 +141,16 @@ function slimParsedSessionEvent(parsed, maxSeqExclusive) {
   ) {
     return null
   }
+  if (parsed.type === 'session/title') {
+    const title = typeof parsed.data?.title === 'string' ? parsed.data.title : ''
+    if (!title.trim()) return null
+    return {
+      ...(typeof parsed.seq === 'number' ? { seq: parsed.seq } : {}),
+      type: 'session/title',
+      ...(parsed.time !== undefined ? { time: parsed.time } : {}),
+      data: { title },
+    }
+  }
   if (parsed.type === 'request/header') {
     const cfg = parsed.data?.header?.config ?? parsed.data?.config
     const slimCfg =
@@ -178,6 +192,95 @@ function slimParsedSessionEvent(parsed, maxSeqExclusive) {
   return parsed
 }
 
+const SESSION_PATH_CACHE_TTL_MS = 60_000
+const SESSION_PATH_CACHE_MAX = 128
+const SESSION_EVENTS_CACHE_MAX = 4
+const SESSION_EVENTS_CACHE_MAX_EVENTS = 15_000
+
+const sessionPathCache = new Map()
+const sessionEventsCache = new Map()
+
+export function clearSessionReadCache() {
+  sessionPathCache.clear()
+  sessionEventsCache.clear()
+}
+
+function rememberSessionPath(cacheKey, targetFile) {
+  if (sessionPathCache.size >= SESSION_PATH_CACHE_MAX) {
+    const oldest = sessionPathCache.keys().next().value
+    if (oldest !== undefined) sessionPathCache.delete(oldest)
+  }
+  sessionPathCache.set(cacheKey, { file: targetFile, expiresAt: Date.now() + SESSION_PATH_CACHE_TTL_MS })
+}
+
+function resolveSessionArchivePath(sid, sessionsRoot) {
+  const cacheKey = `${sessionsRoot}\0${sid}`
+  const cached = sessionPathCache.get(cacheKey)
+  if (cached && cached.expiresAt > Date.now()) {
+    if (fs.existsSync(cached.file)) return cached.file
+    sessionPathCache.delete(cacheKey)
+  }
+
+  // 优先检查两个直达路径，99% 场景直接命中，避免在 proot / WSL 跨盘下无谓 readdirSync
+  const directCandidates = [
+    path.join(sessionsRoot, `session-${sid}`, 'session.v4.jsonl.zstd'),
+    path.join(sessionsRoot, sid, 'session.v4.jsonl.zstd'),
+  ]
+  for (const candidate of directCandidates) {
+    if (fs.existsSync(candidate)) {
+      rememberSessionPath(cacheKey, candidate)
+      return candidate
+    }
+  }
+
+  let entries = []
+  try {
+    entries = fs.readdirSync(sessionsRoot, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink?.()) continue
+    for (const leaf of [`session-${sid}`, sid]) {
+      const candidate = path.join(sessionsRoot, entry.name, leaf, 'session.v4.jsonl.zstd')
+      if (fs.existsSync(candidate)) {
+        rememberSessionPath(cacheKey, candidate)
+        return candidate
+      }
+    }
+  }
+  return null
+}
+
+function readCachedSessionEvents(targetFile, stat) {
+  const hit = sessionEventsCache.get(targetFile)
+  if (!hit) return null
+  if (hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) {
+    // LRU 刷新
+    sessionEventsCache.delete(targetFile)
+    sessionEventsCache.set(targetFile, hit)
+    return hit.events.slice()
+  }
+  sessionEventsCache.delete(targetFile)
+  return null
+}
+
+function writeCachedSessionEvents(targetFile, stat, events) {
+  if (!stat || !Array.isArray(events) || events.length === 0) return
+  if (events.length > SESSION_EVENTS_CACHE_MAX_EVENTS) return
+  if (sessionEventsCache.has(targetFile)) {
+    sessionEventsCache.delete(targetFile)
+  } else if (sessionEventsCache.size >= SESSION_EVENTS_CACHE_MAX) {
+    const oldest = sessionEventsCache.keys().next().value
+    if (oldest !== undefined) sessionEventsCache.delete(oldest)
+  }
+  sessionEventsCache.set(targetFile, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    events: events.slice(),
+  })
+}
+
 export function readSessionFileEvents(sessionId, dshHome, options = {}) {
   try {
     if (!sessionId || !dshHome) return null
@@ -188,32 +291,33 @@ export function readSessionFileEvents(sessionId, dshHome, options = {}) {
     const sessionsRoot = path.join(dshHome, 'sessions')
     if (!fs.existsSync(sessionsRoot)) return null
 
-    const candidateFiles = [
-      path.join(sessionsRoot, `session-${sid}`, 'session.v4.jsonl.zstd'),
-      path.join(sessionsRoot, sid, 'session.v4.jsonl.zstd'),
-    ]
-    const entries = fs.readdirSync(sessionsRoot, { withFileTypes: true })
-    for (const entry of entries) {
-      if (!entry.isDirectory() && !entry.isSymbolicLink?.()) continue
-      candidateFiles.push(path.join(sessionsRoot, entry.name, `session-${sid}`, 'session.v4.jsonl.zstd'))
-      candidateFiles.push(path.join(sessionsRoot, entry.name, sid, 'session.v4.jsonl.zstd'))
-    }
+    const targetFile = resolveSessionArchivePath(sid, sessionsRoot)
+    if (!targetFile) return null
 
-    let targetFile = null
-    for (const candidate of candidateFiles) {
-      if (fs.existsSync(candidate)) {
-        targetFile = candidate
-        break
+    const maxSeqExclusive = Number.isFinite(options?.maxSeqExclusive)
+      ? options.maxSeqExclusive
+      : undefined
+    const cacheEligible =
+      options?.noCache !== true &&
+      maxSeqExclusive === undefined &&
+      options?.maxCompressedBytes === undefined &&
+      options?.maxOutputBytes === undefined &&
+      typeof options?.onWarning !== 'function'
+
+    let fileStat = null
+    if (cacheEligible) {
+      try {
+        fileStat = fs.statSync(targetFile)
+        const cached = readCachedSessionEvents(targetFile, fileStat)
+        if (cached) return cached
+      } catch {
+        fileStat = null
       }
     }
-    if (!targetFile) return null
 
     const events = []
     let pendingFrameEvents = []
     let eventCapExceeded = false
-    const maxSeqExclusive = Number.isFinite(options?.maxSeqExclusive)
-      ? options.maxSeqExclusive
-      : undefined
 
     const stats = streamZstdFileLinesSync(
       targetFile,
@@ -263,6 +367,9 @@ export function readSessionFileEvents(sessionId, dshHome, options = {}) {
     }
     if (stats.bombDetected || stats.limitExceeded) {
       return null
+    }
+    if (cacheEligible && fileStat && events.length > 0) {
+      writeCachedSessionEvents(targetFile, fileStat, events)
     }
     return events.length ? events : null
   } catch {
@@ -779,6 +886,357 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       reason: runsToDo.length < selectedRuns.length ? 'compacted_partial' : 'compacted',
       plan,
       tombstones,
+    }
+  } finally {
+    if (shouldLock) {
+      inFlight.delete(normSid)
+    }
+  }
+}
+
+export async function runTailPruneForSession(ctx, session, options = {}) {
+  const sessionId = resolveSessionId(session)
+  const cwd = resolveSessionCwd(session)
+  const normSid = normalizeSid(sessionId)
+  const inFlight = getInFlightSet(options)
+  const shouldLock = Boolean(normSid) && !options.dryRun && !options.lockHeldByCaller
+
+  if (shouldLock) {
+    if (inFlight.has(normSid)) {
+      return { executed: false, reason: 'in_flight', tombstones: [] }
+    }
+    inFlight.add(normSid)
+  }
+
+  try {
+    const dshHome = resolveDshHome(ctx, options.dshHome)
+    const configPath = resolveConfigPath(ctx, { configPath: options.configPath, dshHome })
+    const config = loadConfig(configPath)
+    const effectiveConfig = normalizeConfig({
+      ...config,
+      ...(typeof options.useLlm === 'boolean' ? { useLlm: options.useLlm } : {}),
+    })
+    if (Number.isFinite(options.llmTimeoutMs) && options.llmTimeoutMs >= 20) {
+      effectiveConfig.llmTimeoutMs = Math.floor(options.llmTimeoutMs)
+    }
+    const dbg = createLogger(
+      resolveDebugLogPath(ctx, effectiveConfig, { ...options, configPath, dshHome })
+    )
+
+    if (!effectiveConfig.enabled && !options.forceRun) {
+      return { executed: false, reason: 'disabled', tombstones: [] }
+    }
+
+    if (!normSid) {
+      return {
+        executed: false,
+        reason: 'not_target_session',
+        matchReason: 'missing_session_id',
+        tombstones: [],
+      }
+    }
+
+    if (!options.forceTargetMatch) {
+      if (options.manualTrigger) {
+        if (effectiveConfig.excludeSessionIds.includes(normSid)) {
+          dbg(`尾巴清理被拒：会话 ${normSid} 处于排除列表`)
+          return {
+            executed: false,
+            reason: 'not_target_session',
+            matchReason: 'excluded',
+            tombstones: [],
+          }
+        }
+        if (
+          !effectiveConfig.sessionIds.includes(normSid) &&
+          cwd &&
+          isPathInside(cwd, path.join(dshHome, 'fishbowl-town'))
+        ) {
+          dbg(`尾巴清理跳过：会话 ${normSid} 为鱼缸小镇临时会话`)
+          return {
+            executed: false,
+            reason: 'not_target_session',
+            matchReason: 'ephemeral_town_session',
+            tombstones: [],
+          }
+        }
+      } else {
+        const match = matchTargetSession(
+          { sessionId, cwd },
+          effectiveConfig,
+          {
+            ctx,
+            dshHome,
+            fishHomeDir: options.fishHomeDir,
+            perchHomeDir: options.perchHomeDir,
+            homeJsonPath: options.homeJsonPath,
+            lockJsonPath: options.lockJsonPath,
+          }
+        )
+        if (!match.matched) {
+          return {
+            executed: false,
+            reason: 'not_target_session',
+            matchReason: match.reason,
+            tombstones: [],
+          }
+        }
+      }
+    }
+
+    const events = await resolveSessionEvents(
+      ctx,
+      session,
+      sessionId,
+      options.getEvents,
+      dshHome,
+      options
+    )
+    if (!Array.isArray(events) || events.length === 0) {
+      return { executed: false, reason: 'no_events', tombstones: [] }
+    }
+
+    if (!options.dryRun) {
+      if (hasActiveHostCompaction(events)) {
+        dbg(`跳过尾巴清理 ${normSid}：检测到宿主原生压缩正在进行（compaction/start 未闭合）`)
+        return {
+          executed: false,
+          reason: 'host_compaction_active',
+          error: '宿主原生压缩正在进行中，已自动让路以避免冲突。',
+          tombstones: [],
+        }
+      }
+      if (findOpenTurnStartSeq(events) !== null) {
+        dbg(`跳过尾巴清理 ${normSid}：检测到当前仍有未闭合轮次（turn/start）`)
+        return {
+          executed: false,
+          reason: 'open_turn_active',
+          error: '当前会话正在生成中（存在未闭合轮次），请等待本轮结束后再执行清理。',
+          tombstones: [],
+        }
+      }
+    }
+
+    const mode = options.mode === 'compact' ? 'compact' : 'drop'
+    const prunePlan = planTailPrune(events, options.seqs, effectiveConfig, {
+      maxSeqs: options.maxSeqs,
+    })
+    if (!prunePlan.ok) {
+      return {
+        executed: false,
+        mode,
+        reason: prunePlan.reason,
+        error: prunePlan.error,
+        plan: prunePlan,
+        tombstones: [],
+      }
+    }
+
+    const llm = options.llm ?? ctx?.llm ?? null
+    let effectiveSummarizer = null
+    if (mode === 'compact') {
+      if (typeof options.summarizer === 'function') {
+        effectiveSummarizer = options.summarizer
+      } else if (effectiveConfig.useLlm && llm) {
+        effectiveSummarizer = createHostLlmSummarizer({
+          llm,
+          session,
+          events,
+          config: effectiveConfig,
+          sessionId,
+          log: (msg) => dbg(msg),
+        })
+      }
+    }
+
+    if (options.dryRun) {
+      const previews = []
+      for (const seg of prunePlan.segments) {
+        if (mode === 'drop') {
+          previews.push({
+            startSeq: seg.startSeq,
+            endSeq: seg.endSeq,
+            displayStartSeq: seg.displayStartSeq,
+            displayEndSeq: seg.displayEndSeq,
+            nodeCount: seg.nodeCount,
+            rawChars: seg.rawChars,
+            reasoningChars: seg.reasoningChars,
+            afterChars: 0,
+            savedTextChars: seg.rawChars,
+            savedReasoningChars: seg.reasoningChars,
+            summarizer: 'drop',
+            origin: 'drop',
+            text: '',
+          })
+        } else {
+          const summaryResult = await buildSummaryDetailed(
+            seg,
+            effectiveConfig,
+            effectiveSummarizer
+          )
+          previews.push({
+            startSeq: seg.startSeq,
+            endSeq: seg.endSeq,
+            displayStartSeq: seg.displayStartSeq,
+            displayEndSeq: seg.displayEndSeq,
+            nodeCount: seg.nodeCount,
+            rawChars: seg.rawChars,
+            reasoningChars: seg.reasoningChars,
+            afterChars: summaryResult.text.length,
+            savedTextChars: Math.max(0, seg.rawChars - summaryResult.text.length),
+            savedReasoningChars: seg.reasoningChars,
+            summarizer: summaryResult.summarizer || 'local',
+            origin: summaryResult.origin || 'local',
+            ...(summaryResult.model ? { model: summaryResult.model } : {}),
+            ...(summaryResult.fallbackReason
+              ? { fallbackReason: summaryResult.fallbackReason }
+              : {}),
+            text: summaryResult.text,
+          })
+        }
+      }
+      return {
+        executed: false,
+        dryRun: true,
+        mode,
+        reason: 'dry_run',
+        plan: prunePlan,
+        previews,
+        tombstones: [],
+      }
+    }
+
+    const tombstones = []
+    let releasedTextChars = 0
+    let releasedReasoningChars = 0
+    let prunedNodes = 0
+
+    for (const [i, seg] of prunePlan.segments.entries()) {
+      dbg(`尾巴排毒(${mode}) 第 ${i + 1}/${prunePlan.segments.length} 段 seq ${seg.startSeq}-${seg.endSeq}`)
+      let tombstone
+      let afterChars = 0
+      if (mode === 'drop') {
+        tombstone = buildDropTombstoneEvent(seg)
+      } else {
+        const summaryResult = await buildSummaryDetailed(
+          seg,
+          effectiveConfig,
+          effectiveSummarizer
+        )
+        afterChars = summaryResult.text.length
+        tombstone = buildTombstoneEvent(seg, summaryResult.text, {
+          summarizer: summaryResult.summarizer,
+          origin: summaryResult.origin,
+          model: summaryResult.model,
+          fallbackReason: summaryResult.fallbackReason,
+        })
+      }
+
+      const liveEvents = await resolveLiveEventsOnly(
+        ctx,
+        session,
+        sessionId,
+        options.getEvents,
+        dshHome,
+        options
+      )
+      if (!Array.isArray(liveEvents) || liveEvents.length === 0) {
+        dbg(`中止尾巴清理 seq ${seg.startSeq}-${seg.endSeq}：无法获取实时事件以校验并发状态（fail-closed）`)
+        return {
+          executed: tombstones.length > 0,
+          mode,
+          reason: tombstones.length > 0 ? 'pruned_partial' : 'verification_unavailable',
+          plan: prunePlan,
+          tombstones,
+          prunedNodes,
+          releasedTextChars,
+          releasedReasoningChars,
+        }
+      }
+      if (hasActiveHostCompaction(liveEvents)) {
+        dbg(`中止后续尾巴清理：异步阶段宿主启动了原生压缩（compaction/start）`)
+        return {
+          executed: tombstones.length > 0,
+          mode,
+          reason: tombstones.length > 0 ? 'pruned_partial' : 'host_compaction_active',
+          plan: prunePlan,
+          tombstones,
+          prunedNodes,
+          releasedTextChars,
+          releasedReasoningChars,
+        }
+      }
+      if (findOpenTurnStartSeq(liveEvents) !== null) {
+        dbg(`中止后续尾巴清理：会话开始新轮次`)
+        return {
+          executed: tombstones.length > 0,
+          mode,
+          reason: tombstones.length > 0 ? 'pruned_partial' : 'open_turn_active',
+          plan: prunePlan,
+          tombstones,
+          prunedNodes,
+          releasedTextChars,
+          releasedReasoningChars,
+        }
+      }
+      if (!isRunStillOnSurface(session, seg, liveEvents)) {
+        dbg(`跳过尾巴清理 seq ${seg.startSeq}-${seg.endSeq}：surface 已发生变化`)
+        continue
+      }
+
+      let res
+      try {
+        res = await appendTombstoneToSession(ctx, session, sessionId, tombstone, options.appendEvent)
+      } catch (err) {
+        dbg(`尾巴清理写入 seq ${seg.startSeq}-${seg.endSeq} 冲突跳过: ${err?.message ?? String(err)}`)
+        continue
+      }
+      if (!res.appended) {
+        logWarn(
+          ctx,
+          '宿主未暴露会话事件写入接口（appendEvent），已优雅降级跳过写入，不影响主对话。'
+        )
+        return {
+          executed: tombstones.length > 0,
+          mode,
+          reason: res.reason,
+          plan: prunePlan,
+          tombstones,
+          prunedNodes,
+          releasedTextChars,
+          releasedReasoningChars,
+        }
+      }
+
+      tombstones.push(tombstone)
+      prunedNodes += seg.nodeCount
+      releasedTextChars += mode === 'drop' ? seg.rawChars : Math.max(0, seg.rawChars - afterChars)
+      releasedReasoningChars += seg.reasoningChars
+      dbg(`尾巴清理(${mode}) 第 ${i + 1} 段写入成功：移除 ${seg.nodeCount} 个节点`)
+    }
+
+    if (tombstones.length === 0) {
+      return {
+        executed: false,
+        mode,
+        reason: 'skipped_contended_or_changed',
+        plan: prunePlan,
+        tombstones,
+        prunedNodes: 0,
+        releasedTextChars: 0,
+        releasedReasoningChars: 0,
+      }
+    }
+
+    return {
+      executed: true,
+      mode,
+      reason: tombstones.length < prunePlan.segments.length ? 'pruned_partial' : 'pruned',
+      plan: prunePlan,
+      tombstones,
+      prunedNodes,
+      releasedTextChars,
+      releasedReasoningChars,
     }
   } finally {
     if (shouldLock) {

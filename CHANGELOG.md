@@ -1,5 +1,37 @@
 # Changelog
 
+## 2026-12-11（v1.0.9）
+
+- **双插件统一升级至 `dsh-companion-compact@0.2.2` / `dsh-workfish-compact@0.2.2`（会话真实标题识别 + 网页端一键升级与手动跳转下载）**：
+  - **新增插件内一键检查更新、下载校验与安全升级（`GET /update/status`、`POST /update/check`、`POST /update/download`、`POST /update/install`）**：
+    - 网页工作台顶部新增版本徽章、「检查更新」、「手动下载 ↗」与「版本/升级」折叠卡片（仅限受鉴权保护的网页工作台人工操作，严禁暴露给 AI 工具）；
+    - 默认优先查询 **Gitee Releases（国内免梯子镜像）** 并在不可达时自动切换 **GitHub Releases**，下载过程强制执行官方域名白名单（含逐跳重定向校验）、`SHA256SUMS.txt` 校验和比对以及 `gunzip + tar` 解包校验（核验包名、版本号与 `lib/index.js` 入口），失败自动清理 `.part` 残档；
+    - Windows 桌面端采用 UTF-16LE BOM `.vbs` 隐藏启动器 + UTF-8 无 BOM `.cmd` 外部脚本（按 PID 等宿主退出 → 备份 → 安装已校验 `.tgz` → 校验新版本 → 失败自动回滚 → 重启宿主）；Linux / macOS 支持原地更新 profile 依赖（失败自动回滚）并提示重启生效；本地 `link:` / 源码目录开发版自动识别并禁止覆盖；
+    - **始终提供手动跳转下载入口**：无论是否检查更新或是否支持原地自动安装，均提供 Gitee 发行版（国内免梯子）与 GitHub Releases 跳转按钮、新版 `.tgz` 直链下载按钮以及一键复制手动安装命令。
+  - **修复网页工作台会话列表与检视页显示「未命名会话」问题**：
+    - 接入 DSH 宿主 `sessionQuery.readTitleSnapshots(ids)` 批量拉取冷/活会话标题，并依次结合活跃会话 `sessionTitle.get(live)` 服务与 `session/title` 事件流兜底；
+    - `readSessionFileEvents` 流式瘦身读取冷 `.zstd` 会话归档时同步保留 `session/title` 事件，确保列表展示、标题搜索、检视与尾巴排毒弹窗均可准确显示左侧边栏同款对话名称。
+  - **冷会话低 I/O 与缓存优化**：
+    - `readSessionFileEvents` 优先直查归档路径（99% 场景免 `readdirSync` 全目录扫描），并新增基于 `(mtimeMs, size)` 的 4 会话轻量 LRU 缓存（单条上限 15,000 事件防低内存设备 OOM，文件变动自动失效）；
+    - `/session/inspect` 与 `/session/tail` 改为单会话按需读取元信息与标题，避免每次切换会话重复触发全量 `listSessions`。
+
+## 2026-12-11（v1.0.8）
+
+- **双插件统一升级至 `dsh-companion-compact@0.2.1` / `dsh-workfish-compact@0.2.1`（「尾巴筛查 / 防循环手动排毒」与思考链统计修复）**：
+  - **新增网页工作台「🛡️ 尾巴筛查 / 防循环排毒」工作台与接口（`GET /session/tail`、`POST /session/prune`）**：
+    - 支持直接检视处于 `keepRecentTurns` 保护区内的最近 N 轮活跃上下文（默认 20 轮，可按 10/20/50 切换），纯本地零成本扫描并标注 🔴 `仅思考/空正文`、🟠 `疑似思考复读` / `疑似正文复读`、🟡 `工具报错` / `工具大载荷` 与 🔒 `系统保护` 状态，并提供「一键勾选异常项」与「按整轮勾选」；
+  - **双模式手动排毒（双模式全支持 + 先预览后二次确认）**：
+    - **模式一：`彻底移除（0 Token 蒸发）`（`mode: "drop"`）**：写入空内容 `user/message`（`content: []`）+ `surfaceOp: replace` 墓碑，使目标历史在模型上下文中 **0 Token 彻底抹除**（聊天UI原件 100% 保留），且从常规自动压缩 `tombGroups` 与 `rollup` 中自动隔离，防止空壳合并将已移除片段重新唤醒；
+    - **模式二：`强压选中尾巴`（`mode: "compact"`）**：绕过 `keepRecentTurns` 保护线，强制将选中的尾部片段压缩为精炼备忘（`dsh-workfish-compact` 同步支持工程锚点抽取与折后补漏）；
+  - **四重安全护栏与权限边界**：
+    - 系统提示词（`system/message`）、最新 `runtime-context` / `agent-instructions` / `skill-catalog` 与工具声明变更事件自动硬锁定禁止删除；
+    - 勾选 `tool-call` 或 `tool/result` 时，前后端自动按 `toolCallId` 将整组工具调用与返回原子配对连选，并在每个安全连续段上独立校验 `sourceEventSeqs`；
+    - 检测到未闭合活跃轮次（`turn/start` 未闭合）或宿主 `compaction/start` 进行中时拒绝写入并提示让路；
+    - **仅限受鉴权保护的人类网页工作台操作**，严禁向 AI 对话工具 Schema 暴露删改能力；
+  - **修复空正文长思考虚抬字符统计问题 + 新增自检项**：
+    - `extractEventText` / `getEventCharLength` 彻底剥离 `reasoning` 思考链，并新增 `activeReasoningChars` 独立统计，防止近期仅思考无正文的异常输出虚抬字符计数、误触压缩把早期正常记忆提前压掉；
+    - 一键自检新增 `tail_detox_and_drop_guard` 校验项（陪伴版总计 6 项、工具鱼版总计 7 项），并新增真实 `@deepseek-ai/dsh-session` + `@deepseek-ai/dsh-session-format-v3-to-v4` 宿主契约测试。
+
 ## 2026-12-10（v1.0.7）
 
 ### `dsh-companion-compact` v0.2.0 & `dsh-workfish-compact` v0.2.0（默认记忆保留配额大幅优化与回复额度界面透出，两版同步）

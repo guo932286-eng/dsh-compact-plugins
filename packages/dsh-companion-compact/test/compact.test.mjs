@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import zlib from 'node:zlib'
 
 import {
@@ -21,23 +22,29 @@ import {
 import {
   TOMBSTONE_SOURCE_KIND,
   SUMMARY_DISCLAIMER_LINE,
+  buildDropTombstoneEvent,
   buildMergedTombstoneText,
   buildSummary,
   buildSummaryDetailed,
   buildTombstoneEvent,
   computeCutoffSeq,
   describeCandidateRun,
+  extractAssistantReasoningText,
   formatRunForLlm,
   formatSummaryHeader,
   getActiveSurfaceEvents,
+  getEventCharLength,
   hasDialogueContent,
   hasSummarySourceTag,
   hasTombstoneNoise,
   inspectSessionSurface,
+  inspectTailSurface,
+  isDropTombstone,
   isEmptyShellTombstoneText,
   isMachineNoiseUserEvent,
   isRollupTombstone,
   isSurfaceEvent,
+  planTailPrune,
   recallRawEvents,
   redactSensitiveText,
   validateAndCleanLlmSummary,
@@ -56,6 +63,23 @@ import {
   selectLightestEffort,
 } from '../lib/core/llm-summarizer.mjs'
 import { createNativePanel } from '../lib/core/native-panel.mjs'
+import { clearSessionReadCache } from '../lib/core/runtime.mjs'
+import {
+  buildManualLinks,
+  buildWindowsInstallScript,
+  classifySpec,
+  compareVersions,
+  encodeUtf16LeWithBom,
+  inspectPackageTarball,
+  isAllowedReleaseUrl,
+  parseSha256Sums,
+  profileDirOf,
+} from '../lib/core/self-update.mjs'
+import {
+  extractTitleFromEvents,
+  listSessions,
+  resolveLiveSessionTitle,
+} from '../lib/core/sessions.mjs'
 import { createHandler } from '../lib/web-api.mjs'
 import {
   COMPANION_COMPACT_CONFIG_SCHEMA,
@@ -70,6 +94,7 @@ import {
   readSessionFileEvents,
   runCompactionForSession,
   runSelfCheck,
+  runTailPruneForSession,
 } from '../lib/index.js'
 
 function createTempDir() {
@@ -2640,5 +2665,1017 @@ test('18. v0.2.0 默认记忆配额升级（4000 / 300 / 2 / 5000）、防挤空
   assert.equal(sc.ok, true)
   assert.match(sc.checks[0].detail, /回复=320字\/2句/)
 
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('19. v0.2.1 尾巴筛查、思考链剥离、工具配对保护与双模式排毒（drop 0-Token / compact 强压 + 宿主契约验证）', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+  saveConfig(
+    {
+      enabled: true,
+      targetMode: 'all',
+      keepRecentTurns: 8,
+      thresholdChars: 20000,
+      useLlm: false,
+    },
+    configPath
+  )
+
+  // 1. 工具 Schema 绝不暴露 prune / drop 权限给 AI
+  const actionEnum = COMPANION_COMPACT_CONFIG_SCHEMA.properties.action.enum
+  assert.equal(actionEnum.includes('prune'), false)
+  assert.equal(actionEnum.includes('drop'), false)
+
+  // 2. 构造完整包含系统提示、工具声明增量、多轮正常对话、多工具并发配对、最新 runtime-context 与思考循环的日志
+  const loopReasoning = '思考循环陷入死胡同：先确认刚才的方案，不对还得重算一次。'.repeat(16)
+  const loopText = '复读正文片段：这一句被反复生成了多次导致尾巴污染。'.repeat(14)
+  const events = [
+    {
+      seq: 0,
+      type: 'system/message',
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'sys-0',
+          role: 'system',
+          content: [{ type: 'text', text: 'You are a helpful companion.' }],
+          source: { kind: 'system-prompt' },
+        },
+      },
+    },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'step/start', data: { turn: 1, step: 1 } },
+    {
+      seq: 3,
+      type: 'user/message',
+      time: 1796900000000,
+      surfaceOp: 'append',
+      data: {
+        id: 'u-1',
+        role: 'user',
+        content: [{ type: 'text', text: '帮我查一下今天行程，记住周六要去植物园。' }],
+        source: { kind: 'user' },
+      },
+    },
+    {
+      seq: 4,
+      type: 'assistant/message',
+      time: 1796900001000,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        stream: [],
+        message: {
+          id: 'a-1',
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: '先调用工具查询日历与天气。' },
+            { type: 'tool-call', id: 'c1', name: 'calendar_get', arguments: '{"day":"sat"}' },
+            { type: 'tool-call', id: 'c2', name: 'weather_get', arguments: '{"day":"sat"}' },
+          ],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    },
+    { seq: 5, type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'calendar_get', arguments: '{"day":"sat"}' } },
+    { seq: 6, type: 'tool/call', data: { turn: 1, step: 1, callId: 'c2', name: 'weather_get', arguments: '{"day":"sat"}' } },
+    {
+      seq: 7,
+      type: 'tool/result',
+      time: 1796900002000,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        error: { message: 'timeout' },
+        message: {
+          id: 'tr-1',
+          role: 'tool',
+          toolCallId: 'c1',
+          isError: true,
+          content: [{ type: 'text', text: 'Error: calendar service timeout' }],
+          source: { kind: 'tool', callId: 'c1' },
+        },
+      },
+    },
+    {
+      seq: 8,
+      type: 'tool/result',
+      time: 1796900003000,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'tr-2',
+          role: 'tool',
+          toolCallId: 'c2',
+          content: [{ type: 'text', text: '天气大payload：' + '晴朗微风适合出门散步。'.repeat(320) }],
+          source: { kind: 'tool', callId: 'c2' },
+        },
+      },
+    },
+    { seq: 9, type: 'step/end', data: { turn: 1, step: 1 } },
+    { seq: 10, type: 'step/start', data: { turn: 1, step: 2 } },
+    {
+      seq: 11,
+      type: 'assistant/message',
+      time: 1796900004000,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 2,
+        stream: [],
+        message: {
+          id: 'a-1b',
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: '整理好回复给用户。' },
+            { type: 'text', text: '记好啦，周六天气晴朗，我们去植物园！' },
+          ],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    },
+    { seq: 12, type: 'step/end', data: { turn: 1, step: 2 } },
+    { seq: 13, type: 'turn/end', data: { turn: 1 } },
+    // Turn 2: 含最新 runtime-context、空正文长思考循环与复读正文
+    { seq: 14, type: 'turn/start', data: { turn: 2 } },
+    { seq: 15, type: 'step/start', data: { turn: 2, step: 1 } },
+    {
+      seq: 16,
+      type: 'user/message',
+      surfaceOp: 'append',
+      data: {
+        id: 'rc-latest',
+        role: 'user',
+        content: [{ type: 'text', text: 'Current runtime context: 2026-12-11' }],
+        source: { kind: 'runtime-context' },
+      },
+    },
+    {
+      seq: 17,
+      type: 'user/message',
+      time: 1796900010000,
+      surfaceOp: 'append',
+      data: {
+        id: 'u-2',
+        role: 'user',
+        content: [{ type: 'text', text: '再顺便看看明天有什么安排。' }],
+        source: { kind: 'user' },
+      },
+    },
+    {
+      seq: 18,
+      type: 'assistant/message',
+      time: 1796900011000,
+      surfaceOp: 'append',
+      data: {
+        turn: 2,
+        step: 1,
+        stream: [],
+        message: {
+          id: 'a-2',
+          role: 'assistant',
+          content: [{ type: 'reasoning', text: loopReasoning.repeat(12) }],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    },
+    { seq: 19, type: 'step/end', data: { turn: 2, step: 1 } },
+    { seq: 20, type: 'turn/end', data: { turn: 2 } },
+    // Turn 3: 用于测试 compact 强压模式
+    { seq: 21, type: 'turn/start', data: { turn: 3 } },
+    { seq: 22, type: 'step/start', data: { turn: 3, step: 1 } },
+    {
+      seq: 23,
+      type: 'user/message',
+      time: 1796900020000,
+      surfaceOp: 'append',
+      data: {
+        id: 'u-3',
+        role: 'user',
+        content: [{ type: 'text', text: '记住我下午三点要开组会。' }],
+        source: { kind: 'user' },
+      },
+    },
+    {
+      seq: 24,
+      type: 'assistant/message',
+      time: 1796900021000,
+      surfaceOp: 'append',
+      data: {
+        turn: 3,
+        step: 1,
+        stream: [],
+        message: {
+          id: 'a-3',
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: '仅内部草稿思考内容' },
+            { type: 'text', text: loopText },
+          ],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    },
+    { seq: 25, type: 'step/end', data: { turn: 3, step: 1 } },
+    { seq: 26, type: 'turn/end', data: { turn: 3 } },
+  ]
+
+  // 验证思考链不虚抬正文长度统计
+  assert.equal(getEventCharLength(events[18]), 0)
+  assert.ok(extractAssistantReasoningText(events[18]).length > 5000)
+
+  const liveSession = {
+    id: 'tail-detox-sess',
+    header: { id: 'tail-detox-sess', cwd: tmpDir },
+    snapshotEvents: () => events,
+    appendEvent: async (tombstone) => {
+      events.push({ ...tombstone, seq: events.length })
+    },
+  }
+  const fakeCtx = {
+    get(key) {
+      if (key === 'connection') return { requestRejection: () => 0 }
+      if (key === 'dshHomePath') return () => dshHome
+      if (key === 'sessions') {
+        return {
+          get: (id) => (id === 'tail-detox-sess' ? liveSession : null),
+          list: () => [{ id: 'tail-detox-sess', title: '排毒测试会话', cwd: tmpDir }],
+        }
+      }
+      return null
+    },
+  }
+  const handler = createHandler(fakeCtx, { configPath, dshHome })
+
+  // 3. GET /session/tail 准确识别风险与锁定节点，工具调用不误报空正文
+  const tailRes = await mockHttpCall(
+    handler,
+    'GET',
+    '/companion-compact/api/session/tail?sessionId=tail-detox-sess&turns=10'
+  )
+  assert.equal(tailRes.status, 200)
+  const tail = tailRes.json.data
+  assert.equal(tail.metrics.emptyAssistantCount, 1)
+  assert.ok(tail.metrics.reasoningLoopCount >= 1)
+  assert.equal(tail.metrics.toolErrorCount, 1)
+  assert.equal(tail.metrics.largeToolCount, 1)
+
+  const allTailNodes = tail.turns.flatMap((t) => t.nodes)
+  const sysNode = allTailNodes.find((n) => n.seq === 0)
+  const rcNode = allTailNodes.find((n) => n.seq === 16)
+  const toolCallAsst = allTailNodes.find((n) => n.seq === 4)
+  const errToolRes = allTailNodes.find((n) => n.seq === 7)
+  const emptyLoopAsst = allTailNodes.find((n) => n.seq === 18)
+  const textLoopAsst = allTailNodes.find((n) => n.seq === 24)
+
+  assert.equal(sysNode.deletable, false)
+  assert.equal(sysNode.lockReason, 'system_prompt')
+  assert.equal(rcNode.deletable, false)
+  assert.equal(rcNode.lockReason, 'latest_runtime_context')
+  assert.equal(toolCallAsst.riskFlags.some((f) => f.code === 'empty_assistant'), false)
+  assert.deepEqual(toolCallAsst.pairSeqs, [4, 7, 8])
+  assert.deepEqual(errToolRes.pairSeqs, [4, 7, 8])
+  assert.equal(emptyLoopAsst.riskFlags.some((f) => f.code === 'empty_assistant'), true)
+  assert.equal(emptyLoopAsst.riskFlags.some((f) => f.code === 'reasoning_loop'), true)
+  assert.equal(textLoopAsst.riskFlags.some((f) => f.code === 'text_loop'), true)
+  assert.ok(tail.anomalySeqs.includes(18))
+  assert.ok(tail.anomalySeqs.includes(24))
+  assert.deepEqual(tail.heavyToolSeqs, [4, 7, 8])
+
+  // 4. 校验保护护栏：缺少 confirm / 全受保护节点 / 活跃未闭合轮次
+  const noConfirm = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/prune', {
+    sessionId: 'tail-detox-sess',
+    seqs: [18],
+    mode: 'drop',
+  })
+  assert.equal(noConfirm.status, 409)
+  assert.equal(noConfirm.json.code, 'confirm-required')
+
+  const onlyProtected = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/prune', {
+    sessionId: 'tail-detox-sess',
+    seqs: [0, 16],
+    mode: 'drop',
+    dryRun: true,
+  })
+  assert.equal(onlyProtected.status, 409)
+  assert.equal(onlyProtected.json.code, 'all_selected_protected')
+
+  // 5. 测试仅勾 1 条 tool/result (seq 7) + 混合最新 runtime-context (seq 16) + seq 17, 18：
+  //    应当自动原子扩展工具配对 [4, 7, 8]，跳过锁定的 seq 16，并自动拆分成 [4,7,8] 与 [17,18] 两段！
+  const dryDrop = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/prune', {
+    sessionId: 'tail-detox-sess',
+    seqs: [7, 16, 17, 18],
+    mode: 'drop',
+    dryRun: true,
+  })
+  assert.equal(dryDrop.status, 200)
+  assert.equal(dryDrop.json.data.segmentCount, 2)
+  assert.deepEqual(dryDrop.json.data.autoExpandedSeqs, [4, 8])
+  assert.deepEqual(dryDrop.json.data.skippedLockedSeqs, [16])
+  assert.equal(dryDrop.json.data.totalAfterChars, 0)
+  assert.ok(dryDrop.json.data.savedReasoningChars > 5000)
+
+  // 执行模式一（彻底移除 0 Token）
+  const execDrop = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/prune', {
+    sessionId: 'tail-detox-sess',
+    seqs: [7, 16, 17, 18],
+    mode: 'drop',
+    dryRun: false,
+    confirm: true,
+  })
+  assert.equal(execDrop.status, 200)
+  assert.equal(execDrop.json.data.result.executed, true)
+  assert.equal(execDrop.json.data.result.count, 2)
+  assert.equal(execDrop.json.data.result.tombstones[0].chars, 0)
+  assert.equal(execDrop.json.data.result.tombstones[0].origin, 'drop')
+
+  const surfaceAfterDrop = getActiveSurfaceEvents(events)
+  assert.equal(surfaceAfterDrop.some((e) => e.seq === 4 || e.seq === 7 || e.seq === 8), false)
+  assert.equal(surfaceAfterDrop.some((e) => e.seq === 16), true)
+  assert.equal(surfaceAfterDrop.some((e) => e.seq === 17 || e.seq === 18), false)
+  assert.ok(surfaceAfterDrop.filter((e) => isDropTombstone(e)).length === 2)
+
+  // planCompaction 绝不能把 drop 占位重新膨胀成文本摘要
+  const planAfterDrop = planCompaction(events, {
+    enabled: true,
+    thresholdChars: 999999,
+    keepRecentTurns: 2,
+  })
+  assert.equal(planAfterDrop.runs.length, 0)
+
+  // recallRawEvents 仍可从底层归档无损找回被移除的原话
+  const recalled = await mockHttpCall(
+    handler,
+    'GET',
+    '/companion-compact/api/session/recall?sessionId=tail-detox-sess&startSeq=17&endSeq=18'
+  )
+  assert.equal(recalled.status, 200)
+  assert.match(recalled.json.data.text, /明天有什么安排/)
+
+  // 6. 测试模式二（强压选中尾巴）：绕过 keepRecentTurns 与 MIN_RUN_CHARS，剥离思考链并压成备忘
+  const dryCompact = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/prune', {
+    sessionId: 'tail-detox-sess',
+    seqs: [23, 24],
+    mode: 'compact',
+    dryRun: true,
+    useLlm: false,
+  })
+  assert.equal(dryCompact.status, 200)
+  assert.equal(dryCompact.json.data.segmentCount, 1)
+  assert.match(dryCompact.json.data.previews[0].text, /下午三点要开组会/)
+  assert.equal(dryCompact.json.data.previews[0].text.includes('仅内部草稿思考内容'), false)
+
+  const execCompact = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/prune', {
+    sessionId: 'tail-detox-sess',
+    seqs: [23, 24],
+    mode: 'compact',
+    dryRun: false,
+    confirm: true,
+    useLlm: false,
+  })
+  assert.equal(execCompact.status, 200)
+  assert.equal(execCompact.json.data.result.executed, true)
+  assert.match(execCompact.json.data.result.tombstones[0].text, /下午三点要开组会/)
+  const surfaceAfterCompact = getActiveSurfaceEvents(events)
+  assert.equal(surfaceAfterCompact.some((e) => e.seq === 23 || e.seq === 24), false)
+
+  // 7. 未闭合活跃轮次护栏：追加 turn/start 后禁止清理活跃轮次
+  events.push({ seq: events.length, type: 'turn/start', data: { turn: 4 } })
+  const openTurnSeq = events.length
+  events.push({
+    seq: openTurnSeq,
+    type: 'user/message',
+    surfaceOp: 'append',
+    data: {
+      id: 'u-open',
+      role: 'user',
+      content: [{ type: 'text', text: '正在生成中的消息' }],
+      source: { kind: 'user' },
+    },
+  })
+  const openBlocked = await mockHttpCall(handler, 'POST', '/companion-compact/api/session/prune', {
+    sessionId: 'tail-detox-sess',
+    seqs: [openTurnSeq],
+    mode: 'drop',
+    dryRun: true,
+  })
+  assert.equal(openBlocked.status, 409)
+  assert.equal(openBlocked.json.code, 'open_turn_protected')
+
+  // 8. 若本机安装了真实 DSH 宿主运行时，在真实 Session + V4 持久化校验器上验证双模式 0 报错
+  if (fs.existsSync('/opt/dsh/node_modules/@deepseek-ai/dsh-session/lib/index.js')) {
+    const dshSession = await import('/opt/dsh/node_modules/@deepseek-ai/dsh-session/lib/index.js')
+    const realSeed = [
+      { type: 'turn/start', seq: 0, time: Date.now(), data: { turn: 1 } },
+      { type: 'step/start', seq: 1, time: Date.now(), data: { turn: 1, step: 1 } },
+      {
+        type: 'system/message',
+        seq: 2,
+        time: Date.now(),
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            id: 'rs-0',
+            role: 'system',
+            content: [{ type: 'text', text: 'system prompt' }],
+            source: { kind: 'system-prompt' },
+          },
+        },
+      },
+      {
+        type: 'user/message',
+        seq: 3,
+        time: Date.now(),
+        surfaceOp: 'append',
+        data: {
+          id: 'ru-1',
+          role: 'user',
+          content: [{ type: 'text', text: '请帮我运行一下检查' }],
+          source: { kind: 'user' },
+        },
+      },
+      {
+        type: 'assistant/message',
+        seq: 4,
+        time: Date.now(),
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          step: 1,
+          stream: [],
+          message: {
+            id: 'ra-1',
+            role: 'assistant',
+            content: [
+              { type: 'reasoning', text: '需要调工具' },
+              { type: 'tool-call', id: 'rc1', name: 'check', arguments: '{}' },
+            ],
+            source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+          },
+        },
+      },
+      { type: 'tool/call', seq: 5, time: Date.now(), data: { turn: 1, step: 1, callId: 'rc1', name: 'check', arguments: '{}' } },
+      {
+        type: 'tool/result',
+        seq: 6,
+        time: Date.now(),
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            id: 'rtr-1',
+            role: 'tool',
+            toolCallId: 'rc1',
+            content: [{ type: 'text', text: 'check passed' }],
+            source: { kind: 'tool', callId: 'rc1' },
+          },
+        },
+      },
+      { type: 'step/end', seq: 7, time: Date.now(), data: { turn: 1, step: 1 } },
+      { type: 'step/start', seq: 8, time: Date.now(), data: { turn: 1, step: 2 } },
+      {
+        type: 'assistant/message',
+        seq: 9,
+        time: Date.now(),
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          step: 2,
+          stream: [],
+          message: {
+            id: 'ra-2',
+            role: 'assistant',
+            content: [{ type: 'reasoning', text: '死循环'.repeat(200) }],
+            source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+          },
+        },
+      },
+      { type: 'step/end', seq: 10, time: Date.now(), data: { turn: 1, step: 2 } },
+      { type: 'turn/end', seq: 11, time: Date.now(), data: { turn: 1 } },
+      { type: 'turn/start', seq: 12, time: Date.now(), data: { turn: 2 } },
+      { type: 'step/start', seq: 13, time: Date.now(), data: { turn: 2, step: 1 } },
+      {
+        type: 'user/message',
+        seq: 14,
+        time: Date.now(),
+        surfaceOp: 'append',
+        data: {
+          id: 'ru-2',
+          role: 'user',
+          content: [{ type: 'text', text: '记得明天买咖啡' }],
+          source: { kind: 'user' },
+        },
+      },
+      {
+        type: 'assistant/message',
+        seq: 15,
+        time: Date.now(),
+        surfaceOp: 'append',
+        data: {
+          turn: 2,
+          step: 1,
+          stream: [],
+          message: {
+            id: 'ra-3',
+            role: 'assistant',
+            content: [{ type: 'text', text: '好，记住明天买咖啡。' }],
+            source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+          },
+        },
+      },
+      { type: 'step/end', seq: 16, time: Date.now(), data: { turn: 2, step: 1 } },
+      { type: 'turn/end', seq: 17, time: Date.now(), data: { turn: 2 } },
+    ]
+    const realSession = dshSession.Session.create('real-host-prune', realSeed, {
+      version: 4,
+      id: 'real-host-prune',
+      createdAt: Date.now(),
+      cwd: tmpDir,
+      isSeeded: false,
+      delegationDepth: 0,
+    })
+
+    // 真实 Session 上执行 drop 模式（只传 tool/result seq=6 与空循环 seq=9）
+    const realDrop = await runTailPruneForSession(fakeCtx, realSession, {
+      configPath,
+      dshHome,
+      seqs: [6, 9],
+      mode: 'drop',
+      dryRun: false,
+      forceTargetMatch: true,
+    })
+    assert.equal(realDrop.executed, true)
+    // Session.create(..., isSeeded:false) 会在 seq=18 插入 session/end-seed；4 与 6 配对，[4, 6, 9] 合并为 1 段并生成 seq=19
+    assert.deepEqual([...realSession.surface.nodes], [2, 3, 19, 14, 15])
+    const derivedAfterDrop = realSession.deriveMessages()
+    assert.deepEqual(derivedAfterDrop[2].content, [])
+
+    // 真实 Session 上再执行 compact 模式（强压 turn 2）
+    const realCompact = await runTailPruneForSession(fakeCtx, realSession, {
+      configPath,
+      dshHome,
+      seqs: [14, 15],
+      mode: 'compact',
+      dryRun: false,
+      useLlm: false,
+      forceTargetMatch: true,
+    })
+    assert.equal(realCompact.executed, true)
+    assert.deepEqual([...realSession.surface.nodes], [2, 3, 19, 20])
+    const folded = dshSession.foldSurface(realSession.snapshotEvents())
+    assert.deepEqual(folded.nodes, [2, 3, 19, 20])
+
+    if (fs.existsSync('/opt/dsh/node_modules/@deepseek-ai/dsh-session-format-v3-to-v4/lib/index.js')) {
+      const v4 = await import('/opt/dsh/node_modules/@deepseek-ai/dsh-session-format-v3-to-v4/lib/index.js')
+      v4.restoreReleasedV4Artifact(
+        {
+          header: realSession.header,
+          inheritedEventCount: 0,
+          events: realSession.snapshotEvents(),
+        },
+        dshSession.KNOWN_SESSION_EVENT_TYPES
+      )
+    }
+  }
+
+  // 9. 验证前端 client.js 已接入尾巴排毒双模式与接口
+  const clientCode = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.ok(clientCode.includes('/session/tail'))
+  assert.ok(clientCode.includes('/session/prune'))
+  assert.ok(clientCode.includes('彻底移除'))
+  assert.ok(clientCode.includes('强压选中尾巴'))
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('会话标题识别：readTitleSnapshots + sessionTitle 服务 + session/title 事件流 + 离线 .zstd 保留', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-title-test-'))
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+  fs.mkdirSync(path.join(dshHome, 'sessions', 'session-cold-zstd'), { recursive: true })
+
+  // 1. 构造落盘冷会话 .zstd（含多条 session/title 事件，确认流式瘦身不丢标题）
+  const zstdLines = [
+    JSON.stringify({ type: 'session', version: 4, id: 'session-cold-zstd', cwd: '/tmp/cold' }),
+    JSON.stringify({ seq: 0, type: 'session/title', data: { title: '旧冷标题', source: 'auto' } }),
+    JSON.stringify({
+      seq: 1,
+      type: 'user/message',
+      surfaceOp: 'append',
+      data: { id: 'u1', role: 'user', content: [{ type: 'text', text: '测试冷会话标题' }], source: { kind: 'user' } },
+    }),
+    JSON.stringify({
+      seq: 2,
+      type: 'assistant/message',
+      surfaceOp: 'append',
+      data: {
+        message: {
+          id: 'a1',
+          role: 'assistant',
+          content: [{ type: 'text', text: '收到' }],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    }),
+    JSON.stringify({ seq: 3, type: 'session/title', data: { title: '大肥鱼插件视频无法观看', source: 'user' } }),
+  ].join('\n') + '\n'
+  fs.writeFileSync(
+    path.join(dshHome, 'sessions', 'session-cold-zstd', 'session.v4.jsonl.zstd'),
+    zlib.zstdCompressSync(Buffer.from(zstdLines, 'utf8'))
+  )
+
+  const diskEvents = readSessionFileEvents('session-cold-zstd', dshHome)
+  assert.ok(Array.isArray(diskEvents) && diskEvents.length > 0)
+  assert.equal(extractTitleFromEvents(diskEvents), '大肥鱼插件视频无法观看')
+
+  // 2. 构造多来源宿主服务：冷会话走 readTitleSnapshots、活会话走 sessionTitle.get、兜底走 snapshotEvents
+  const liveRenamed = {
+    header: { id: 'session-live-renamed', cwd: '/tmp/live-1' },
+    snapshotEvents: () => [
+      { seq: 0, type: 'session/title', data: { title: '事件里的旧名' } },
+    ],
+  }
+  const liveEventOnly = {
+    header: { id: 'session-live-events', cwd: '/tmp/live-2' },
+    snapshotEvents: () => [
+      { seq: 0, type: 'session/title', data: { title: '初始名字' } },
+      { seq: 1, type: 'session/title', data: { title: '外国模型列表疑问' } },
+    ],
+  }
+  const liveMap = new Map([
+    ['session-live-renamed', liveRenamed],
+    ['session-live-events', liveEventOnly],
+  ])
+
+  const ctx = {
+    get(name) {
+      if (name === 'connection') return { requestRejection: () => null }
+      if (name === 'workspaceRegistry') {
+        return {
+          archivedSessionIds: [],
+          list: async () => [
+            {
+              id: 'ws-1',
+              path: '/tmp/work',
+              sessionIds: [
+                'session-cold-snap',
+                'session-live-renamed',
+                'session-live-events',
+                'session-cold-zstd',
+                'session-rejected-snap',
+              ],
+            },
+          ],
+        }
+      }
+      if (name === 'sessionQuery') {
+        return {
+          list: async () => [
+            { id: 'session-cold-snap', cwd: '/tmp/work', title: '' },
+            { id: 'session-live-renamed', cwd: '/tmp/live-1', title: '过期登记名' },
+            { id: 'session-live-events', cwd: '/tmp/live-2', title: '' },
+            { id: 'session-cold-zstd', cwd: '/tmp/cold', title: '' },
+            { id: 'session-rejected-snap', cwd: '/tmp/work', title: '兜底原名' },
+          ],
+          readTitleSnapshots: async (ids) =>
+            ids.map((id) => {
+              if (id === 'session-cold-snap') {
+                return {
+                  status: 'fulfilled',
+                  value: {
+                    session: { id },
+                    title: { title: '跟大肥鱼说话', messageSeqs: [1], source: 'auto' },
+                  },
+                }
+              }
+              if (id === 'session-live-renamed') {
+                return {
+                  status: 'fulfilled',
+                  value: { session: { id }, title: { title: '快照旧名' } },
+                }
+              }
+              if (id === 'session-rejected-snap') {
+                return { status: 'rejected', reason: new Error('disk busy') }
+              }
+              return { status: 'fulfilled', value: { session: { id }, title: null } }
+            }),
+        }
+      }
+      if (name === 'sessionTitle') {
+        return {
+          get(session) {
+            if (session === liveRenamed) return { title: '实时重命名后的名字' }
+            return null
+          },
+        }
+      }
+      if (name === 'sessions') {
+        return {
+          get: (id) => liveMap.get(id) ?? null,
+        }
+      }
+      return null
+    },
+  }
+
+  assert.equal(resolveLiveSessionTitle(ctx, liveRenamed), '实时重命名后的名字')
+  assert.equal(resolveLiveSessionTitle(ctx, liveEventOnly), '外国模型列表疑问')
+
+  const listed = await listSessions(ctx, { dshHome, config: DEFAULT_CONFIG })
+  const byId = new Map(listed.map((r) => [r.sessionId, r]))
+  assert.equal(byId.get('session-cold-snap')?.title, '跟大肥鱼说话')
+  assert.equal(byId.get('session-live-renamed')?.title, '实时重命名后的名字')
+  assert.equal(byId.get('session-live-events')?.title, '外国模型列表疑问')
+  assert.equal(byId.get('session-rejected-snap')?.title, '兜底原名')
+
+  // 3. 验证 Web API /session/inspect 对无快照冷 .zstd 会话也能从磁盘事件流还原标题
+  const handler = createHandler(ctx, { configPath, dshHome })
+  const inspectRes = await mockHttpCall(
+    handler,
+    'GET',
+    '/companion-compact/api/session/inspect?sessionId=session-cold-zstd'
+  )
+  assert.equal(inspectRes.status, 200)
+  assert.equal(inspectRes.json.data.title, '大肥鱼插件视频无法观看')
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('插件一键升级与手动跳转下载：双源检查、白名单防 SSRF、SHA256+tar 双校验、安装回滚与前端入口', async () => {
+  const buildMiniTarGz = (entries) => {
+    const blocks = []
+    for (const [name, content] of entries) {
+      const data = Buffer.from(content, 'utf8')
+      const head = Buffer.alloc(512, 0)
+      head.write(name, 0, 100, 'utf8')
+      head.write('0000644\0', 100, 8, 'ascii')
+      head.write('0000000\0', 108, 8, 'ascii')
+      head.write('0000000\0', 116, 8, 'ascii')
+      head.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii')
+      head.write('00000000000\0', 136, 12, 'ascii')
+      head.fill(0x20, 148, 156)
+      head[156] = 0x30
+      head.write('ustar\0', 257, 6, 'ascii')
+      head.write('00', 263, 2, 'ascii')
+      let sum = 0
+      for (let i = 0; i < 512; i += 1) sum += head[i]
+      head.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii')
+      blocks.push(head, data)
+      const pad = (512 - (data.length % 512)) % 512
+      if (pad) blocks.push(Buffer.alloc(pad, 0))
+    }
+    blocks.push(Buffer.alloc(1024, 0))
+    return zlib.gzipSync(Buffer.concat(blocks))
+  }
+
+  assert.equal(compareVersions('0.2.2', '0.2.1'), 1)
+  assert.equal(isAllowedReleaseUrl('https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases'), true)
+  assert.equal(isAllowedReleaseUrl('https://evil.example.com/pkg.tgz'), false)
+  assert.equal(classifySpec('link:../dsh-companion-compact'), 'local-dev')
+  assert.equal(classifySpec('file:/tmp/dsh-companion-compact-0.2.1.tgz'), 'tarball')
+  const sampleProfileRoot = path.join(os.tmpdir(), 'dsh-profile-sample', 'web')
+  const sampleModUrl = pathToFileURL(
+    path.join(sampleProfileRoot, 'node_modules', 'dsh-companion-compact', 'lib', 'web-api.mjs')
+  ).href
+  assert.equal(profileDirOf(sampleModUrl, 'dsh-companion-compact'), path.normalize(sampleProfileRoot))
+
+  const links = buildManualLinks({
+    packageName: 'dsh-companion-compact',
+    releaseTag: 'v1.0.9',
+    version: '0.2.2',
+  })
+  assert.equal(links.giteeTagUrl, 'https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases/tag/v1.0.9')
+  assert.equal(links.manualInstallCmd, 'dsh plugin --profile web add ./dsh-companion-compact-0.2.2.tgz')
+
+  const goodTgz = buildMiniTarGz([
+    ['package/package.json', JSON.stringify({ name: 'dsh-companion-compact', version: '0.2.9' })],
+    ['package/lib/index.js', 'export const name = "dsh-companion-compact"\n'],
+  ])
+  const goodSha = crypto.createHash('sha256').update(goodTgz).digest('hex')
+  const shaFileText = `${goodSha}  dsh-companion-compact-0.2.9.tgz\n`
+  assert.equal(parseSha256Sums(shaFileText, 'dsh-companion-compact-0.2.9.tgz'), goodSha)
+
+  const verified = inspectPackageTarball(goodTgz, {
+    packageName: 'dsh-companion-compact',
+    expectedVersion: '0.2.9',
+    expectedSha256: goodSha,
+  })
+  assert.equal(verified.sha256Verified, true)
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-selfupd-'))
+  const dshHome = path.join(tmpDir, '.dsh')
+  const profileDir = path.join(dshHome, 'profiles', 'web')
+  const modDir = path.join(profileDir, 'node_modules', 'dsh-companion-compact')
+  fs.mkdirSync(path.join(modDir, 'lib'), { recursive: true })
+  fs.writeFileSync(
+    path.join(profileDir, 'package.json'),
+    JSON.stringify({ dependencies: { 'dsh-companion-compact': 'file:./old-0.2.1.tgz' } }, null, 2)
+  )
+  fs.writeFileSync(
+    path.join(modDir, 'package.json'),
+    JSON.stringify({ name: 'dsh-companion-compact', version: '0.2.1' }, null, 2)
+  )
+
+  const fakeFetch = async (url) => {
+    const s = String(url)
+    if (s.includes('gitee.com/api/v5/')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({
+          tag_name: 'v1.0.9',
+          name: 'v1.0.9 国内镜像版',
+          body: '新增一键升级与手动跳转下载',
+          created_at: '2026-12-11T12:50:00Z',
+          assets: [
+            {
+              name: 'dsh-companion-compact-0.2.9.tgz',
+              browser_download_url:
+                'https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases/download/v1.0.9/dsh-companion-compact-0.2.9.tgz',
+            },
+            {
+              name: 'SHA256SUMS.txt',
+              browser_download_url:
+                'https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases/download/v1.0.9/SHA256SUMS.txt',
+            },
+          ],
+        }),
+      }
+    }
+    if (s.endsWith('SHA256SUMS.txt')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        arrayBuffer: async () => Buffer.from(shaFileText, 'utf8'),
+      }
+    }
+    if (s.endsWith('dsh-companion-compact-0.2.9.tgz')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(goodTgz.length) }),
+        arrayBuffer: async () => goodTgz,
+      }
+    }
+    return { ok: false, status: 404, headers: new Headers() }
+  }
+
+  let execCalls = []
+  const fakeExecFile = async (cmd, args) => {
+    execCalls.push({ cmd, args })
+    fs.writeFileSync(
+      path.join(modDir, 'package.json'),
+      JSON.stringify({ name: 'dsh-companion-compact', version: '0.2.9' }, null, 2)
+    )
+    return { stdout: 'installed ok', stderr: '' }
+  }
+
+  const fakeCtx = {
+    get: (name) => (name === 'connection' ? { requestRejection: () => null } : null),
+  }
+  const handler = createHandler(fakeCtx, {
+    dshHome,
+    updaterOptions: {
+      currentVersion: '0.2.1',
+      moduleUrl: pathToFileURL(path.join(modDir, 'lib', 'web-api.mjs')).href,
+      platform: 'linux',
+      fetchImpl: fakeFetch,
+      execFileImpl: fakeExecFile,
+    },
+  })
+
+  const ck = await mockHttpCall(handler, 'POST', '/companion-compact/api/update/check', {})
+  assert.equal(ck.status, 200)
+  assert.equal(ck.json.data.checkResult.ok, true)
+  assert.match(ck.json.data.checkResult.source, /Gitee/)
+  assert.equal(ck.json.data.checkResult.latestVersion, '0.2.9')
+
+  const dl = await mockHttpCall(handler, 'POST', '/companion-compact/api/update/download', { version: '0.2.9' })
+  assert.equal(dl.status, 200)
+  for (let i = 0; i < 30; i += 1) {
+    const s = await mockHttpCall(handler, 'GET', '/companion-compact/api/update/status')
+    if (s.json.data.phase === 'prepared') {
+      assert.equal(s.json.data.sha256Verified, true)
+      break
+    }
+    await new Promise((r) => setTimeout(r, 20))
+  }
+
+  const noConfirm = await mockHttpCall(handler, 'POST', '/companion-compact/api/update/install', { version: '0.2.9' })
+  assert.equal(noConfirm.status, 400)
+
+  const inst = await mockHttpCall(handler, 'POST', '/companion-compact/api/update/install', {
+    version: '0.2.9',
+    confirm: true,
+  })
+  assert.equal(inst.status, 200)
+  assert.equal(inst.json.data.phase, 'installed_restart_required')
+  assert.equal(execCalls.length, 1)
+
+  const winScript = buildWindowsInstallScript({
+    packageName: 'dsh-companion-compact',
+    version: '0.2.9',
+    profileDir: 'C:/Users/demo/.dsh/profiles/web',
+    tarballPath: 'C:/Users/demo/.dsh/companion-compact/updates/dsh-companion-compact-0.2.9.tgz',
+    exe: 'C:/Program Files/DSH/DSH.exe',
+    logFile: 'C:/Users/demo/.dsh/companion-compact/updates/last.log',
+    backupDir: 'C:/Users/demo/.dsh/companion-compact/updates/backup',
+    pid: 23456,
+  })
+  assert.match(winScript, /\/PID 23456/)
+  assert.match(winScript, /set "PROFILE=C:\\Users\\demo\\\.dsh\\profiles\\web"/)
+  assert.equal(encodeUtf16LeWithBom('ok')[0], 0xff)
+
+  const clientCode = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.ok(clientCode.includes('/update/status'))
+  assert.ok(clientCode.includes('/update/install'))
+  assert.ok(clientCode.includes('手动下载'))
+  assert.ok(clientCode.includes('Gitee 发行版'))
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('低 I/O 缓存优化：冷归档 LRU 命中与自动失效、单会话检视免全量扫描', async () => {
+  clearSessionReadCache()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-io-opt-'))
+  const dshHome = path.join(tmpDir, '.dsh')
+  const sessDir = path.join(dshHome, 'sessions', 'session-cache-1')
+  fs.mkdirSync(sessDir, { recursive: true })
+  const zstdPath = path.join(sessDir, 'session.v4.jsonl.zstd')
+
+  const makeArchive = (text) =>
+    zlib.zstdCompressSync(
+      Buffer.from(
+        [
+          JSON.stringify({ type: 'session', version: 4, id: 'session-cache-1', cwd: '/tmp/w' }),
+          JSON.stringify({ seq: 0, type: 'session/title', data: { title: '缓存测试对话' } }),
+          JSON.stringify({
+            seq: 1,
+            type: 'user/message',
+            surfaceOp: 'append',
+            data: { id: 'u1', role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } },
+          }),
+        ].join('\n') + '\n',
+        'utf8'
+      )
+    )
+
+  fs.writeFileSync(zstdPath, makeArchive('第一版消息'))
+  const firstRead = readSessionFileEvents('session-cache-1', dshHome)
+  assert.equal(firstRead.length, 2)
+  firstRead.push({ seq: 999, type: 'user/message' })
+  assert.equal(readSessionFileEvents('session-cache-1', dshHome).length, 2)
+
+  fs.writeFileSync(zstdPath, makeArchive('更新后的更长第二版消息内容'))
+  assert.equal(readSessionFileEvents('session-cache-1', dshHome)[1].data.content[0].text, '更新后的更长第二版消息内容')
+
+  let fullListCalls = 0
+  const ctx = {
+    get(name) {
+      if (name === 'connection') return { requestRejection: () => null }
+      if (name === 'workspaceRegistry') {
+        return {
+          archivedSessionIds: [],
+          list: async () => [{ id: 'ws-1', path: '/tmp/w', sessionIds: ['session-cache-1'] }],
+        }
+      }
+      if (name === 'sessionQuery') {
+        return {
+          list: async () => {
+            fullListCalls += 1
+            return []
+          },
+        }
+      }
+      return null
+    },
+  }
+  const handler = createHandler(ctx, {
+    dshHome,
+    configPath: path.join(dshHome, 'companion-compact', 'config.json'),
+  })
+  const insRes = await mockHttpCall(
+    handler,
+    'GET',
+    '/companion-compact/api/session/inspect?sessionId=session-cache-1'
+  )
+  assert.equal(insRes.status, 200)
+  assert.equal(insRes.json.data.title, '缓存测试对话')
+  assert.equal(fullListCalls, 0)
+
+  clearSessionReadCache()
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })

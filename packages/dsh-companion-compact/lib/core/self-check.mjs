@@ -9,7 +9,14 @@ import {
   resolveSummaryConfigPriority,
 } from './config.mjs'
 import {
+  buildDropTombstoneEvent,
+  extractAssistantReasoningText,
+  getEventCharLength,
+  inspectTailSurface,
+  isDropTombstone,
   isWakeSource,
+  planCompaction,
+  planTailPrune,
   summarizeRunLocally,
 } from './planner.mjs'
 import { decompressZstdBufferResilient } from './zstd.mjs'
@@ -158,7 +165,117 @@ export function runSelfCheck(ctx = null, options = {}) {
       : `异常: proseSafe=${proseSafe}, fenceFolded=${fenceFolded}, wakeDropped=${wakeDropped}`,
   })
 
-  // 5. 只读回查结构与配置提示检查
+  // 5. 尾巴排毒与工具配对护栏检查
+  const tailTestEvents = [
+    {
+      seq: 0,
+      type: 'system/message',
+      surfaceOp: 'append',
+      data: {
+        message: {
+          id: 'sc-sys',
+          role: 'system',
+          content: [{ type: 'text', text: 'sys' }],
+          source: { kind: 'system-prompt' },
+        },
+      },
+    },
+    { seq: 1, type: 'turn/start' },
+    {
+      seq: 2,
+      type: 'user/message',
+      surfaceOp: 'append',
+      data: {
+        id: 'sc-u1',
+        role: 'user',
+        content: [{ type: 'text', text: '你好' }],
+        source: { kind: 'user' },
+      },
+    },
+    {
+      seq: 3,
+      type: 'assistant/message',
+      surfaceOp: 'append',
+      data: {
+        message: {
+          id: 'sc-a1',
+          role: 'assistant',
+          content: [{ type: 'tool-call', id: 'sc-call-1', name: 'demo', arguments: '{}' }],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    },
+    {
+      seq: 4,
+      type: 'tool/result',
+      surfaceOp: 'append',
+      data: {
+        message: {
+          id: 'sc-tr-1',
+          role: 'tool',
+          toolCallId: 'sc-call-1',
+          content: [{ type: 'text', text: 'ok' }],
+          source: { kind: 'tool', callId: 'sc-call-1' },
+        },
+      },
+    },
+    {
+      seq: 5,
+      type: 'assistant/message',
+      surfaceOp: 'append',
+      data: {
+        message: {
+          id: 'sc-a2',
+          role: 'assistant',
+          content: [{ type: 'reasoning', text: '循环复读思考片段'.repeat(40) }],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    },
+    { seq: 6, type: 'turn/end' },
+  ]
+  const reasoningExcluded =
+    getEventCharLength(tailTestEvents[5]) === 0 &&
+    extractAssistantReasoningText(tailTestEvents[5]).length > 200
+  const tailScan = inspectTailSurface(tailTestEvents, config, { turns: 10 })
+  const sysNode = tailScan.turns.flatMap((t) => t.nodes).find((n) => n.seq === 0)
+  const loopNode = tailScan.turns.flatMap((t) => t.nodes).find((n) => n.seq === 5)
+  const loopFlagged = Boolean(
+    loopNode?.riskFlags?.some((f) => f.code === 'empty_assistant') &&
+      loopNode?.riskFlags?.some((f) => f.code === 'reasoning_loop') &&
+      sysNode?.deletable === false
+  )
+  const pairPlan = planTailPrune(tailTestEvents, [4], config)
+  const pairExpanded =
+    pairPlan.ok === true &&
+    pairPlan.segments.length === 1 &&
+    pairPlan.segments[0].startSeq === 3 &&
+    pairPlan.segments[0].endSeq === 4 &&
+    pairPlan.autoExpandedSeqs.includes(3)
+  let dropOk = false
+  if (pairExpanded) {
+    const dropEv = buildDropTombstoneEvent(pairPlan.segments[0])
+    dropOk =
+      isDropTombstone(dropEv) === true &&
+      Array.isArray(dropEv.content) &&
+      dropEv.content.length === 0 &&
+      planCompaction([...tailTestEvents, { ...dropEv, seq: 7 }], {
+        ...config,
+        enabled: true,
+        thresholdChars: 999999,
+      }).runs.length === 0
+  }
+  const tailDetoxOk = reasoningExcluded && loopFlagged && pairExpanded && dropOk
+  checks.push({
+    id: 'tail_detox_and_drop_guard',
+    label: '尾巴排毒与工具配对护栏',
+    ok: tailDetoxOk,
+    detail: tailDetoxOk
+      ? '思考链已从字数统计剥离；空思考循环精准标红；工具配对自动连选；0 Token 占位不回弹'
+      : `异常: ${JSON.stringify({ reasoningExcluded, loopFlagged, pairExpanded, dropOk })}`,
+  })
+
+  // 6. 只读回查结构与配置提示检查
   const configExistsCheck = {
     id: 'summary_mode_hint',
     label: '摘要模式与生效旋钮匹配',

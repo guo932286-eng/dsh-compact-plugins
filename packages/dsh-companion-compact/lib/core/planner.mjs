@@ -374,7 +374,15 @@ export function hasDialogueContent(events = [], rawConfig = {}) {
 }
 
 export function positionalSeqRange(event) {
-  if (isOwnTombstone(event)) {
+  if (isDropTombstone(event)) {
+    const src = sourceOf(event)
+    if (Number.isFinite(src?.displayStartSeq) && Number.isFinite(src?.displayEndSeq)) {
+      return [
+        Math.min(src.displayStartSeq, src.displayEndSeq),
+        Math.max(src.displayStartSeq, src.displayEndSeq),
+      ]
+    }
+  } else if (isOwnTombstone(event)) {
     return parseSummaryHeaderRange(extractEventText(event), event.seq, event.seq)
   }
   if (
@@ -572,6 +580,14 @@ export function isOwnTombstone(event) {
   )
 }
 
+export function isDropTombstone(event) {
+  if (!isOwnTombstone(event)) return false
+  const src = sourceOf(event)
+  if (src?.pruneMode === 'drop' || src?.form === 'prune') return true
+  const c = contentOf(event)
+  return Array.isArray(c) && c.length === 0
+}
+
 export function isRollupTombstone(event) {
   if (!isOwnTombstone(event)) return false
   const src = sourceOf(event)
@@ -631,6 +647,62 @@ export function isProtectedEvent(event) {
   return false
 }
 
+function isReasoningPart(part) {
+  return Boolean(
+    part &&
+      typeof part === 'object' &&
+      (part.type === 'reasoning' ||
+        part.type === 'thinking' ||
+        part.type === 'redacted_thinking')
+  )
+}
+
+export function extractAssistantReasoningText(event) {
+  if (!event || event.type !== 'assistant/message') return ''
+  const payload = contentOf(event)
+  if (!Array.isArray(payload)) return ''
+  return payload
+    .map((part) => {
+      if (!isReasoningPart(part)) return ''
+      if (typeof part.text === 'string') return part.text
+      if (typeof part.thinking === 'string') return part.thinking
+      return ''
+    })
+    .filter(Boolean)
+    .join('\n')
+}
+
+function toolResultCallIdOf(event) {
+  const rec = messageRecordOf(event)
+  return String(
+    rec?.toolCallId ??
+      rec?.callId ??
+      rec?.source?.callId ??
+      event?.data?.toolCallId ??
+      event?.toolCallId ??
+      ''
+  ).trim()
+}
+
+function extractToolCallIds(event) {
+  if (!event || event.type !== 'assistant/message') return []
+  const content = contentOf(event)
+  if (!Array.isArray(content)) return []
+  const ids = []
+  for (const part of content) {
+    if (part && (part.type === 'tool-call' || part.type === 'tool_use')) {
+      const id =
+        typeof part.id === 'string'
+          ? part.id
+          : typeof part.toolCallId === 'string'
+            ? part.toolCallId
+            : ''
+      ids.push(id)
+    }
+  }
+  return ids
+}
+
 export function extractEventText(event) {
   if (!event) return ''
   const rec = messageRecordOf(event)
@@ -663,6 +735,7 @@ export function extractEventText(event) {
     return payload
       .map((part) => {
         if (typeof part === 'string') return part
+        if (isReasoningPart(part)) return ''
         if (part && (part.type === 'tool-call' || part.type === 'tool_use')) {
           const argText =
             typeof part.arguments === 'string'
@@ -925,14 +998,16 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
     groupByEndIdx.set(surfaceEndIdx, group)
   }
 
+  const isSummaryOwnTombstone = (ev) => isOwnTombstone(ev) && !isDropTombstone(ev)
+
   let chainIdx = 0
   while (chainIdx < activeSurface.length) {
-    if (!isOwnTombstone(activeSurface[chainIdx])) {
+    if (!isSummaryOwnTombstone(activeSurface[chainIdx])) {
       chainIdx += 1
       continue
     }
     let chainEnd = chainIdx
-    while (chainEnd < activeSurface.length && isOwnTombstone(activeSurface[chainEnd])) {
+    while (chainEnd < activeSurface.length && isSummaryOwnTombstone(activeSurface[chainEnd])) {
       chainEnd += 1
     }
     const chain = []
@@ -1099,8 +1174,9 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
     )
     const isProcessOnly = isNoiseOnly || !hasDialogueContent(runEvents, config)
     const adjacentToOwnTomb =
-      (surfaceStartIdx > 0 && isOwnTombstone(activeSurface[surfaceStartIdx - 1])) ||
-      (surfaceEndIdx + 1 < cutoffSurfaceIdx && isOwnTombstone(activeSurface[surfaceEndIdx + 1]))
+      (surfaceStartIdx > 0 && isSummaryOwnTombstone(activeSurface[surfaceStartIdx - 1])) ||
+      (surfaceEndIdx + 1 < cutoffSurfaceIdx &&
+        isSummaryOwnTombstone(activeSurface[surfaceEndIdx + 1]))
 
     if (rawChars >= MIN_RUN_CHARS || (isProcessOnly && adjacentToOwnTomb)) {
       rawRuns.push({
@@ -1227,7 +1303,7 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
     for (let idx = 0; idx < cutoffSurfaceIdx; idx += 1) {
       if (occupiedIdx.has(idx)) continue
       const ev = activeSurface[idx]
-      if (!isOwnTombstone(ev) || isRollupTombstone(ev)) continue
+      if (!isSummaryOwnTombstone(ev) || isRollupTombstone(ev)) continue
       const text = extractEventText(ev)
       if (isEmptyShellTombstoneText(text, config.userName)) continue
       eligibleFirstLevel.push({ idx, ev, text })
@@ -1487,6 +1563,21 @@ export function formatRunForLlm(run, maxInputChars = 12000, rawConfig = {}) {
     const prefix = timeTag ? `[${timeTag}] ` : ''
 
     if (event.type === 'user/message') {
+      if (isDropTombstone(event)) continue
+      if (isOwnTombstone(event)) {
+        const cleanedTomb = scrubTombstoneNoiseText(extractEventText(event), rawConfig?.userName)
+        const body = cleanedTomb
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l && !isSummaryMetaLine(l))
+          .join('；')
+        if (body) {
+          flushToolResults()
+          flushTrivialCmds()
+          lines.push(`${prefix}[早期摘要备忘] ${clampText(redactSensitiveText(body), 800)}`)
+        }
+        continue
+      }
       if (isMachineNoiseUserEvent(event)) continue
       if (isWakeUserEvent(event, ignoreSourceKinds)) {
         flushToolResults()
@@ -1938,6 +2029,21 @@ export function summarizeRunLocally(run, rawConfig = {}) {
       continue
     }
     if (event.type === 'user/message') {
+      if (isDropTombstone(event)) continue
+      if (isOwnTombstone(event)) {
+        const cleanedTomb = scrubTombstoneNoiseText(extractEventText(event), config.userName)
+        const body = cleanedTomb
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l && !isSummaryMetaLine(l))
+          .join('；')
+        const t = clean(body, replyPreMaxChars)
+        if (t && !seen.has(t)) {
+          seen.add(t)
+          secondaryLines.push(`- 早期备忘：${t}`)
+        }
+        continue
+      }
       if (isMachineNoiseUserEvent(event)) continue
       if (isWakeUserEvent(event, config.ignoreSourceKinds)) continue
       const bridged = isBridgedUserEvent(event)
@@ -1971,7 +2077,9 @@ export function summarizeRunLocally(run, rawConfig = {}) {
     }
   }
 
-  const parts = [formatSummaryHeader(run.startSeq, run.endSeq, 'local'), SUMMARY_DISCLAIMER_LINE]
+  const dispStart = run?.displayStartSeq ?? run?.startSeq
+  const dispEnd = run?.displayEndSeq ?? run?.endSeq
+  const parts = [formatSummaryHeader(dispStart, dispEnd, 'local'), SUMMARY_DISCLAIMER_LINE]
   let usedChars = parts[0].length + 1 + parts[1].length
 
   const tryAppend = (line, budgetLimit = config.maxSummaryChars) => {
@@ -2367,6 +2475,10 @@ export function inspectSessionSurface(events = [], rawConfig = {}, inspectOption
 
   const activeSurface = getActiveSurfaceEvents(sorted)
   const activeChars = activeSurface.reduce((sum, e) => sum + getEventCharLength(e), 0)
+  const activeReasoningChars = activeSurface.reduce(
+    (sum, e) => sum + (e.type === 'assistant/message' ? extractAssistantReasoningText(e).length : 0),
+    0
+  )
 
   const hasExplicitTurnMarkers = sorted.some(
     (e) => e.type === 'turn/start' || e.type === 'turn/end'
@@ -2408,7 +2520,8 @@ export function inspectSessionSurface(events = [], rawConfig = {}, inspectOption
   for (const ev of activeSurface) {
     if (!isAnyTombstone(ev)) continue
     const src = sourceOf(ev)
-    const text = extractEventText(ev)
+    const isDrop = isDropTombstone(ev)
+    const text = isDrop ? '' : extractEventText(ev)
     const range = positionalSeqRange(ev)
     const surfaceOpRange =
       ev?.surfaceOp?.op === 'replace' &&
@@ -2419,14 +2532,15 @@ export function inspectSessionSurface(events = [], rawConfig = {}, inspectOption
     existingSummaries.push({
       seq: ev.seq,
       isOwn: isOwnTombstone(ev),
+      isDrop,
       isRollup: isRollupTombstone(ev),
       range,
       surfaceOpRange,
-      origin: resolveTombstoneOrigin(ev, text),
+      origin: isDrop ? 'drop' : resolveTombstoneOrigin(ev, text),
       summarizer: typeof src?.summarizer === 'string' ? src.summarizer : '',
       model: typeof src?.model === 'string' ? src.model : '',
       rawChars: Number.isFinite(src?.rawChars) ? src.rawChars : 0,
-      chars: text.length,
+      chars: isDrop ? 0 : text.length,
       text,
     })
   }
@@ -2450,6 +2564,7 @@ export function inspectSessionSurface(events = [], rawConfig = {}, inspectOption
       totalEvents: sorted.length,
       activeNodes: activeSurface.length,
       activeChars,
+      activeReasoningChars,
       thresholdChars: effectiveConfig.thresholdChars,
       keepRecentTurns: effectiveConfig.keepRecentTurns,
       totalTurns,
@@ -2464,5 +2579,823 @@ export function inspectSessionSurface(events = [], rawConfig = {}, inspectOption
     existingSummaries,
     candidateRuns,
     planReason: plan.reason,
+  }
+}
+
+export function findOpenTurnStartSeq(sortedEvents = []) {
+  let openStart = null
+  for (const ev of sortedEvents) {
+    if (!ev) continue
+    if (ev.type === 'turn/start' && typeof ev.seq === 'number') {
+      openStart = ev.seq
+    } else if (ev.type === 'turn/end') {
+      openStart = null
+    }
+  }
+  return openStart
+}
+
+const LOCK_REASON_LABELS = Object.freeze({
+  system_prompt: '系统提示词锁定',
+  tool_registry: '工具声明增量锁定',
+  latest_runtime_context: '最新运行时上下文锁定',
+  latest_agent_instructions: '最新规则指令锁定',
+  latest_skill_catalog: '最新技能目录锁定',
+  open_turn: '进行中轮次锁定',
+  paired_with_protected: '与受保护节点配对锁定',
+})
+
+export function computeProtectedSurfaceIndices(activeSurface = [], openTurnStartSeq = null) {
+  let latestRuntimeCtxIdx = -1
+  let latestAgentInstrIdx = -1
+  let latestSkillCatalogIdx = -1
+  for (let i = activeSurface.length - 1; i >= 0; i -= 1) {
+    const ev = activeSurface[i]
+    if (latestRuntimeCtxIdx === -1 && isRuntimeContextEvent(ev)) latestRuntimeCtxIdx = i
+    if (latestAgentInstrIdx === -1 && isAgentInstructionsEvent(ev)) latestAgentInstrIdx = i
+    if (latestSkillCatalogIdx === -1 && isSkillCatalogEvent(ev)) latestSkillCatalogIdx = i
+  }
+
+  const protectedMap = new Map()
+  for (let idx = 0; idx < activeSurface.length; idx += 1) {
+    const ev = activeSurface[idx]
+    if (!ev) continue
+    if (ev.type === 'system/message') {
+      protectedMap.set(idx, 'system_prompt')
+    } else if (isToolUpdateDeveloperEvent(ev)) {
+      protectedMap.set(idx, 'tool_registry')
+    } else if (isRuntimeContextEvent(ev) && idx === latestRuntimeCtxIdx) {
+      protectedMap.set(idx, 'latest_runtime_context')
+    } else if (isAgentInstructionsEvent(ev) && idx === latestAgentInstrIdx) {
+      protectedMap.set(idx, 'latest_agent_instructions')
+    } else if (isSkillCatalogEvent(ev) && idx === latestSkillCatalogIdx) {
+      protectedMap.set(idx, 'latest_skill_catalog')
+    } else if (openTurnStartSeq !== null && typeof ev.seq === 'number' && ev.seq >= openTurnStartSeq) {
+      protectedMap.set(idx, 'open_turn')
+    }
+  }
+  return protectedMap
+}
+
+export function buildSurfaceToolPairGroups(activeSurface = [], protectedMap = new Map()) {
+  const groups = []
+  const groupBySurfaceIdx = new Map()
+
+  for (let idx = 0; idx < activeSurface.length; idx += 1) {
+    const ev = activeSurface[idx]
+    if (!ev || ev.type !== 'assistant/message') continue
+    const callIds = extractToolCallIds(ev)
+    if (callIds.length === 0) continue
+
+    const namedIds = new Set(callIds.filter(Boolean))
+    let matchedCount = 0
+    let maxMatchedIdx = idx
+
+    for (let j = idx + 1; j < activeSurface.length; j += 1) {
+      const nextEv = activeSurface[j]
+      if (!nextEv) continue
+      if (nextEv.type === 'assistant/message') break
+      if (
+        nextEv.type === 'user/message' &&
+        !isMachineNoiseUserEvent(nextEv) &&
+        !isAnyTombstone(nextEv)
+      ) {
+        break
+      }
+      if (nextEv.type === 'tool/result') {
+        const resCallId = toolResultCallIdOf(nextEv)
+        if (namedIds.size > 0) {
+          if (resCallId && namedIds.has(resCallId)) {
+            namedIds.delete(resCallId)
+            matchedCount += 1
+            maxMatchedIdx = j
+            if (namedIds.size === 0) break
+          } else if (!resCallId && matchedCount < callIds.length) {
+            matchedCount += 1
+            maxMatchedIdx = j
+            if (matchedCount >= callIds.length) break
+          }
+        } else {
+          matchedCount += 1
+          maxMatchedIdx = j
+          if (matchedCount >= callIds.length) break
+        }
+      }
+    }
+
+    const seqs = activeSurface.slice(idx, maxMatchedIdx + 1).map((e) => e.seq)
+    const group = {
+      id: `pair:${ev.seq}`,
+      startIdx: idx,
+      endIdx: maxMatchedIdx,
+      seqs,
+    }
+    groups.push(group)
+
+    let hasProtectedMember = false
+    for (let m = idx; m <= maxMatchedIdx; m += 1) {
+      groupBySurfaceIdx.set(m, group)
+      if (protectedMap.has(m)) hasProtectedMember = true
+    }
+    if (hasProtectedMember) {
+      for (let m = idx; m <= maxMatchedIdx; m += 1) {
+        if (!protectedMap.has(m)) {
+          protectedMap.set(m, 'paired_with_protected')
+        }
+      }
+    }
+
+    idx = maxMatchedIdx
+  }
+
+  return { groups, groupBySurfaceIdx }
+}
+
+function detectRepetitiveText(
+  rawText,
+  { minLen = 240, windowSize = 24, minRepeats = 4, ratioThreshold = 0.28 } = {}
+) {
+  const normalized = String(rawText ?? '').replace(/\s+/g, ' ').trim()
+  if (normalized.length < minLen) {
+    return { repetitive: false, maxCount: 0, repeatRatio: 0, sample: '' }
+  }
+  const sampleText =
+    normalized.length > 8000
+      ? `${normalized.slice(0, 4000)} ${normalized.slice(-4000)}`
+      : normalized
+  if (sampleText.length < windowSize) {
+    return { repetitive: false, maxCount: 0, repeatRatio: 0, sample: '' }
+  }
+
+  const counts = new Map()
+  let totalWindows = 0
+  let maxCount = 0
+  let maxSample = ''
+  for (let i = 0; i + windowSize <= sampleText.length; i += 1) {
+    const win = sampleText.slice(i, i + windowSize)
+    if (!win.trim()) continue
+    totalWindows += 1
+    const c = (counts.get(win) || 0) + 1
+    counts.set(win, c)
+    if (c > maxCount) {
+      maxCount = c
+      maxSample = win
+    }
+  }
+  if (totalWindows === 0) {
+    return { repetitive: false, maxCount: 0, repeatRatio: 0, sample: '' }
+  }
+
+  let repeatedWindows = 0
+  for (const c of counts.values()) {
+    if (c >= minRepeats) {
+      repeatedWindows += c - 1
+    }
+  }
+  const repeatRatio = repeatedWindows / totalWindows
+  const repetitive = maxCount >= minRepeats && (repeatRatio >= ratioThreshold || maxCount >= 8)
+  return {
+    repetitive,
+    maxCount,
+    repeatRatio: Number(repeatRatio.toFixed(3)),
+    sample: maxSample,
+  }
+}
+
+function formatReasoningPreview(rawReasoning, maxChars = 200) {
+  const cleaned = redactSensitiveText(String(rawReasoning ?? '').replace(/\s+/g, ' ').trim())
+  if (!cleaned) return ''
+  if (cleaned.length <= maxChars) return cleaned
+  const headLen = Math.floor(maxChars * 0.55)
+  const tailLen = Math.max(40, maxChars - headLen - 3)
+  return `${cleaned.slice(0, headLen)} … ${cleaned.slice(-tailLen)}`
+}
+
+function extractToolNamesFromEvent(event) {
+  if (!event || event.type !== 'assistant/message') return []
+  const content = contentOf(event)
+  if (!Array.isArray(content)) return []
+  const names = []
+  for (const part of content) {
+    if (part && (part.type === 'tool-call' || part.type === 'tool_use')) {
+      const n = String(part.name ?? '').trim()
+      if (n && !names.includes(n)) names.push(n)
+    }
+  }
+  return names
+}
+
+function buildTurnSpans(sortedEvents = []) {
+  const hasExplicitTurnMarkers = sortedEvents.some(
+    (e) => e.type === 'turn/start' || e.type === 'turn/end'
+  )
+  const turnSpans = []
+  if (hasExplicitTurnMarkers) {
+    let curTurn = null
+    for (const ev of sortedEvents) {
+      if (ev.type === 'turn/start') {
+        if (curTurn) {
+          curTurn.endSeq = ev.seq - 1
+          turnSpans.push(curTurn)
+        }
+        curTurn = {
+          turnIndex: turnSpans.length + 1,
+          startSeq: ev.seq,
+          endSeq: Infinity,
+          isOpen: true,
+        }
+      } else if (ev.type === 'turn/end') {
+        if (curTurn) {
+          curTurn.endSeq = ev.seq
+          curTurn.isOpen = false
+          turnSpans.push(curTurn)
+          curTurn = null
+        } else {
+          turnSpans.push({
+            turnIndex: turnSpans.length + 1,
+            startSeq: ev.seq,
+            endSeq: ev.seq,
+            isOpen: false,
+          })
+        }
+      }
+    }
+    if (curTurn) turnSpans.push(curTurn)
+    return turnSpans
+  }
+
+  let curStart = null
+  for (const ev of sortedEvents) {
+    if (
+      ev.type === 'user/message' &&
+      !isProtectedEvent(ev) &&
+      !isAnyTombstone(ev) &&
+      ev.surfaceOp?.op !== 'replace'
+    ) {
+      if (curStart !== null) {
+        turnSpans.push({
+          turnIndex: turnSpans.length + 1,
+          startSeq: curStart,
+          endSeq: ev.seq - 1,
+          isOpen: false,
+        })
+      }
+      curStart = ev.seq
+    }
+  }
+  if (curStart !== null) {
+    turnSpans.push({
+      turnIndex: turnSpans.length + 1,
+      startSeq: curStart,
+      endSeq: Infinity,
+      isOpen: false,
+    })
+  }
+  return turnSpans
+}
+
+function findTurnSpanForSeq(turnSpans = [], seq) {
+  for (const span of turnSpans) {
+    if (seq >= span.startSeq && seq <= span.endSeq) {
+      return span
+    }
+  }
+  return null
+}
+
+/**
+ * 盘点活跃 surface 尾部各轮次的文本/思考链长度、工具配对组、保护状态与循环风险标签。
+ */
+export function inspectTailSurface(events = [], rawConfig = {}, tailOptions = {}) {
+  const baseConfig = normalizeConfig(rawConfig)
+  const effectiveConfig = Number.isFinite(tailOptions?.keepRecentTurns)
+    ? normalizeConfig({
+        ...baseConfig,
+        keepRecentTurns: Math.max(0, Math.floor(tailOptions.keepRecentTurns)),
+      })
+    : baseConfig
+  const maxTurns = Math.max(
+    1,
+    Math.min(
+      200,
+      Number.isFinite(tailOptions?.turns)
+        ? Math.floor(tailOptions.turns)
+        : Math.max(20, effectiveConfig.keepRecentTurns + 8)
+    )
+  )
+
+  const sorted = [...(Array.isArray(events) ? events : [])]
+    .filter((e) => e && typeof e.seq === 'number')
+    .sort((a, b) => a.seq - b.seq)
+
+  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeChars = activeSurface.reduce((sum, e) => sum + getEventCharLength(e), 0)
+  const activeReasoningChars = activeSurface.reduce(
+    (sum, e) => sum + (e.type === 'assistant/message' ? extractAssistantReasoningText(e).length : 0),
+    0
+  )
+
+  const openTurnStartSeq = findOpenTurnStartSeq(sorted)
+  const cutoffSeq = computeCutoffSeq(sorted, effectiveConfig.keepRecentTurns)
+  const protectedMap = computeProtectedSurfaceIndices(activeSurface, openTurnStartSeq)
+  const { groupBySurfaceIdx } = buildSurfaceToolPairGroups(activeSurface, protectedMap)
+  const turnSpans = buildTurnSpans(sorted)
+  const totalTurns = turnSpans.length
+
+  const callNameById = new Map()
+  for (const ev of activeSurface) {
+    if (ev.type !== 'assistant/message') continue
+    const content = contentOf(ev)
+    if (!Array.isArray(content)) continue
+    for (const part of content) {
+      if (part && (part.type === 'tool-call' || part.type === 'tool_use')) {
+        const id = String(part.id ?? part.toolCallId ?? '').trim()
+        const name = String(part.name ?? '').trim()
+        if (id && name) callNameById.set(id, name)
+      }
+    }
+  }
+
+  const turnMap = new Map()
+  for (let idx = 0; idx < activeSurface.length; idx += 1) {
+    const ev = activeSurface[idx]
+    const anchorSeq = positionalSeqRange(ev)[0]
+    const matchedSpan = findTurnSpanForSeq(turnSpans, anchorSeq)
+    const turnIndex = matchedSpan ? matchedSpan.turnIndex : 0
+    if (!turnMap.has(turnIndex)) {
+      turnMap.set(turnIndex, {
+        turnIndex,
+        isOpenTurn: Boolean(matchedSpan?.isOpen),
+        entries: [],
+      })
+    }
+    turnMap.get(turnIndex).entries.push({ idx, ev })
+  }
+
+  const orderedTurnBuckets = [...turnMap.values()].sort((a, b) => a.turnIndex - b.turnIndex)
+  const shownBuckets = orderedTurnBuckets.slice(-maxTurns)
+
+  const anomalySet = new Set()
+  const heavyToolSet = new Set()
+  let emptyAssistantCount = 0
+  let reasoningLoopCount = 0
+  let toolErrorCount = 0
+  let largeToolCount = 0
+
+  const turns = shownBuckets.map((bucket) => {
+    let totalTextChars = 0
+    let totalReasoningChars = 0
+    const deletableSeqs = []
+    const turnRiskMap = new Map()
+    let turnInProtectedTail = false
+    let minSeq = Infinity
+    let maxSeq = -Infinity
+
+    const nodes = bucket.entries.map(({ idx, ev }) => {
+      if (ev.seq < minSeq) minSeq = ev.seq
+      if (ev.seq > maxSeq) maxSeq = ev.seq
+
+      const isDrop = isDropTombstone(ev)
+      const isTomb = isAnyTombstone(ev)
+      const lockReason = protectedMap.get(idx) || ''
+      const deletable = !lockReason
+      const pairGroup = groupBySurfaceIdx.get(idx) || null
+      const pairSeqs = pairGroup ? [...pairGroup.seqs] : []
+
+      const visibleText =
+        ev.type === 'assistant/message'
+          ? extractAssistantText(ev)
+          : isDrop
+            ? ''
+            : extractEventText(ev)
+      const reasoningText = ev.type === 'assistant/message' ? extractAssistantReasoningText(ev) : ''
+      const textChars = isDrop ? 0 : getEventCharLength(ev)
+      const reasoningChars = reasoningText.length
+      const calls = extractToolCallIds(ev).length
+      const toolNames = extractToolNamesFromEvent(ev)
+      const resCallId = ev.type === 'tool/result' ? toolResultCallIdOf(ev) : ''
+      const pairedToolName = resCallId ? callNameById.get(resCallId) || '' : ''
+      const isError =
+        ev.type === 'tool/result' &&
+        Boolean(ev?.data?.isError || messageRecordOf(ev)?.isError || ev?.data?.error)
+      const inProtectedTail =
+        !isTomb &&
+        ev.surfaceOp?.op !== 'replace' &&
+        (Number.isFinite(cutoffSeq) ? ev.seq >= cutoffSeq : true)
+      if (inProtectedTail) turnInProtectedTail = true
+
+      totalTextChars += textChars
+      totalReasoningChars += reasoningChars
+      if (deletable) deletableSeqs.push(ev.seq)
+
+      const riskFlags = []
+      const addRisk = (code, level, label) => {
+        riskFlags.push({ code, level, label })
+        if (!turnRiskMap.has(code)) {
+          turnRiskMap.set(code, { code, level, label })
+        }
+      }
+
+      let hasAnomaly = false
+      let hasHeavyTool = false
+
+      if (ev.type === 'assistant/message') {
+        const trimmedVisible = visibleText.trim()
+        if (trimmedVisible.length === 0 && calls === 0) {
+          addRisk('empty_assistant', 'high', '仅思考/空正文')
+          emptyAssistantCount += 1
+          hasAnomaly = true
+        }
+        const reasoningRep = detectRepetitiveText(reasoningText)
+        if (
+          reasoningRep.repetitive ||
+          (reasoningChars >= 6000 && trimmedVisible.length < 80 && calls === 0) ||
+          reasoningChars >= 12000
+        ) {
+          addRisk('reasoning_loop', 'high', '疑似思考复读')
+          reasoningLoopCount += 1
+          hasAnomaly = true
+        }
+        const textRep = detectRepetitiveText(visibleText)
+        if (textRep.repetitive) {
+          addRisk('text_loop', 'high', '疑似正文复读')
+          hasAnomaly = true
+        }
+      } else if (ev.type === 'tool/result') {
+        if (isError) {
+          addRisk('tool_error', 'medium', '工具报错')
+          toolErrorCount += 1
+          hasHeavyTool = true
+        }
+        if (textChars >= 3000) {
+          addRisk('large_tool_payload', 'medium', '工具大载荷')
+          largeToolCount += 1
+          hasHeavyTool = true
+        }
+      }
+
+      if (isTomb) {
+        addRisk('tombstone', 'info', isDrop ? '已移除占位' : '压缩摘要')
+      }
+      if (!deletable) {
+        addRisk('protected', 'lock', LOCK_REASON_LABELS[lockReason] || '系统保护')
+      }
+
+      if (hasAnomaly && deletable) {
+        anomalySet.add(ev.seq)
+        for (const pSeq of pairSeqs) {
+          const pIdx = activeSurface.findIndex((x) => x.seq === pSeq)
+          if (pIdx !== -1 && !protectedMap.has(pIdx)) anomalySet.add(pSeq)
+        }
+      }
+      if (hasHeavyTool && deletable) {
+        heavyToolSet.add(ev.seq)
+        for (const pSeq of pairSeqs) {
+          const pIdx = activeSurface.findIndex((x) => x.seq === pSeq)
+          if (pIdx !== -1 && !protectedMap.has(pIdx)) heavyToolSet.add(pSeq)
+        }
+      }
+
+      let roleLabel = ev.type
+      if (ev.type === 'system/message') roleLabel = '系统提示'
+      else if (ev.type === 'developer/message') {
+        roleLabel = isToolUpdateDeveloperEvent(ev) ? '工具声明变更' : '开发备忘'
+      } else if (ev.type === 'user/message') {
+        if (isDrop) roleLabel = '已移除占位 (0 Token)'
+        else if (isRollupTombstone(ev)) roleLabel = '阶段记忆总览'
+        else if (isTomb) roleLabel = '短期记忆摘要'
+        else if (isMachineNoiseUserEvent(ev)) roleLabel = '系统注入上下文'
+        else if (isWakeUserEvent(ev, effectiveConfig.ignoreSourceKinds)) roleLabel = '自主唤醒消息'
+        else if (isBridgedUserEvent(ev)) roleLabel = `${effectiveConfig.userName || '用户'}(桥接)`
+        else roleLabel = effectiveConfig.userName || '用户'
+      } else if (ev.type === 'assistant/message') {
+        roleLabel = effectiveConfig.assistantName || '助手'
+      } else if (ev.type === 'tool/result') {
+        roleLabel = pairedToolName ? `工具返回 · ${pairedToolName}` : '工具返回'
+      }
+
+      const rawPreviewSource =
+        ev.type === 'assistant/message'
+          ? visibleText || (calls > 0 ? `[调用工具：${toolNames.join(', ') || `${calls} 次`}]` : '')
+          : isDrop
+            ? `[已移除历史片段 seq ${positionalSeqRange(ev).join('-')}]`
+            : extractEventText(ev)
+      const cleanedPreview = redactSensitiveText(String(rawPreviewSource ?? '').replace(/\s+/g, ' ').trim())
+      const textPreview = cleanedPreview ? clampText(cleanedPreview, 220) : ''
+      const reasoningPreview = formatReasoningPreview(reasoningText, 200)
+
+      return {
+        seq: ev.seq,
+        type: ev.type,
+        roleLabel,
+        time: formatTimePlus8(ev.time),
+        textChars,
+        reasoningChars,
+        toolCallCount: calls,
+        toolNames,
+        isError,
+        isTombstone: isTomb,
+        isDropTombstone: isDrop,
+        inProtectedTail,
+        deletable,
+        lockReason,
+        pairGroupId: pairGroup ? pairGroup.id : '',
+        pairSeqs,
+        riskFlags,
+        textPreview,
+        reasoningPreview,
+      }
+    })
+
+    if (!turnInProtectedTail && Number.isFinite(cutoffSeq) && minSeq >= cutoffSeq) {
+      turnInProtectedTail = true
+    }
+
+    return {
+      turnIndex: bucket.turnIndex,
+      startSeq: Number.isFinite(minSeq) ? minSeq : 0,
+      endSeq: Number.isFinite(maxSeq) ? maxSeq : 0,
+      inProtectedTail: turnInProtectedTail,
+      isOpenTurn: bucket.isOpenTurn,
+      totalTextChars,
+      totalReasoningChars,
+      deletableSeqs,
+      riskFlags: [...turnRiskMap.values()],
+      nodes,
+    }
+  })
+
+  const anomalySeqs = [...anomalySet].sort((a, b) => a - b)
+  const heavyToolSeqs = [...heavyToolSet].sort((a, b) => a - b)
+  const anomalyCount = turns.reduce(
+    (sum, t) =>
+      sum +
+      t.nodes.filter((n) =>
+        n.riskFlags.some(
+          (f) => f.code === 'empty_assistant' || f.code === 'reasoning_loop' || f.code === 'text_loop'
+        )
+      ).length,
+    0
+  )
+
+  return {
+    metrics: {
+      totalEvents: sorted.length,
+      activeNodes: activeSurface.length,
+      activeChars,
+      activeReasoningChars,
+      totalTurns,
+      shownTurns: turns.length,
+      keepRecentTurns: effectiveConfig.keepRecentTurns,
+      cutoffSeq: Number.isFinite(cutoffSeq) ? cutoffSeq : null,
+      hasOpenTurn: openTurnStartSeq !== null,
+      openTurnStartSeq,
+      hasActiveCompaction: hasActiveHostCompaction(sorted, tailOptions),
+      anomalyCount,
+      emptyAssistantCount,
+      reasoningLoopCount,
+      toolErrorCount,
+      largeToolCount,
+    },
+    turns,
+    anomalySeqs,
+    heavyToolSeqs,
+  }
+}
+
+export function buildDropTombstoneEvent(seg) {
+  const events = Array.isArray(seg?.events) ? seg.events : []
+  const ranges = events.map((ev) => positionalSeqRange(ev))
+  const displayStartSeq = Number.isFinite(seg?.displayStartSeq)
+    ? seg.displayStartSeq
+    : ranges.length > 0
+      ? Math.min(...ranges.map((r) => r[0]))
+      : seg.startSeq
+  const displayEndSeq = Number.isFinite(seg?.displayEndSeq)
+    ? seg.displayEndSeq
+    : ranges.length > 0
+      ? Math.max(...ranges.map((r) => r[1]))
+      : seg.endSeq
+
+  return {
+    type: 'user/message',
+    id: randomUUID(),
+    role: 'user',
+    content: [],
+    surfaceOp: {
+      op: 'replace',
+      startSeq: seg.startSeq,
+      endSeq: seg.endSeq,
+    },
+    sourceEventSeqs: [...seg.sourceEventSeqs].sort((a, b) => a - b),
+    source: {
+      kind: TOMBSTONE_SOURCE_KIND,
+      form: 'prune',
+      plugin: PLUGIN_NAME,
+      fish: 'compact',
+      pruneMode: 'drop',
+      rawChars: Number(seg?.rawChars || 0),
+      ...(Number.isFinite(seg?.reasoningChars) && seg.reasoningChars > 0
+        ? { reasoningChars: seg.reasoningChars }
+        : {}),
+      prunedCount: Array.isArray(seg?.surfaceNodes) ? seg.surfaceNodes.length : events.length || 1,
+      displayStartSeq,
+      displayEndSeq,
+    },
+  }
+}
+
+/**
+ * 按选中的 seq 列表规划尾巴清理/排毒区间：强制锁定保护节点、原子扩展工具配对组并合并为最少连续段。
+ */
+export function planTailPrune(events = [], rawSeqs = [], rawConfig = {}, pruneOptions = {}) {
+  const config = normalizeConfig(rawConfig)
+  if (!Array.isArray(rawSeqs)) {
+    return {
+      ok: false,
+      reason: 'missing_seqs',
+      error: '请至少选择 1 条要处理的上下文节点。',
+      segments: [],
+    }
+  }
+
+  const maxSeqCount =
+    Number.isFinite(pruneOptions?.maxSeqs) && pruneOptions.maxSeqs > 0
+      ? Math.floor(pruneOptions.maxSeqs)
+      : 10000
+  const requestedSet = new Set()
+  for (const val of rawSeqs) {
+    if (typeof val === 'number' && Number.isSafeInteger(val) && val >= 0) {
+      requestedSet.add(val)
+      if (requestedSet.size >= maxSeqCount) break
+    }
+  }
+  const requestedSeqs = [...requestedSet].sort((a, b) => a - b)
+  if (requestedSeqs.length === 0) {
+    return {
+      ok: false,
+      reason: 'missing_seqs',
+      error: '请至少选择 1 条要处理的上下文节点。',
+      segments: [],
+    }
+  }
+
+  const sorted = [...(Array.isArray(events) ? events : [])]
+    .filter((e) => e && typeof e.seq === 'number')
+    .sort((a, b) => a.seq - b.seq)
+
+  const openTurnStartSeq = findOpenTurnStartSeq(sorted)
+  if (openTurnStartSeq !== null && requestedSeqs.some((s) => s >= openTurnStartSeq)) {
+    return {
+      ok: false,
+      reason: 'open_turn_protected',
+      openTurnStartSeq,
+      error: '所选消息包含当前尚未结束的活跃轮次，禁止清理正在生成的轮次。',
+      segments: [],
+    }
+  }
+
+  const activeSurface = getActiveSurfaceEvents(sorted)
+  const idxBySeq = new Map(activeSurface.map((e, i) => [e.seq, i]))
+  const protectedMap = computeProtectedSurfaceIndices(activeSurface, openTurnStartSeq)
+  const { groupBySurfaceIdx } = buildSurfaceToolPairGroups(activeSurface, protectedMap)
+
+  const presentIndices = []
+  const staleSeqs = []
+  for (const seq of requestedSeqs) {
+    const idx = idxBySeq.get(seq)
+    if (idx === undefined) staleSeqs.push(seq)
+    else presentIndices.push(idx)
+  }
+
+  if (presentIndices.length === 0) {
+    return {
+      ok: false,
+      reason: 'selection_stale_or_empty',
+      staleSeqs,
+      error: '所选节点已不在当前活跃上下文中，请刷新后重试。',
+      segments: [],
+    }
+  }
+
+  const expandedIndexSet = new Set()
+  const autoExpandedSeqs = []
+  const skippedLockedSet = new Set()
+
+  for (const idx of presentIndices) {
+    if (protectedMap.has(idx)) {
+      skippedLockedSet.add(activeSurface[idx].seq)
+      continue
+    }
+    expandedIndexSet.add(idx)
+    const grp = groupBySurfaceIdx.get(idx)
+    if (grp) {
+      for (let m = grp.startIdx; m <= grp.endIdx; m += 1) {
+        if (protectedMap.has(m)) {
+          skippedLockedSet.add(activeSurface[m].seq)
+        } else if (!expandedIndexSet.has(m)) {
+          expandedIndexSet.add(m)
+          const addedSeq = activeSurface[m].seq
+          if (!requestedSet.has(addedSeq)) {
+            autoExpandedSeqs.push(addedSeq)
+          }
+        }
+      }
+    }
+  }
+
+  const deletableIndices = [...expandedIndexSet]
+    .filter((idx) => !protectedMap.has(idx))
+    .sort((a, b) => a - b)
+  const skippedLockedSeqs = [...skippedLockedSet].sort((a, b) => a - b)
+
+  if (deletableIndices.length === 0) {
+    return {
+      ok: false,
+      reason: 'all_selected_protected',
+      skippedLockedSeqs,
+      staleSeqs,
+      error: '所选节点均为系统保护节点（系统提示词、工具声明或最新运行时上下文），不可移除。',
+      segments: [],
+    }
+  }
+
+  const rawIndexRuns = []
+  let curRun = [deletableIndices[0]]
+  for (let i = 1; i < deletableIndices.length; i += 1) {
+    if (deletableIndices[i] === deletableIndices[i - 1] + 1) {
+      curRun.push(deletableIndices[i])
+    } else {
+      rawIndexRuns.push(curRun)
+      curRun = [deletableIndices[i]]
+    }
+  }
+  rawIndexRuns.push(curRun)
+
+  const segments = []
+  for (const runIndices of rawIndexRuns) {
+    const startIdx = runIndices[0]
+    const endIdx = runIndices[runIndices.length - 1]
+
+    for (let m = startIdx; m <= endIdx; m += 1) {
+      const grp = groupBySurfaceIdx.get(m)
+      if (grp && (grp.startIdx < startIdx || grp.endIdx > endIdx)) {
+        return {
+          ok: false,
+          reason: 'unbalanced_tool_pair',
+          error: '工具调用与返回配对校验未通过，已拒绝拆散执行。',
+          segments: [],
+        }
+      }
+    }
+
+    const segEvents = runIndices.map((idx) => activeSurface[idx])
+    const surfaceNodes = segEvents.map((e) => e.seq)
+    const sourceEventSeqs = [...surfaceNodes].sort((a, b) => a - b)
+    const ranges = segEvents.map((e) => positionalSeqRange(e))
+    const displayStartSeq = Math.min(...ranges.map((r) => r[0]))
+    const displayEndSeq = Math.max(...ranges.map((r) => r[1]))
+    const rawChars = segEvents.reduce((sum, e) => sum + getEventCharLength(e), 0)
+    const reasoningChars = segEvents.reduce(
+      (sum, e) => sum + (e.type === 'assistant/message' ? extractAssistantReasoningText(e).length : 0),
+      0
+    )
+    const isNoiseOnly = segEvents.every(
+      (e) => isMachineNoiseUserEvent(e) || isWakeUserEvent(e, config.ignoreSourceKinds)
+    )
+    const isProcessOnly = isNoiseOnly || !hasDialogueContent(segEvents, config)
+
+    segments.push({
+      kind: 'prune',
+      startIdx,
+      endIdx,
+      surfaceStartIdx: startIdx,
+      surfaceEndIdx: endIdx,
+      startSeq: segEvents[0].seq,
+      endSeq: segEvents[segEvents.length - 1].seq,
+      displayStartSeq,
+      displayEndSeq,
+      surfaceNodes,
+      sourceEventSeqs,
+      nodeCount: segEvents.length,
+      rawChars,
+      reasoningChars,
+      isNoiseOnly,
+      isProcessOnly,
+      events: segEvents,
+    })
+  }
+
+  return {
+    ok: true,
+    reason: 'ready',
+    openTurnStartSeq,
+    segments,
+    totalNodes: deletableIndices.length,
+    totalRawChars: segments.reduce((sum, s) => sum + s.rawChars, 0),
+    totalReasoningChars: segments.reduce((sum, s) => sum + s.reasoningChars, 0),
+    autoExpandedSeqs: autoExpandedSeqs.sort((a, b) => a - b),
+    skippedLockedSeqs,
+    staleSeqs,
   }
 }

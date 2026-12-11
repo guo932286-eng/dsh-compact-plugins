@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import zlib from 'node:zlib'
 
 import {
@@ -21,17 +22,23 @@ import {
   SUMMARY_DISCLAIMER_LINE,
   TOMBSTONE_SOURCE_KIND,
   appendMissingWorkAnchors,
+  buildDropTombstoneEvent,
   buildSummaryDetailed,
+  extractAssistantReasoningText,
   extractToolCallsInfo,
   extractWorkAnchors,
   formatRunForLlm,
   getActiveSurfaceEvents,
+  getEventCharLength,
   hasDialogueContent,
   inspectSessionSurface,
+  inspectTailSurface,
+  isDropTombstone,
   isRollupTombstone,
   isWakeSource,
   isWakeUserEvent,
   planCompaction,
+  planTailPrune,
   recallRawEvents,
   redactSensitiveText,
   summarizeRunLocally,
@@ -40,6 +47,23 @@ import {
 } from '../lib/core/planner.mjs'
 import { createHostLlmSummarizer } from '../lib/core/llm-summarizer.mjs'
 import { createNativePanel } from '../lib/core/native-panel.mjs'
+import { clearSessionReadCache } from '../lib/core/runtime.mjs'
+import {
+  buildManualLinks,
+  buildWindowsInstallScript,
+  classifySpec,
+  compareVersions,
+  encodeUtf16LeWithBom,
+  inspectPackageTarball,
+  isAllowedReleaseUrl,
+  parseSha256Sums,
+  profileDirOf,
+} from '../lib/core/self-update.mjs'
+import {
+  extractTitleFromEvents,
+  listSessions,
+  resolveLiveSessionTitle,
+} from '../lib/core/sessions.mjs'
 import { createHandler } from '../lib/web-api.mjs'
 import {
   WORKFISH_COMPACT_CONFIG_SCHEMA,
@@ -52,6 +76,7 @@ import {
   readSessionFileEvents,
   runCompactionForSession,
   runSelfCheck,
+  runTailPruneForSession,
 } from '../lib/index.js'
 
 function createTempDir() {
@@ -925,12 +950,12 @@ test('6. v0.1.4 本地三档分化（work/hybrid/companion）、代码块安全�
   assertMatchesStrictSchema(selfCheckOut, WORKFISH_COMPACT_OUTPUT_SCHEMA, 'self_check')
   assert.equal(selfCheckOut.ok, true)
   assert.equal(selfCheckOut.selfCheck.ok, true)
-  assert.equal(selfCheckOut.selfCheck.passed, 6)
+  assert.equal(selfCheckOut.selfCheck.passed, 7)
 
   // 3. runSelfCheck + Web API GET /self-check + 原生面板 2k_2 / self-check
   const directCheck = runSelfCheck(fakeCtx, { configPath, dshHome })
   assert.equal(directCheck.ok, true)
-  assert.equal(directCheck.total, 6)
+  assert.equal(directCheck.total, 7)
 
   const handler = createHandler(fakeCtx, { configPath, dshHome })
   const req = new EventEmitter()
@@ -956,7 +981,7 @@ test('6. v0.1.4 本地三档分化（work/hybrid/companion）、代码块安全�
   assert.equal(statusCode, 200)
   assert.equal(parsed.ok, true)
   assert.equal(parsed.data.ok, true)
-  assert.equal(parsed.data.passed, 6)
+  assert.equal(parsed.data.passed, 7)
 
   const panel = createNativePanel(fakeCtx, { configPath, dshHome })
   const preset2k = panel.actions.preset({ sessionId: 'wf-1' }, { locale: 'zh-CN', value: '2k_2' })
@@ -966,7 +991,7 @@ test('6. v0.1.4 本地三档分化（work/hybrid/companion）、代码块安全�
 
   const panelCheck = panel.actions['self-check']({ sessionId: 'wf-1' }, { locale: 'zh-CN' })
   assert.match(panelCheck.toast, /自检通过/)
-  assert.match(panelCheck.patch.calloutText, /6\/6 项自检通过/)
+  assert.match(panelCheck.patch.calloutText, /7\/7 项自检通过/)
 
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })
@@ -1716,5 +1741,953 @@ test('9. v0.2.0 默认记忆配额升级（4000 / 300 / 2 / 5000）、防挤空�
   assert.equal(sc.ok, true)
   assert.match(sc.checks[0].detail, /回复=320字\/2句/)
 
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('10. v0.2.1 尾巴筛查、思考链剥离、工具配对保护与双模式排毒（drop 0-Token / compact 强压含工程锚点 + 宿主契约验证）', async () => {
+  const tmpDir = createTempDir()
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'workfish-compact', 'config.json')
+  saveConfig(
+    {
+      enabled: true,
+      targetMode: 'all',
+      compactProfile: 'hybrid',
+      keepRecentTurns: 8,
+      thresholdChars: 20000,
+      useLlm: false,
+    },
+    configPath
+  )
+
+  const callJson = async (handler, method, url, bodyObj = undefined) => {
+    const req = new EventEmitter()
+    req.method = method
+    req.url = url
+    req.headers = {
+      host: '127.0.0.1',
+      ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+    }
+    req.destroy = () => {}
+    let statusCode = 0
+    let rawBody = ''
+    const res = {
+      writableEnded: false,
+      writeHead(code) {
+        statusCode = code
+      },
+      end(chunk = '') {
+        rawBody += String(chunk || '')
+        this.writableEnded = true
+      },
+    }
+    const p = handler(req, res)
+    if (bodyObj !== undefined) {
+      req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'))
+    }
+    req.emit('end')
+    await p
+    return { status: statusCode, json: JSON.parse(rawBody || '{}') }
+  }
+
+  // 1. 工具 Schema 绝不暴露 prune / drop 权限给 AI
+  const actionEnum = WORKFISH_COMPACT_CONFIG_SCHEMA.properties.action.enum
+  assert.equal(actionEnum.includes('prune'), false)
+  assert.equal(actionEnum.includes('drop'), false)
+
+  const loopReasoning = '思考循环陷入死胡同：先确认刚才的代码，不对还得重写一次。'.repeat(16)
+  const loopText = '复读正文片段：这一句被反复生成了多次导致尾巴污染。'.repeat(14)
+  const events = [
+    {
+      seq: 0,
+      type: 'system/message',
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'sys-0',
+          role: 'system',
+          content: [{ type: 'text', text: 'You are a coding assistant.' }],
+          source: { kind: 'system-prompt' },
+        },
+      },
+    },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'step/start', data: { turn: 1, step: 1 } },
+    {
+      seq: 3,
+      type: 'user/message',
+      time: 1796900000000,
+      surfaceOp: 'append',
+      data: {
+        id: 'u-1',
+        role: 'user',
+        content: [{ type: 'text', text: '帮我修一下 src/app.mjs 的端口配置。' }],
+        source: { kind: 'user' },
+      },
+    },
+    {
+      seq: 4,
+      type: 'assistant/message',
+      time: 1796900001000,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        stream: [],
+        message: {
+          id: 'a-1',
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: '先修改文件再跑测试。' },
+            { type: 'tool-call', id: 'c1', name: 'edit_file', arguments: '{"Path":"src/app.mjs"}' },
+            { type: 'tool-call', id: 'c2', name: 'run_command', arguments: '{"CommandLine":"npm test"}' },
+          ],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    },
+    { seq: 5, type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'edit_file', arguments: '{"Path":"src/app.mjs"}' } },
+    { seq: 6, type: 'tool/call', data: { turn: 1, step: 1, callId: 'c2', name: 'run_command', arguments: '{"CommandLine":"npm test"}' } },
+    {
+      seq: 7,
+      type: 'tool/result',
+      time: 1796900002000,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'tr-1',
+          role: 'tool',
+          toolCallId: 'c1',
+          content: [{ type: 'text', text: 'Applied 1 edit to src/app.mjs' }],
+          source: { kind: 'tool', callId: 'c1' },
+        },
+      },
+    },
+    {
+      seq: 8,
+      type: 'tool/result',
+      time: 1796900003000,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        error: { message: 'failed' },
+        message: {
+          id: 'tr-2',
+          role: 'tool',
+          toolCallId: 'c2',
+          isError: true,
+          content: [{ type: 'text', text: 'Error: ECONNREFUSED\n' + 'stack line '.repeat(400) }],
+          source: { kind: 'tool', callId: 'c2' },
+        },
+      },
+    },
+    { seq: 9, type: 'step/end', data: { turn: 1, step: 1 } },
+    { seq: 10, type: 'turn/end', data: { turn: 1 } },
+    { seq: 11, type: 'turn/start', data: { turn: 2 } },
+    { seq: 12, type: 'step/start', data: { turn: 2, step: 1 } },
+    {
+      seq: 13,
+      type: 'user/message',
+      surfaceOp: 'append',
+      data: {
+        id: 'rc-latest',
+        role: 'user',
+        content: [{ type: 'text', text: 'Current runtime context: 2026-12-11' }],
+        source: { kind: 'runtime-context' },
+      },
+    },
+    {
+      seq: 14,
+      type: 'user/message',
+      time: 1796900010000,
+      surfaceOp: 'append',
+      data: {
+        id: 'u-2',
+        role: 'user',
+        content: [{ type: 'text', text: '继续排查这个思考循环。' }],
+        source: { kind: 'user' },
+      },
+    },
+    {
+      seq: 15,
+      type: 'assistant/message',
+      time: 1796900011000,
+      surfaceOp: 'append',
+      data: {
+        turn: 2,
+        step: 1,
+        stream: [],
+        message: {
+          id: 'a-2',
+          role: 'assistant',
+          content: [{ type: 'reasoning', text: loopReasoning.repeat(12) }],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    },
+    { seq: 16, type: 'step/end', data: { turn: 2, step: 1 } },
+    { seq: 17, type: 'turn/end', data: { turn: 2 } },
+    { seq: 18, type: 'turn/start', data: { turn: 3 } },
+    { seq: 19, type: 'step/start', data: { turn: 3, step: 1 } },
+    {
+      seq: 20,
+      type: 'user/message',
+      time: 1796900020000,
+      surfaceOp: 'append',
+      data: {
+        id: 'u-3',
+        role: 'user',
+        content: [{ type: 'text', text: '记住把 src/port.mjs 改成 3000 端口，等会儿测试。' }],
+        source: { kind: 'user' },
+      },
+    },
+    {
+      seq: 21,
+      type: 'assistant/message',
+      time: 1796900021000,
+      surfaceOp: 'append',
+      data: {
+        turn: 3,
+        step: 1,
+        stream: [],
+        message: {
+          id: 'a-3',
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: '仅内部思考草稿不应进入强压摘要' },
+            { type: 'tool-call', id: 'c3', name: 'edit_file', arguments: '{"Path":"src/port.mjs"}' },
+            { type: 'text', text: loopText },
+          ],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    },
+    { seq: 22, type: 'tool/call', data: { turn: 3, step: 1, callId: 'c3', name: 'edit_file', arguments: '{"Path":"src/port.mjs"}' } },
+    {
+      seq: 23,
+      type: 'tool/result',
+      time: 1796900022000,
+      surfaceOp: 'append',
+      data: {
+        turn: 3,
+        step: 1,
+        message: {
+          id: 'tr-3',
+          role: 'tool',
+          toolCallId: 'c3',
+          content: [{ type: 'text', text: 'Applied 1 edit to src/port.mjs' }],
+          source: { kind: 'tool', callId: 'c3' },
+        },
+      },
+    },
+    { seq: 24, type: 'step/end', data: { turn: 3, step: 1 } },
+    { seq: 25, type: 'turn/end', data: { turn: 3 } },
+  ]
+
+  assert.equal(getEventCharLength(events[15]), 0)
+  assert.ok(extractAssistantReasoningText(events[15]).length > 5000)
+
+  const liveSession = {
+    id: 'wf-tail-detox',
+    header: { id: 'wf-tail-detox', cwd: tmpDir },
+    snapshotEvents: () => events,
+    appendEvent: async (tombstone) => {
+      events.push({ ...tombstone, seq: events.length })
+    },
+  }
+  const fakeCtx = {
+    get(key) {
+      if (key === 'connection') return { requestRejection: () => 0 }
+      if (key === 'dshHomePath') return () => dshHome
+      if (key === 'sessions') {
+        return {
+          get: (id) => (id === 'wf-tail-detox' ? liveSession : null),
+          list: () => [{ id: 'wf-tail-detox', title: '工具鱼排毒测试', cwd: tmpDir }],
+        }
+      }
+      return null
+    },
+  }
+  const handler = createHandler(fakeCtx, { configPath, dshHome })
+
+  const tailRes = await callJson(
+    handler,
+    'GET',
+    '/workfish-compact/api/session/tail?sessionId=wf-tail-detox&turns=10'
+  )
+  assert.equal(tailRes.status, 200)
+  const tail = tailRes.json.data
+  assert.equal(tail.metrics.emptyAssistantCount, 1)
+  assert.equal(tail.metrics.toolErrorCount, 1)
+  assert.equal(tail.metrics.largeToolCount, 1)
+  assert.ok(tail.anomalySeqs.includes(15))
+  assert.deepEqual(tail.heavyToolSeqs, [4, 7, 8])
+
+  // 模式一：只点中工具报错 seq=8 与空思考 seq=15（混入锁定节点 seq=13），自动扩配对 [4,7,8] 与 [14? 无，仅15] 并拆段
+  const execDrop = await callJson(handler, 'POST', '/workfish-compact/api/session/prune', {
+    sessionId: 'wf-tail-detox',
+    seqs: [8, 13, 15],
+    mode: 'drop',
+    dryRun: false,
+    confirm: true,
+  })
+  assert.equal(execDrop.status, 200)
+  assert.equal(execDrop.json.data.result.executed, true)
+  assert.equal(execDrop.json.data.result.count, 2)
+  assert.equal(execDrop.json.data.result.tombstones[0].chars, 0)
+  assert.equal(execDrop.json.data.result.tombstones[0].origin, 'drop')
+  assert.deepEqual(execDrop.json.data.result.autoExpandedSeqs, [4, 7])
+  assert.deepEqual(execDrop.json.data.result.skippedLockedSeqs, [13])
+
+  const planAfterDrop = planCompaction(events, {
+    enabled: true,
+    thresholdChars: 999999,
+    keepRecentTurns: 2,
+  })
+  assert.equal(planAfterDrop.runs.length, 0)
+
+  // 模式二：强压 Turn 3（含 edit_file 配对），剥离思考链并保留工作鱼 [改动文件] 工程锚点
+  const execCompact = await callJson(handler, 'POST', '/workfish-compact/api/session/prune', {
+    sessionId: 'wf-tail-detox',
+    seqs: [20, 23],
+    mode: 'compact',
+    dryRun: false,
+    confirm: true,
+    useLlm: false,
+  })
+  assert.equal(execCompact.status, 200)
+  assert.equal(execCompact.json.data.result.executed, true)
+  assert.deepEqual(execCompact.json.data.result.autoExpandedSeqs, [21])
+  const compactText = execCompact.json.data.result.tombstones[0].text
+  assert.match(compactText, /3000 端口/)
+  assert.match(compactText, /src\/port\.mjs/)
+  assert.equal(compactText.includes('仅内部思考草稿不应进入强压摘要'), false)
+
+  // 真实 DSH 宿主契约验证（如运行环境已安装 @deepseek-ai/dsh-session）
+  if (fs.existsSync('/opt/dsh/node_modules/@deepseek-ai/dsh-session/lib/index.js')) {
+    const dshSession = await import('/opt/dsh/node_modules/@deepseek-ai/dsh-session/lib/index.js')
+    const realSeed = [
+      {
+        type: 'system/message',
+        seq: 0,
+        time: Date.now(),
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            id: 'ws-0',
+            role: 'system',
+            content: [{ type: 'text', text: 'system prompt' }],
+            source: { kind: 'system-prompt' },
+          },
+        },
+      },
+      { type: 'turn/start', seq: 1, time: Date.now(), data: { turn: 1 } },
+      { type: 'step/start', seq: 2, time: Date.now(), data: { turn: 1, step: 1 } },
+      {
+        type: 'user/message',
+        seq: 3,
+        time: Date.now(),
+        surfaceOp: 'append',
+        data: {
+          id: 'wu-1',
+          role: 'user',
+          content: [{ type: 'text', text: '检查测试' }],
+          source: { kind: 'user' },
+        },
+      },
+      {
+        type: 'assistant/message',
+        seq: 4,
+        time: Date.now(),
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          step: 1,
+          stream: [],
+          message: {
+            id: 'wa-1',
+            role: 'assistant',
+            content: [{ type: 'reasoning', text: '循环思考'.repeat(200) }],
+            source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+          },
+        },
+      },
+      { type: 'step/end', seq: 5, time: Date.now(), data: { turn: 1, step: 1 } },
+      { type: 'turn/end', seq: 6, time: Date.now(), data: { turn: 1 } },
+    ]
+    const realSession = dshSession.Session.create('real-wf-prune', realSeed, {
+      version: 4,
+      id: 'real-wf-prune',
+      createdAt: Date.now(),
+      cwd: tmpDir,
+      isSeeded: false,
+    })
+    const realDrop = await runTailPruneForSession(fakeCtx, realSession, {
+      configPath,
+      dshHome,
+      seqs: [4],
+      mode: 'drop',
+      dryRun: false,
+      forceTargetMatch: true,
+    })
+    assert.equal(realDrop.executed, true)
+    assert.deepEqual([...realSession.surface.nodes], [0, 3, 8])
+    assert.deepEqual(realSession.deriveMessages()[2].content, [])
+  }
+
+  // 验证 client.js 包含双模式排毒前端控制逻辑
+  const clientCode = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.ok(clientCode.includes('/session/tail'))
+  assert.ok(clientCode.includes('/session/prune'))
+  assert.ok(clientCode.includes('彻底移除'))
+  assert.ok(clientCode.includes('强压选中尾巴'))
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('会话标题识别：readTitleSnapshots + sessionTitle 服务 + session/title 事件流 + 离线 .zstd 保留', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-title-test-'))
+  const dshHome = path.join(tmpDir, '.dsh')
+  const configPath = path.join(dshHome, 'workfish-compact', 'config.json')
+  fs.mkdirSync(path.join(dshHome, 'sessions', 'session-cold-zstd'), { recursive: true })
+
+  // 1. 构造落盘冷会话 .zstd（含多条 session/title 事件，确认流式瘦身不丢标题）
+  const zstdLines = [
+    JSON.stringify({ type: 'session', version: 4, id: 'session-cold-zstd', cwd: '/tmp/cold' }),
+    JSON.stringify({ seq: 0, type: 'session/title', data: { title: '旧冷标题', source: 'auto' } }),
+    JSON.stringify({
+      seq: 1,
+      type: 'user/message',
+      surfaceOp: 'append',
+      data: { id: 'u1', role: 'user', content: [{ type: 'text', text: '测试冷会话标题' }], source: { kind: 'user' } },
+    }),
+    JSON.stringify({
+      seq: 2,
+      type: 'assistant/message',
+      surfaceOp: 'append',
+      data: {
+        message: {
+          id: 'a1',
+          role: 'assistant',
+          content: [{ type: 'text', text: '收到' }],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    }),
+    JSON.stringify({ seq: 3, type: 'session/title', data: { title: '大肥鱼插件视频无法观看', source: 'user' } }),
+  ].join('\n') + '\n'
+  fs.writeFileSync(
+    path.join(dshHome, 'sessions', 'session-cold-zstd', 'session.v4.jsonl.zstd'),
+    zlib.zstdCompressSync(Buffer.from(zstdLines, 'utf8'))
+  )
+
+  const diskEvents = readSessionFileEvents('session-cold-zstd', dshHome)
+  assert.ok(Array.isArray(diskEvents) && diskEvents.length > 0)
+  assert.equal(extractTitleFromEvents(diskEvents), '大肥鱼插件视频无法观看')
+
+  // 2. 构造多来源宿主服务：冷会话走 readTitleSnapshots、活会话走 sessionTitle.get、兜底走 snapshotEvents
+  const liveRenamed = {
+    header: { id: 'session-live-renamed', cwd: '/tmp/live-1' },
+    snapshotEvents: () => [
+      { seq: 0, type: 'session/title', data: { title: '事件里的旧名' } },
+    ],
+  }
+  const liveEventOnly = {
+    header: { id: 'session-live-events', cwd: '/tmp/live-2' },
+    snapshotEvents: () => [
+      { seq: 0, type: 'session/title', data: { title: '初始名字' } },
+      { seq: 1, type: 'session/title', data: { title: '外国模型列表疑问' } },
+    ],
+  }
+  const liveMap = new Map([
+    ['session-live-renamed', liveRenamed],
+    ['session-live-events', liveEventOnly],
+  ])
+
+  const ctx = {
+    get(name) {
+      if (name === 'connection') return { requestRejection: () => null }
+      if (name === 'workspaceRegistry') {
+        return {
+          archivedSessionIds: [],
+          list: async () => [
+            {
+              id: 'ws-1',
+              path: '/tmp/work',
+              sessionIds: [
+                'session-cold-snap',
+                'session-live-renamed',
+                'session-live-events',
+                'session-cold-zstd',
+                'session-rejected-snap',
+              ],
+            },
+          ],
+        }
+      }
+      if (name === 'sessionQuery') {
+        return {
+          list: async () => [
+            { id: 'session-cold-snap', cwd: '/tmp/work', title: '' },
+            { id: 'session-live-renamed', cwd: '/tmp/live-1', title: '过期登记名' },
+            { id: 'session-live-events', cwd: '/tmp/live-2', title: '' },
+            { id: 'session-cold-zstd', cwd: '/tmp/cold', title: '' },
+            { id: 'session-rejected-snap', cwd: '/tmp/work', title: '兜底原名' },
+          ],
+          readTitleSnapshots: async (ids) =>
+            ids.map((id) => {
+              if (id === 'session-cold-snap') {
+                return {
+                  status: 'fulfilled',
+                  value: {
+                    session: { id },
+                    title: { title: '跟大肥鱼说话', messageSeqs: [1], source: 'auto' },
+                  },
+                }
+              }
+              if (id === 'session-live-renamed') {
+                return {
+                  status: 'fulfilled',
+                  value: { session: { id }, title: { title: '快照旧名' } },
+                }
+              }
+              if (id === 'session-rejected-snap') {
+                return { status: 'rejected', reason: new Error('disk busy') }
+              }
+              return { status: 'fulfilled', value: { session: { id }, title: null } }
+            }),
+        }
+      }
+      if (name === 'sessionTitle') {
+        return {
+          get(session) {
+            if (session === liveRenamed) return { title: '实时重命名后的名字' }
+            return null
+          },
+        }
+      }
+      if (name === 'sessions') {
+        return {
+          get: (id) => liveMap.get(id) ?? null,
+        }
+      }
+      return null
+    },
+  }
+
+  assert.equal(resolveLiveSessionTitle(ctx, liveRenamed), '实时重命名后的名字')
+  assert.equal(resolveLiveSessionTitle(ctx, liveEventOnly), '外国模型列表疑问')
+
+  const listed = await listSessions(ctx, { dshHome, config: DEFAULT_CONFIG })
+  const byId = new Map(listed.map((r) => [r.sessionId, r]))
+  assert.equal(byId.get('session-cold-snap')?.title, '跟大肥鱼说话')
+  assert.equal(byId.get('session-live-renamed')?.title, '实时重命名后的名字')
+  assert.equal(byId.get('session-live-events')?.title, '外国模型列表疑问')
+  assert.equal(byId.get('session-rejected-snap')?.title, '兜底原名')
+
+  // 3. 验证 Web API /session/inspect 对无快照冷 .zstd 会话也能从磁盘事件流还原标题
+  const handler = createHandler(ctx, { configPath, dshHome })
+  const inspectRes = await new Promise((resolve, reject) => {
+    const req = new EventEmitter()
+    req.method = 'GET'
+    req.url = '/workfish-compact/api/session/inspect?sessionId=session-cold-zstd'
+    req.headers = { host: '127.0.0.1:3000' }
+    let status = 200
+    let body = ''
+    const res = {
+      writeHead(code) { status = code },
+      end(chunk) {
+        if (chunk) body += String(chunk)
+        resolve({ status, json: body ? JSON.parse(body) : null })
+      },
+    }
+    Promise.resolve(handler(req, res)).catch(reject)
+    queueMicrotask(() => req.emit('end'))
+  })
+  assert.equal(inspectRes.status, 200)
+  assert.equal(inspectRes.json.data.title, '大肥鱼插件视频无法观看')
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('插件一键升级与手动跳转下载：双源检查、白名单防 SSRF、SHA256+tar 双校验、安装回滚与前端入口', async () => {
+  const buildMiniTarGz = (entries) => {
+    const blocks = []
+    for (const [name, content] of entries) {
+      const data = Buffer.from(content, 'utf8')
+      const head = Buffer.alloc(512, 0)
+      head.write(name, 0, 100, 'utf8')
+      head.write('0000644\0', 100, 8, 'ascii')
+      head.write('0000000\0', 108, 8, 'ascii')
+      head.write('0000000\0', 116, 8, 'ascii')
+      head.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii')
+      head.write('00000000000\0', 136, 12, 'ascii')
+      head.fill(0x20, 148, 156)
+      head[156] = 0x30
+      head.write('ustar\0', 257, 6, 'ascii')
+      head.write('00', 263, 2, 'ascii')
+      let sum = 0
+      for (let i = 0; i < 512; i += 1) sum += head[i]
+      head.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii')
+      blocks.push(head, data)
+      const pad = (512 - (data.length % 512)) % 512
+      if (pad) blocks.push(Buffer.alloc(pad, 0))
+    }
+    blocks.push(Buffer.alloc(1024, 0))
+    return zlib.gzipSync(Buffer.concat(blocks))
+  }
+
+  // 1. 基础纯函数验证：版本比较、域名白名单、安装来源分类、Windows 脚本
+  assert.equal(compareVersions('0.2.2', '0.2.1'), 1)
+  assert.equal(compareVersions('0.2.2', '0.2.2-rc.1'), 1)
+  assert.equal(compareVersions('0.2.1', '0.2.2'), -1)
+  assert.equal(isAllowedReleaseUrl('https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases'), true)
+  assert.equal(isAllowedReleaseUrl('https://github.com/guo932286-eng/dsh-compact-plugins/releases'), true)
+  assert.equal(isAllowedReleaseUrl('http://gitee.com/evil'), false)
+  assert.equal(isAllowedReleaseUrl('https://evil.example.com/pkg.tgz'), false)
+  assert.equal(classifySpec('link:../dsh-workfish-compact'), 'local-dev')
+  assert.equal(classifySpec('file:/home/u/src/dsh-workfish-compact'), 'local-dev')
+  assert.equal(classifySpec('file:/home/u/updates/dsh-workfish-compact-0.2.1.tgz'), 'tarball')
+  const sampleProfileRoot = path.join(os.tmpdir(), 'dsh-profile-sample', 'web')
+  const samplePnpmModUrl = pathToFileURL(
+    path.join(
+      sampleProfileRoot,
+      'node_modules',
+      '.pnpm',
+      'dsh-workfish-compact@0.2.1',
+      'node_modules',
+      'dsh-workfish-compact',
+      'lib',
+      'web-api.mjs'
+    )
+  ).href
+  assert.equal(profileDirOf(samplePnpmModUrl, 'dsh-workfish-compact'), path.normalize(sampleProfileRoot))
+
+  const links = buildManualLinks({
+    packageName: 'dsh-workfish-compact',
+    releaseTag: 'v1.0.9',
+    version: '0.2.2',
+  })
+  assert.equal(links.giteeTagUrl, 'https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases/tag/v1.0.9')
+  assert.equal(links.githubDownloadUrl, 'https://github.com/guo932286-eng/dsh-compact-plugins/releases/download/v1.0.9/dsh-workfish-compact-0.2.2.tgz')
+  assert.equal(links.manualInstallCmd, 'dsh plugin --profile web add ./dsh-workfish-compact-0.2.2.tgz')
+
+  // 2. 构造合法与篡改 .tgz 测试 SHA256 + tar 双校验
+  const goodTgz = buildMiniTarGz([
+    ['package/package.json', JSON.stringify({ name: 'dsh-workfish-compact', version: '0.2.9' })],
+    ['package/lib/index.js', 'export const name = "dsh-workfish-compact"\n'],
+  ])
+  const goodSha = crypto.createHash('sha256').update(goodTgz).digest('hex')
+  const shaFileText = `${goodSha}  dsh-workfish-compact-0.2.9.tgz\n`
+  assert.equal(parseSha256Sums(shaFileText, 'dsh-workfish-compact-0.2.9.tgz'), goodSha)
+
+  const verified = inspectPackageTarball(goodTgz, {
+    packageName: 'dsh-workfish-compact',
+    expectedVersion: '0.2.9',
+    expectedSha256: goodSha,
+  })
+  assert.equal(verified.version, '0.2.9')
+  assert.equal(verified.sha256Verified, true)
+
+  assert.throws(
+    () =>
+      inspectPackageTarball(goodTgz, {
+        packageName: 'dsh-workfish-compact',
+        expectedVersion: '0.2.9',
+        expectedSha256: '0'.repeat(64),
+      }),
+    /SHA256/
+  )
+  assert.throws(
+    () =>
+      inspectPackageTarball(goodTgz, {
+        packageName: 'dsh-companion-compact',
+        expectedVersion: '0.2.9',
+      }),
+    /压缩包包名为/
+  )
+
+  // 3. 端到端 Web API 测试：检查更新（Gitee 失败自动切 GitHub）→ 下载校验 → confirm 护栏 → POSIX 安装
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-selfupd-'))
+  const dshHome = path.join(tmpDir, '.dsh')
+  const profileDir = path.join(dshHome, 'profiles', 'web')
+  const modDir = path.join(profileDir, 'node_modules', 'dsh-workfish-compact')
+  fs.mkdirSync(path.join(modDir, 'lib'), { recursive: true })
+  fs.writeFileSync(
+    path.join(profileDir, 'package.json'),
+    JSON.stringify({ dependencies: { 'dsh-workfish-compact': 'file:./old-0.2.1.tgz' } }, null, 2)
+  )
+  fs.writeFileSync(
+    path.join(modDir, 'package.json'),
+    JSON.stringify({ name: 'dsh-workfish-compact', version: '0.2.1' }, null, 2)
+  )
+
+  const fakeFetch = async (url) => {
+    const s = String(url)
+    if (s.includes('gitee.com/api/v5/')) {
+      return { ok: false, status: 503, headers: new Headers() }
+    }
+    if (s.includes('api.github.com/repos/')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({
+          tag_name: 'v1.0.9',
+          name: 'v1.0.9 测试版',
+          body: '新增一键升级与手动跳转下载',
+          published_at: '2026-12-11T12:50:00Z',
+          assets: [
+            {
+              name: 'dsh-workfish-compact-0.2.9.tgz',
+              browser_download_url:
+                'https://github.com/guo932286-eng/dsh-compact-plugins/releases/download/v1.0.9/dsh-workfish-compact-0.2.9.tgz',
+            },
+            {
+              name: 'SHA256SUMS.txt',
+              browser_download_url:
+                'https://github.com/guo932286-eng/dsh-compact-plugins/releases/download/v1.0.9/SHA256SUMS.txt',
+            },
+          ],
+        }),
+      }
+    }
+    if (s.endsWith('SHA256SUMS.txt')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        arrayBuffer: async () => Buffer.from(shaFileText, 'utf8'),
+      }
+    }
+    if (s.endsWith('dsh-workfish-compact-0.2.9.tgz')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(goodTgz.length) }),
+        arrayBuffer: async () => goodTgz,
+      }
+    }
+    return { ok: false, status: 404, headers: new Headers() }
+  }
+
+  let execCalls = []
+  const fakeExecFile = async (cmd, args) => {
+    execCalls.push({ cmd, args })
+    // 模拟 pnpm add 成功更新 node_modules/dsh-workfish-compact/package.json
+    fs.writeFileSync(
+      path.join(modDir, 'package.json'),
+      JSON.stringify({ name: 'dsh-workfish-compact', version: '0.2.9' }, null, 2)
+    )
+    return { stdout: 'installed ok', stderr: '' }
+  }
+
+  const fakeCtx = {
+    get: (name) => (name === 'connection' ? { requestRejection: () => null } : null),
+  }
+  const handler = createHandler(fakeCtx, {
+    dshHome,
+    updaterOptions: {
+      currentVersion: '0.2.1',
+      moduleUrl: pathToFileURL(path.join(modDir, 'lib', 'web-api.mjs')).href,
+      platform: 'linux',
+      fetchImpl: fakeFetch,
+      execFileImpl: fakeExecFile,
+    },
+  })
+
+  const callApi = (method, urlPath, bodyObj = undefined) =>
+    new Promise((resolve, reject) => {
+      const req = new EventEmitter()
+      req.method = method
+      req.url = urlPath
+      req.headers = {
+        host: '127.0.0.1:3000',
+        ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+      }
+      let status = 200
+      let out = ''
+      const res = {
+        writeHead(code) { status = code },
+        end(chunk) {
+          if (chunk) out += String(chunk)
+          resolve({ status, json: out ? JSON.parse(out) : null })
+        },
+      }
+      Promise.resolve(handler(req, res)).catch(reject)
+      queueMicrotask(() => {
+        if (bodyObj !== undefined) req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'))
+        req.emit('end')
+      })
+    })
+
+  const st0 = await callApi('GET', '/workfish-compact/api/update/status')
+  assert.equal(st0.status, 200)
+  assert.equal(st0.json.data.currentVersion, '0.2.1')
+  assert.equal(st0.json.data.installMode, 'posix-inplace')
+  assert.match(st0.json.data.manualLinks.giteeReleasesUrl, /gitee\.com/)
+
+  const ck = await callApi('POST', '/workfish-compact/api/update/check', {})
+  assert.equal(ck.status, 200)
+  assert.equal(ck.json.data.checkResult.ok, true)
+  assert.equal(ck.json.data.checkResult.hasUpdate, true)
+  assert.equal(ck.json.data.checkResult.latestVersion, '0.2.9')
+  assert.equal(ck.json.data.checkResult.expectedSha256, goodSha)
+  assert.match(ck.json.data.manualLinks.githubDownloadUrl, /dsh-workfish-compact-0\.2\.9\.tgz/)
+
+  // 拒绝未经检查的任意版本
+  const badVer = await callApi('POST', '/workfish-compact/api/update/download', { version: '9.9.9' })
+  assert.equal(badVer.status, 400)
+
+  const dl = await callApi('POST', '/workfish-compact/api/update/download', { version: '0.2.9' })
+  assert.equal(dl.status, 200)
+  for (let i = 0; i < 30; i += 1) {
+    const s = await callApi('GET', '/workfish-compact/api/update/status')
+    if (s.json.data.phase === 'prepared') {
+      assert.equal(s.json.data.sha256Verified, true)
+      assert.equal(s.json.data.canInstall, true)
+      break
+    }
+    await new Promise((r) => setTimeout(r, 20))
+  }
+
+  // 缺少 confirm: true 必须拦截
+  const noConfirm = await callApi('POST', '/workfish-compact/api/update/install', { version: '0.2.9' })
+  assert.equal(noConfirm.status, 400)
+  assert.equal(noConfirm.json.code, 'confirm-required')
+
+  const inst = await callApi('POST', '/workfish-compact/api/update/install', {
+    version: '0.2.9',
+    confirm: true,
+  })
+  assert.equal(inst.status, 200)
+  assert.equal(inst.json.data.phase, 'installed_restart_required')
+  assert.equal(execCalls.length, 1)
+
+  // 4. Windows 脚本含 PID 精准结束、备份与回滚逻辑 + UTF-16LE BOM 启动器
+  const winScript = buildWindowsInstallScript({
+    packageName: 'dsh-workfish-compact',
+    version: '0.2.9',
+    profileDir: 'C:/Users/demo/.dsh/profiles/web',
+    tarballPath: 'C:/Users/demo/.dsh/workfish-compact/updates/dsh-workfish-compact-0.2.9.tgz',
+    exe: 'C:/Program Files/DSH/DSH.exe',
+    logFile: 'C:/Users/demo/.dsh/workfish-compact/updates/last.log',
+    backupDir: 'C:/Users/demo/.dsh/workfish-compact/updates/backup',
+    pid: 12345,
+  })
+  assert.match(winScript, /\/PID 12345/)
+  assert.match(winScript, /set "PROFILE=C:\\Users\\demo\\\.dsh\\profiles\\web"/)
+  assert.match(winScript, /:rollback/)
+  assert.match(winScript, /add "%TGZ%"/)
+  const vbsBuf = encodeUtf16LeWithBom('hello')
+  assert.equal(vbsBuf[0], 0xff)
+  assert.equal(vbsBuf[1], 0xfe)
+
+  // 5. 前端 client.js 包含在线升级接口与手动跳转下载入口，且 AI 工具绝不暴露升级动作
+  const clientCode = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.ok(clientCode.includes('/update/status'))
+  assert.ok(clientCode.includes('/update/check'))
+  assert.ok(clientCode.includes('/update/download'))
+  assert.ok(clientCode.includes('/update/install'))
+  assert.ok(clientCode.includes('手动下载'))
+  assert.ok(clientCode.includes('Gitee 发行版'))
+  assert.equal(WORKFISH_COMPACT_CONFIG_SCHEMA.properties.action.enum.includes('update'), false)
+
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('低 I/O 缓存优化：冷归档 LRU 命中与自动失效、单会话检视免全量扫描', async () => {
+  // 1. 冷 .zstd 读取缓存命中、浅拷贝隔离与变更自动失效
+  clearSessionReadCache()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-io-opt-'))
+  const dshHome = path.join(tmpDir, '.dsh')
+  const sessDir = path.join(dshHome, 'sessions', 'session-cache-1')
+  fs.mkdirSync(sessDir, { recursive: true })
+  const zstdPath = path.join(sessDir, 'session.v4.jsonl.zstd')
+
+  const makeArchive = (text) =>
+    zlib.zstdCompressSync(
+      Buffer.from(
+        [
+          JSON.stringify({ type: 'session', version: 4, id: 'session-cache-1', cwd: '/tmp/w' }),
+          JSON.stringify({ seq: 0, type: 'session/title', data: { title: '缓存测试对话' } }),
+          JSON.stringify({
+            seq: 1,
+            type: 'user/message',
+            surfaceOp: 'append',
+            data: { id: 'u1', role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } },
+          }),
+        ].join('\n') + '\n',
+        'utf8'
+      )
+    )
+
+  fs.writeFileSync(zstdPath, makeArchive('第一版消息'))
+  const firstRead = readSessionFileEvents('session-cache-1', dshHome)
+  assert.equal(firstRead.length, 2)
+  firstRead.push({ seq: 999, type: 'user/message' }) // 外部修改不应污染内部缓存
+  const secondRead = readSessionFileEvents('session-cache-1', dshHome)
+  assert.equal(secondRead.length, 2)
+
+  // 文件更新后缓存自动失效
+  fs.writeFileSync(zstdPath, makeArchive('更新后的更长第二版消息内容'))
+  const thirdRead = readSessionFileEvents('session-cache-1', dshHome)
+  assert.equal(thirdRead[1].data.content[0].text, '更新后的更长第二版消息内容')
+
+  // 3. 单会话 /session/inspect 不触发全量 sessionQuery.list()
+  let fullListCalls = 0
+  const ctx = {
+    get(name) {
+      if (name === 'connection') return { requestRejection: () => null }
+      if (name === 'workspaceRegistry') {
+        return {
+          archivedSessionIds: [],
+          list: async () => [{ id: 'ws-1', path: '/tmp/w', sessionIds: ['session-cache-1'] }],
+        }
+      }
+      if (name === 'sessionQuery') {
+        return {
+          list: async () => {
+            fullListCalls += 1
+            return []
+          },
+        }
+      }
+      return null
+    },
+  }
+  const handler = createHandler(ctx, {
+    dshHome,
+    configPath: path.join(dshHome, 'workfish-compact', 'config.json'),
+  })
+  const insRes = await new Promise((resolve, reject) => {
+    const req = new EventEmitter()
+    req.method = 'GET'
+    req.url = '/workfish-compact/api/session/inspect?sessionId=session-cache-1'
+    req.headers = { host: '127.0.0.1:3000' }
+    let status = 200
+    let body = ''
+    const res = {
+      writeHead(code) { status = code },
+      end(chunk) {
+        if (chunk) body += String(chunk)
+        resolve({ status, json: body ? JSON.parse(body) : null })
+      },
+    }
+    Promise.resolve(handler(req, res)).catch(reject)
+    queueMicrotask(() => req.emit('end'))
+  })
+  assert.equal(insRes.status, 200)
+  assert.equal(insRes.json.data.title, '缓存测试对话')
+  assert.equal(fullListCalls, 0)
+
+  clearSessionReadCache()
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })

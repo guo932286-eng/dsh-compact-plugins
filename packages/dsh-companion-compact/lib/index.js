@@ -15,7 +15,15 @@ import {
   unbindSessionInConfig,
 } from './core/config.mjs'
 import { createNativePanel } from './core/native-panel.mjs'
-import { planCompaction, recallRawEvents } from './core/planner.mjs'
+import {
+  buildDropTombstoneEvent,
+  extractAssistantReasoningText,
+  inspectTailSurface,
+  isDropTombstone,
+  planCompaction,
+  planTailPrune,
+  recallRawEvents,
+} from './core/planner.mjs'
 import {
   expandSeqRanges,
   getInFlightSet,
@@ -27,6 +35,7 @@ import {
   resolveSessionEvents,
   resolveSessionId,
   runCompactionForSession,
+  runTailPruneForSession,
 } from './core/runtime.mjs'
 import { runSelfCheck } from './core/self-check.mjs'
 import {
@@ -38,15 +47,21 @@ import {
 import { registerWebApi } from './web-api.mjs'
 
 export {
+  buildDropTombstoneEvent,
   decompressZstdBufferDetailed,
   decompressZstdBufferResilient,
   expandSeqRanges,
+  extractAssistantReasoningText,
   hasActiveHostCompaction,
+  inspectTailSurface,
+  isDropTombstone,
   isRunStillOnSurface,
+  planTailPrune,
   readSessionFileEvents,
   resolveSessionEvents,
   runCompactionForSession,
   runSelfCheck,
+  runTailPruneForSession,
   scanCompleteZstdFrames,
   streamZstdFileLinesSync,
 }

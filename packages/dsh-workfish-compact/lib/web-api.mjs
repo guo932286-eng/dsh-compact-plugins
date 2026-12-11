@@ -22,17 +22,31 @@ import {
   saveConfig,
   unbindSessionInConfig,
 } from './core/config.mjs'
-import { inspectSessionSurface, recallRawEvents, redactSensitiveText } from './core/planner.mjs'
+import {
+  inspectSessionSurface,
+  inspectTailSurface,
+  recallRawEvents,
+  redactSensitiveText,
+} from './core/planner.mjs'
 import {
   getInFlightSet,
   readSessionFileEvents,
   resolveSessionEvents,
   runCompactionForSession,
+  runTailPruneForSession,
 } from './core/runtime.mjs'
 import { runSelfCheck } from './core/self-check.mjs'
-import { listSessions, makeSessionAlias } from './core/sessions.mjs'
+import { createSelfUpdater } from './core/self-update.mjs'
+import {
+  extractTitleFromEvents,
+  listSessions,
+  makeSessionAlias,
+  readTitleSnapshotsMap,
+  resolveLiveSessionTitle,
+} from './core/sessions.mjs'
 
 export const API_PREFIX = '/workfish-compact/api'
+const PLUGIN_PACKAGE_NAME = 'dsh-workfish-compact'
 const MAX_BODY = 64 * 1024
 const PREVIEW_RATE_WINDOW_MS = 10_000
 const PREVIEW_RATE_MAX = 3
@@ -324,6 +338,21 @@ function parseSelectedRanges(raw) {
     .filter((item) => Number.isFinite(item.startSeq) && Number.isFinite(item.endSeq))
 }
 
+function parsePruneSeqs(raw) {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of raw) {
+    const n = Number(item)
+    if (Number.isSafeInteger(n) && n >= 0 && !seen.has(n)) {
+      seen.add(n)
+      out.push(n)
+      if (out.length >= 10000) break
+    }
+  }
+  return out.sort((a, b) => a - b)
+}
+
 function candidateSessionIds(rawSessionId) {
   const raw = String(rawSessionId ?? '').trim()
   const sid = normalizeSid(raw)
@@ -439,7 +468,7 @@ async function loadReadOnlySessionSnapshot(ctx, rawSessionId, options = {}) {
   return { live, events: Array.isArray(events) ? events : [] }
 }
 
-async function buildInspectionPayload(ctx, rawSessionId, options = {}, params = {}) {
+async function loadSessionViewContext(ctx, rawSessionId, options = {}) {
   const dshHome = resolveDshHome(ctx, options?.dshHome)
   const configPath = resolveConfigPath(ctx, options)
   const config = loadConfig(configPath)
@@ -454,49 +483,108 @@ async function buildInspectionPayload(ctx, rawSessionId, options = {}, params = 
   const sid = normalizeSid(rawSessionId)
   const { live, events } = await loadReadOnlySessionSnapshot(ctx, rawSessionId, options)
 
-  let meta = null
-  try {
-    const all = await listSessions(ctx, {
-      config,
-      dshHome,
-      discovery,
-      fishHomeDir: options?.fishHomeDir,
-      perchHomeDir: options?.perchHomeDir,
-      homeJsonPath: options?.homeJsonPath,
-      lockJsonPath: options?.lockJsonPath,
-    })
-    meta = all.find((row) => normalizeSid(row.sessionId) === sid) || null
-  } catch {
-    meta = null
+  let effectiveId = live?.header?.id || live?.id || String(rawSessionId)
+  let cwd = live?.header?.cwd ?? live?.cwd ?? ''
+  let title =
+    resolveLiveSessionTitle(ctx, live, events) ||
+    extractTitleFromEvents(events) ||
+    live?.header?.title ||
+    live?.title ||
+    ''
+
+  // 轻量单条补齐 cwd 与标题，避免每次 /session/inspect 或 /session/tail 全量扫描所有会话
+  if (!cwd) {
+    try {
+      const reg = safeGet(ctx, 'workspaceRegistry')
+      if (reg && typeof reg.list === 'function') {
+        const wsList = await reg.list()
+        const arr = Array.isArray(wsList) ? wsList : Array.isArray(wsList?.items) ? wsList.items : []
+        for (const ws of arr) {
+          const ids = Array.isArray(ws?.sessionIds) ? ws.sessionIds : []
+          const hit = ids.find((id) => normalizeSid(id) === sid)
+          if (hit) {
+            if (!live) effectiveId = String(hit)
+            cwd = String(ws.path ?? ws.cwd ?? '').trim()
+            break
+          }
+        }
+      }
+    } catch {
+      // 忽略工作区表读取异常
+    }
   }
 
-  const effectiveId = meta?.sessionId || live?.header?.id || live?.id || String(rawSessionId)
-  const cwd = live?.header?.cwd ?? live?.cwd ?? meta?.cwd ?? ''
-  const title = live?.header?.title ?? live?.title ?? meta?.title ?? ''
+  if (!title) {
+    try {
+      const snapMap = await readTitleSnapshotsMap(ctx, [effectiveId])
+      title = snapMap.get(effectiveId) || snapMap.get(sid) || ''
+    } catch {
+      // 忽略单条标题快照异常
+    }
+  }
+
+  if (!cwd) {
+    try {
+      const all = await listSessions(ctx, {
+        config,
+        dshHome,
+        discovery,
+        fishHomeDir: options?.fishHomeDir,
+        perchHomeDir: options?.perchHomeDir,
+        homeJsonPath: options?.homeJsonPath,
+        lockJsonPath: options?.lockJsonPath,
+      })
+      const meta = all.find((row) => normalizeSid(row.sessionId) === sid) || null
+      if (meta) {
+        if (!live && meta.sessionId) effectiveId = meta.sessionId
+        cwd = meta.cwd || cwd
+        title = title || meta.title || ''
+      }
+    } catch {
+      // 忽略全量回退异常
+    }
+  }
   const match = matchTargetSession(
     { sessionId: effectiveId, cwd },
     config,
     { ctx, dshHome, discovery }
   )
+
+  return {
+    config,
+    events,
+    base: {
+      sessionId: effectiveId,
+      shortId: sid,
+      alias: makeSessionAlias(effectiveId),
+      title,
+      cwd: maskDisplayPath(cwd, dshHome),
+      isLive: Boolean(live),
+      inFlight: getInFlightSet(options).has(sid),
+      hasEvents: events.length > 0,
+      match,
+    },
+  }
+}
+
+async function buildInspectionPayload(ctx, rawSessionId, options = {}, params = {}) {
+  const { config, events, base } = await loadSessionViewContext(ctx, rawSessionId, options)
   const inspection = inspectSessionSurface(events, config, {
     keepRecentTurns: params.keepRecentTurns,
     seqStart: params.seqStart,
     seqEnd: params.seqEnd,
     ignoreThreshold: true,
   })
+  return { ...base, ...inspection }
+}
 
-  return {
-    sessionId: effectiveId,
-    shortId: sid,
-    alias: makeSessionAlias(effectiveId),
-    title,
-    cwd: maskDisplayPath(cwd, dshHome),
-    isLive: Boolean(live),
-    inFlight: getInFlightSet(options).has(sid),
-    hasEvents: events.length > 0,
-    match,
-    ...inspection,
-  }
+async function buildTailPayload(ctx, rawSessionId, options = {}, params = {}) {
+  const { config, events, base } = await loadSessionViewContext(ctx, rawSessionId, options)
+  const tail = inspectTailSurface(events, config, {
+    turns: params.turns,
+    keepRecentTurns: params.keepRecentTurns,
+  })
+  return { ...base, ...tail }
 }
 
 function readLogTail(logPath, maxBytes = 64 * 1024, maxLines = 80, dshHome = '') {
@@ -595,6 +683,23 @@ const ROUTES = [
         keepRecentTurns,
         seqStart,
         seqEnd,
+      })
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/session\/tail$/,
+    async run({ ctx, url, options }) {
+      const rawSid = String(url?.searchParams?.get('sessionId') ?? '').trim()
+      const sid = normalizeSid(rawSid)
+      if (!sid) {
+        return errResult(400, 'missing-session-id', '缺少有效的 sessionId')
+      }
+      const turns = parseOptInt(url.searchParams.get('turns'))
+      const keepRecentTurns = parseOptInt(url.searchParams.get('keepRecentTurns'))
+      return buildTailPayload(ctx, rawSid, options, {
+        turns,
+        keepRecentTurns,
       })
     },
   },
@@ -797,6 +902,177 @@ const ROUTES = [
   },
   {
     method: 'POST',
+    pattern: /^\/session\/prune$/,
+    async run({ ctx, body, options }) {
+      const rawSid = String(body?.sessionId ?? '').trim()
+      const sid = normalizeSid(rawSid)
+      if (!sid) {
+        return errResult(400, 'missing-session-id', '缺少有效的 sessionId')
+      }
+      const mode = body?.mode === undefined ? 'drop' : String(body.mode).trim()
+      if (mode !== 'drop' && mode !== 'compact') {
+        return errResult(400, 'invalid-prune-mode', '不支持的清理模式（仅支持 drop 或 compact）')
+      }
+      const seqs = parsePruneSeqs(body?.seqs)
+      if (seqs.length === 0) {
+        return errResult(400, 'missing-seqs', '请至少选择 1 个有效上下文节点 seq')
+      }
+      const dryRun = body?.dryRun === true
+      const useLlm = typeof body?.useLlm === 'boolean' ? body.useLlm : undefined
+      if (!dryRun && body?.confirm !== true) {
+        return errResult(409, 'confirm-required', '执行尾巴清理写入前需要 confirm: true 二次确认')
+      }
+
+      const inFlight = getInFlightSet(options)
+      if (inFlight.has(sid)) {
+        return errResult(409, 'compaction-in-flight', '该会话正在执行压缩或清理，请稍后再试。')
+      }
+
+      if (dryRun) {
+        if (mode === 'compact' && useLlm !== false) {
+          const rate = checkPreviewRateLimit(sid, options)
+          if (!rate.allowed) {
+            return errResult(429, 'rate-limited', '预览请求过于频繁，请稍后再试')
+          }
+        }
+        inFlight.add(sid)
+        let res
+        try {
+          const { live, events } = await loadReadOnlySessionSnapshot(ctx, rawSid, options)
+          if (events.length === 0) {
+            return errResult(404, 'session-events-not-found', '未读取到该会话的对话记录')
+          }
+          const readOnlySession = live || { id: rawSid, header: { id: rawSid } }
+          res = await runTailPruneForSession(ctx, readOnlySession, {
+            ...options,
+            inFlightSessions: inFlight,
+            llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
+            getEvents: async () => events,
+            seqs,
+            mode,
+            dryRun: true,
+            forceRun: true,
+            forceTargetMatch: true,
+            useLlm,
+          })
+        } finally {
+          inFlight.delete(sid)
+        }
+        if (!res.plan?.ok) {
+          return errResult(409, res.reason || 'prune-rejected', res.error || '选区校验未通过')
+        }
+        const previews = Array.isArray(res.previews) ? res.previews : []
+        const totalAfterChars = previews.reduce((sum, p) => sum + Number(p.afterChars || 0), 0)
+        const savedTextChars = previews.reduce((sum, p) => sum + Number(p.savedTextChars || 0), 0)
+        return {
+          sessionId: rawSid,
+          shortId: sid,
+          mode,
+          dryRun: true,
+          previews,
+          segmentCount: previews.length,
+          totalNodes: Number(res.plan.totalNodes || 0),
+          totalRawChars: Number(res.plan.totalRawChars || 0),
+          totalReasoningChars: Number(res.plan.totalReasoningChars || 0),
+          totalAfterChars,
+          savedTextChars,
+          savedReasoningChars: Number(res.plan.totalReasoningChars || 0),
+          autoExpandedSeqs: res.plan.autoExpandedSeqs || [],
+          skippedLockedSeqs: res.plan.skippedLockedSeqs || [],
+          staleSeqs: res.plan.staleSeqs || [],
+        }
+      }
+
+      const configPath = resolveConfigPath(ctx, options)
+      const config = loadConfig(configPath)
+      if (!config.enabled) {
+        return errResult(
+          409,
+          'disabled',
+          '全局记忆压缩总开关已停用（enabled=false）。如需仅手动操作，请开启总开关并关闭后台自动压缩。'
+        )
+      }
+      if (config.excludeSessionIds.includes(sid)) {
+        return errResult(
+          409,
+          'session-excluded',
+          '该会话已被排除（excludeSessionIds），请先取消排除或绑定后再执行清理。'
+        )
+      }
+
+      inFlight.add(sid)
+      let res
+      try {
+        const acquired = await acquireWritableSession(ctx, rawSid, options)
+        if (!acquired.session) {
+          return errResult(409, 'session-not-writable', acquired.error)
+        }
+        res = await runTailPruneForSession(ctx, acquired.session, {
+          ...options,
+          inFlightSessions: inFlight,
+          lockHeldByCaller: true,
+          llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
+          manualTrigger: true,
+          seqs,
+          mode,
+          dryRun: false,
+          useLlm,
+        })
+      } finally {
+        inFlight.delete(sid)
+      }
+
+      if (
+        !res.executed &&
+        [
+          'missing_seqs',
+          'open_turn_protected',
+          'open_turn_active',
+          'all_selected_protected',
+          'selection_stale_or_empty',
+          'host_compaction_active',
+          'unbalanced_tool_pair',
+          'not_target_session',
+        ].includes(res.reason)
+      ) {
+        return errResult(409, res.reason, res.error || '当前会话状态不允许执行该选区清理')
+      }
+
+      const tailTurns = parseOptInt(body?.turns)
+      const tail = await buildTailPayload(ctx, rawSid, options, { turns: tailTurns })
+      const inspection = await buildInspectionPayload(ctx, rawSid, options, {})
+      const status = await collectStatus(ctx, options)
+
+      return {
+        result: {
+          executed: Boolean(res.executed),
+          mode,
+          reason: String(res.reason || ''),
+          count: Array.isArray(res.tombstones) ? res.tombstones.length : 0,
+          prunedNodes: Number(res.prunedNodes || 0),
+          releasedTextChars: Number(res.releasedTextChars || 0),
+          releasedReasoningChars: Number(res.releasedReasoningChars || 0),
+          autoExpandedSeqs: res.plan?.autoExpandedSeqs || [],
+          skippedLockedSeqs: res.plan?.skippedLockedSeqs || [],
+          tombstones: (res.tombstones || []).map((t) => ({
+            startSeq: t?.surfaceOp?.startSeq ?? null,
+            endSeq: t?.surfaceOp?.endSeq ?? null,
+            pruneMode: t?.source?.pruneMode || mode,
+            summarizer: t?.source?.summarizer || (mode === 'drop' ? 'drop' : ''),
+            origin: t?.source?.origin || (mode === 'drop' ? 'drop' : ''),
+            model: t?.source?.model || '',
+            chars: String(t?.content?.[0]?.text || '').length,
+            text: String(t?.content?.[0]?.text || ''),
+          })),
+        },
+        tail,
+        inspection,
+        status,
+      }
+    },
+  },
+  {
+    method: 'POST',
     pattern: /^\/workdir$/,
     async run({ ctx, body, options }) {
       const rawDir = String(body?.workdir ?? '').trim()
@@ -860,7 +1136,109 @@ const ROUTES = [
       return runSelfCheck(ctx, options)
     },
   },
+  {
+    method: 'GET',
+    pattern: /^\/update\/status$/,
+    async run({ ctx, options }) {
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
+      const updater = getSelfUpdater(ctx, options)
+      return formatUpdatePayload(updater, dshHome)
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/update\/check$/,
+    async run({ ctx, options }) {
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
+      const updater = getSelfUpdater(ctx, options)
+      const checkResult = await updater.check()
+      const payload = await formatUpdatePayload(updater, dshHome)
+      return { ...payload, checkResult }
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/update\/download$/,
+    async run({ ctx, body, options }) {
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
+      const updater = getSelfUpdater(ctx, options)
+      const res = await updater.startDownload(body?.version)
+      if (!res.ok) {
+        return {
+          __error: {
+            status: 400,
+            code: 'update-download-rejected',
+            error: res.error || '无法开始下载',
+          },
+        }
+      }
+      const payload = await formatUpdatePayload(updater, dshHome)
+      return { ...payload, started: res }
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/update\/install$/,
+    async run({ ctx, body, options }) {
+      if (body?.confirm !== true) {
+        return {
+          __error: {
+            status: 400,
+            code: 'confirm-required',
+            error: '安装升级需要显式 confirm: true 二次确认',
+          },
+        }
+      }
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
+      const updater = getSelfUpdater(ctx, options)
+      const res = await updater.install(body?.version)
+      if (!res.ok) {
+        return {
+          __error: {
+            status: 400,
+            code: 'update-install-rejected',
+            error: res.error || '无法执行升级安装',
+          },
+        }
+      }
+      const payload = await formatUpdatePayload(updater, dshHome)
+      return {
+        ...payload,
+        install: {
+          ...res,
+          ...(res.scriptPath ? { scriptPath: maskDisplayPath(res.scriptPath, dshHome) } : {}),
+        },
+      }
+    },
+  },
 ]
+
+function getSelfUpdater(ctx, options = {}) {
+  if (options.selfUpdater) return options.selfUpdater
+  if (!options.__selfUpdater) {
+    const dshHome = resolveDshHome(ctx, options?.dshHome)
+    const stateDir = resolveStateDir(ctx, { ...options, dshHome })
+    options.__selfUpdater = createSelfUpdater({
+      packageName: PLUGIN_PACKAGE_NAME,
+      stateDir,
+      moduleUrl: import.meta.url,
+      ...(options.updaterOptions ?? {}),
+    })
+  }
+  return options.__selfUpdater
+}
+
+async function formatUpdatePayload(updater, dshHome) {
+  const st = updater.status()
+  const rawLog = typeof updater.tailLog === 'function' ? await updater.tailLog(10) : ''
+  return {
+    ...st,
+    file: st.file ? maskDisplayPath(st.file, dshHome) : '',
+    profileDir: st.profileDir ? maskDisplayPath(st.profileDir, dshHome) : '',
+    logFile: st.logFile ? maskDisplayPath(st.logFile, dshHome) : '',
+    lastLog: rawLog ? redactSensitiveText(maskDisplayPath(rawLog, dshHome)) : '',
+  }
+}
 
 function routePathOf(reqUrl) {
   const clean = String(reqUrl ?? '/').split('?')[0]

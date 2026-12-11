@@ -51,6 +51,7 @@
           '.dcc-btn:disabled{opacity:.55;cursor:not-allowed}',
           '.dcc-btn.sm{padding:4px 9px;font-size:12px}',
           '.dcc-btn.on{border-color:var(--dcc-accent);color:var(--dcc-accent);font-weight:600}',
+          '.dcc-link-btn{display:inline-flex;align-items:center;gap:4px;text-decoration:none}',
           '.dcc-pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;border:1px solid var(--dcc-line);background:var(--dcc-soft);border-radius:999px;padding:3px 10px}',
           '.dcc-pill.good{color:var(--dcc-good);border-color:rgba(19,122,75,.4)}',
           '.dcc-pill.warn{color:var(--dcc-warn);border-color:rgba(180,83,9,.4)}',
@@ -76,7 +77,24 @@
           '.dcc-note.ok{color:var(--dcc-good)}',
           '.dcc-note.bad{color:var(--dcc-bad)}',
           '.dcc-field.muted{opacity:.58}',
-          '@media (max-width:640px){.dcc-item{flex-direction:column;align-items:flex-start}.dcc-grid{grid-template-columns:1fr}.dcc-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}',
+          '.dcc-tabs{display:flex;gap:6px;flex-wrap:wrap;border-bottom:1px solid var(--dcc-line);padding-bottom:8px}',
+          '.dcc-tab{border:1px solid var(--dcc-line);background:var(--dcc-soft);color:var(--dcc-fg);border-radius:8px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}',
+          '.dcc-tab.on{background:var(--dcc-accent);border-color:var(--dcc-accent);color:#fff;font-weight:600}',
+          '.dcc-pill.purple{color:#6d28d9;border-color:rgba(109,40,217,.35)}',
+          '.dcc-pill.lock{color:var(--dcc-muted);border-style:dashed}',
+          '.dcc-mode-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px}',
+          '.dcc-mode-box{border:1px solid var(--dcc-line);background:var(--dcc-soft);border-radius:10px;padding:10px 12px;cursor:pointer;text-align:left;color:var(--dcc-fg);font:inherit;display:flex;flex-direction:column;gap:4px}',
+          '.dcc-mode-box.on{border-color:var(--dcc-accent);background:var(--dcc-bg);box-shadow:0 0 0 1px var(--dcc-accent) inset}',
+          '.dcc-turn-list{display:flex;flex-direction:column;gap:8px;max-height:460px;overflow:auto}',
+          '.dcc-turn{border:1px solid var(--dcc-line);background:var(--dcc-soft);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:7px}',
+          '.dcc-turn-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+          '.dcc-node{border:1px solid var(--dcc-line);background:var(--dcc-bg);border-radius:8px;padding:7px 9px;display:flex;gap:8px;align-items:flex-start;cursor:pointer}',
+          '.dcc-node.checked{border-color:var(--dcc-accent);box-shadow:0 0 0 1px var(--dcc-accent) inset}',
+          '.dcc-node.locked{opacity:.68;cursor:not-allowed;background:var(--dcc-soft)}',
+          '.dcc-node input[type="checkbox"]{margin-top:3px;flex:0 0 auto}',
+          '.dcc-thought{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--dcc-muted);background:var(--dcc-soft);border:1px dashed var(--dcc-line);border-radius:6px;padding:5px 7px;word-break:break-word}',
+          '@media (prefers-color-scheme:dark){.dcc-pill.purple{color:#c4b5fd;border-color:rgba(196,181,253,.35)}}',
+          '@media (max-width:640px){.dcc-item{flex-direction:column;align-items:flex-start}.dcc-grid{grid-template-columns:1fr}.dcc-mode-grid{grid-template-columns:1fr}.dcc-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}',
         ].join('\n')
         document.head.appendChild(el)
       }
@@ -138,6 +156,23 @@
         return Number.isFinite(n) ? Math.floor(n) : undefined
       }
 
+      function riskPillClass(level) {
+        if (level === 'high') return 'bad'
+        if (level === 'medium') return 'warn'
+        if (level === 'info') return 'purple'
+        if (level === 'lock') return 'lock'
+        return ''
+      }
+
+      function riskBadgePrefix(code) {
+        if (code === 'empty_assistant') return '🔴 '
+        if (code === 'reasoning_loop' || code === 'text_loop') return '🟠 '
+        if (code === 'tool_error' || code === 'large_tool_payload') return '🟡 '
+        if (code === 'tombstone') return '🟣 '
+        if (code === 'protected') return '🔒 '
+        return ''
+      }
+
       function CompanionCompactSection() {
         ensureStyle()
         const [data, setData] = useState(null)
@@ -166,11 +201,31 @@
         const [recallQuery, setRecallQuery] = useState('')
         const [recallIncludeTools, setRecallIncludeTools] = useState(false)
 
+        // 尾巴筛查 / 防循环排毒状态
+        const [wbTab, setWbTab] = useState('compact')
+        const [tailData, setTailData] = useState(null)
+        const [tailTurnsLimit, setTailTurnsLimit] = useState('20')
+        const [tailNewestFirst, setTailNewestFirst] = useState(true)
+        const [tailCheckedSeqs, setTailCheckedSeqs] = useState({})
+        const [pruneMode, setPruneMode] = useState('drop')
+        const [pruneCompactLlm, setPruneCompactLlm] = useState('follow')
+        const [prunePreviewData, setPrunePreviewData] = useState(null)
+        const [confirmPrune, setConfirmPrune] = useState(false)
+        const [pruneReceipt, setPruneReceipt] = useState(null)
+
         // 日志与自检状态
         const [showLogs, setShowLogs] = useState(false)
         const [logData, setLogData] = useState(null)
         const [confirmClearLog, setConfirmClearLog] = useState(false)
         const [selfCheckData, setSelfCheckData] = useState(null)
+
+        // 插件自更新与手动下载状态
+        const [updateData, setUpdateData] = useState(null)
+        const [showUpdateCard, setShowUpdateCard] = useState(false)
+        const [updateBusy, setUpdateBusy] = useState('')
+        const [confirmInstallUpdate, setConfirmInstallUpdate] = useState(false)
+        const [updateNote, setUpdateNote] = useState('')
+        const [updateErr, setUpdateErr] = useState('')
 
         const alive = useRef(true)
         const workbenchRef = useRef(null)
@@ -221,6 +276,31 @@
           setCheckedMap(nextChecked)
         }, [])
 
+        const loadTailSession = useCallback(
+          async (sid, turnsOverride) => {
+            if (!sid) return
+            setBusy('tail')
+            setErr('')
+            setPrunePreviewData(null)
+            setConfirmPrune(false)
+            try {
+              const params = new URLSearchParams()
+              params.set('sessionId', sid)
+              const tVal =
+                turnsOverride !== undefined ? turnsOverride : optInt(tailTurnsLimit) || 20
+              params.set('turns', String(tVal))
+              const res = await http('GET', '/session/tail?' + params.toString())
+              if (!alive.current) return
+              setTailData(res)
+            } catch (e) {
+              if (alive.current) setErr(String(e?.message || e || '尾巴筛查读取失败'))
+            } finally {
+              if (alive.current) setBusy('')
+            }
+          },
+          [tailTurnsLimit]
+        )
+
         const inspectSession = useCallback(
           async (sid, overrides = {}) => {
             if (!sid) return
@@ -228,6 +308,8 @@
             setErr('')
             setPreviewData(null)
             setConfirmCompact(false)
+            setPrunePreviewData(null)
+            setConfirmPrune(false)
             try {
               const params = new URLSearchParams()
               params.set('sessionId', sid)
@@ -239,47 +321,166 @@
               if (keepVal !== undefined) params.set('keepRecentTurns', String(keepVal))
               if (startVal !== undefined) params.set('seqStart', String(startVal))
               if (endVal !== undefined) params.set('seqEnd', String(endVal))
-              const res = await http('GET', '/session/inspect?' + params.toString())
+              const tailParams = new URLSearchParams()
+              tailParams.set('sessionId', sid)
+              tailParams.set('turns', String(optInt(tailTurnsLimit) || 20))
+              if (keepVal !== undefined) tailParams.set('keepRecentTurns', String(keepVal))
+              const [res, tailRes] = await Promise.all([
+                http('GET', '/session/inspect?' + params.toString()),
+                http('GET', '/session/tail?' + tailParams.toString()),
+              ])
               if (!alive.current) return
               applyInspection(res)
+              setTailData(tailRes)
             } catch (e) {
               if (alive.current) setErr(String(e?.message || e || '会话检视失败'))
             } finally {
               if (alive.current) setBusy('')
             }
           },
-          [applyInspection, wbKeepTurns, wbSeqStart, wbSeqEnd]
+          [applyInspection, wbKeepTurns, wbSeqStart, wbSeqEnd, tailTurnsLimit]
         )
 
         const refresh = useCallback(async () => {
           setBusy('load')
           setErr('')
           try {
-            const next = await http('GET', '/status')
+            const [next, upd] = await Promise.all([
+              http('GET', '/status'),
+              http('GET', '/update/status').catch(() => null),
+            ])
             if (!alive.current) return
             setData(next)
+            if (upd) setUpdateData(upd)
             syncDraft(next)
             const list = Array.isArray(next?.sessions) ? next.sessions : []
             if (!selectedSid && list.length > 0) {
               const firstSid = list[0].sessionId
               setSelectedSid(firstSid)
               setWbKeepTurns(String(next?.config?.keepRecentTurns ?? 8))
-              const ins = await http(
-                'GET',
-                '/session/inspect?sessionId=' + encodeURIComponent(firstSid)
-              )
-              if (alive.current) applyInspection(ins)
+              const [ins, tailRes] = await Promise.all([
+                http('GET', '/session/inspect?sessionId=' + encodeURIComponent(firstSid)),
+                http(
+                  'GET',
+                  '/session/tail?sessionId=' +
+                    encodeURIComponent(firstSid) +
+                    '&turns=' +
+                    encodeURIComponent(tailTurnsLimit || '20')
+                ),
+              ])
+              if (alive.current) {
+                applyInspection(ins)
+                setTailData(tailRes)
+              }
             }
           } catch (e) {
             if (alive.current) setErr(String(e?.message || e || '加载失败'))
           } finally {
             if (alive.current) setBusy('')
           }
-        }, [applyInspection, selectedSid, syncDraft])
+        }, [applyInspection, selectedSid, syncDraft, tailTurnsLimit])
 
         useEffect(() => {
           refresh()
         }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+        useEffect(() => {
+          const phase = updateData?.phase
+          if (phase !== 'downloading' && phase !== 'installing') return undefined
+          const timer = setInterval(async () => {
+            try {
+              const st = await http('GET', '/update/status')
+              if (!alive.current) return
+              setUpdateData(st)
+              if (st?.phase === 'prepared' && st?.note) setUpdateNote(st.note)
+              if (st?.phase === 'installed_restart_required' && st?.note) setUpdateNote(st.note)
+              if (st?.phase === 'failed' && st?.error) setUpdateErr(st.error)
+            } catch {
+              // 宿主重启期间短暂断连属正常现象
+            }
+          }, 1000)
+          return () => clearInterval(timer)
+        }, [updateData?.phase])
+
+        const handleCheckUpdate = async () => {
+          setShowUpdateCard(true)
+          setUpdateBusy('check')
+          setUpdateErr('')
+          setUpdateNote('')
+          setConfirmInstallUpdate(false)
+          try {
+            const res = await http('POST', '/update/check', {})
+            if (!alive.current) return
+            setUpdateData(res)
+            const ck = res?.checkResult || res?.lastCheck
+            if (ck && ck.ok === false) {
+              setUpdateErr(ck.error || '检查更新失败，可直接点击下方手动下载链接')
+            } else if (ck?.hasUpdate) {
+              setUpdateNote(
+                '发现新版本 v' + ck.latestVersion + '（来源：' + (ck.source || '官方 Release') + '）'
+              )
+            } else if (ck?.latestVersion) {
+              setUpdateNote('当前已是最新版本（v' + (res.currentVersion || ck.latestVersion) + '）')
+            }
+          } catch (e) {
+            if (alive.current) setUpdateErr(String(e?.message || e || '检查更新失败'))
+          } finally {
+            if (alive.current) setUpdateBusy('')
+          }
+        }
+
+        const handleDownloadUpdate = async () => {
+          const ver = updateData?.lastCheck?.latestVersion || ''
+          if (!ver) return
+          setUpdateBusy('download')
+          setUpdateErr('')
+          setUpdateNote('')
+          setConfirmInstallUpdate(false)
+          try {
+            const res = await http('POST', '/update/download', { version: ver })
+            if (!alive.current) return
+            setUpdateData(res)
+            setUpdateNote('已开始从官方源下载并校验 v' + ver + '…')
+          } catch (e) {
+            if (alive.current) setUpdateErr(String(e?.message || e || '开始下载失败'))
+          } finally {
+            if (alive.current) setUpdateBusy('')
+          }
+        }
+
+        const handleInstallUpdate = async () => {
+          const ver = updateData?.targetVersion || updateData?.lastCheck?.latestVersion || ''
+          if (!ver) return
+          setUpdateBusy('install')
+          setUpdateErr('')
+          setUpdateNote('')
+          try {
+            const res = await http('POST', '/update/install', { version: ver, confirm: true })
+            if (!alive.current) return
+            setUpdateData(res)
+            setConfirmInstallUpdate(false)
+            setUpdateNote(res?.install?.note || res?.note || '升级安装已启动')
+          } catch (e) {
+            if (alive.current) setUpdateErr(String(e?.message || e || '升级安装失败'))
+          } finally {
+            if (alive.current) setUpdateBusy('')
+          }
+        }
+
+        const handleCopyInstallCmd = async () => {
+          const cmd = updateData?.manualLinks?.manualInstallCmd || ''
+          if (!cmd) return
+          try {
+            if (globalThis.navigator?.clipboard?.writeText) {
+              await globalThis.navigator.clipboard.writeText(cmd)
+              setUpdateNote('已复制手动安装命令：' + cmd)
+              return
+            }
+          } catch {
+            // 降级提示
+          }
+          setUpdateNote('请手动复制执行：' + cmd)
+        }
 
         const runAction = async (label, path, body, okMsg) => {
           setBusy(label)
@@ -298,12 +499,19 @@
           }
         }
 
-        const selectAndInspect = async (sid) => {
+        const selectAndInspect = async (sid, targetTab) => {
+          if (targetTab === 'tail' || targetTab === 'compact') {
+            setWbTab(targetTab)
+          }
           setSelectedSid(sid)
           setCompactReceipt(null)
           setPreviewData(null)
           setRecallData(null)
           setConfirmCompact(false)
+          setTailCheckedSeqs({})
+          setPrunePreviewData(null)
+          setConfirmPrune(false)
+          setPruneReceipt(null)
           if (sid) {
             await inspectSession(sid)
             try {
@@ -313,6 +521,7 @@
             }
           } else {
             setInspectData(null)
+            setTailData(null)
           }
         }
 
@@ -366,6 +575,141 @@
           () => selectedRuns.reduce((sum, r) => sum + Number(r.rawChars || 0), 0),
           [selectedRuns]
         )
+
+        const tailTurns = Array.isArray(tailData?.turns) ? tailData.turns : []
+        const tailNodeBySeq = useMemo(() => {
+          const map = {}
+          for (const t of tailTurns) {
+            for (const n of t.nodes || []) {
+              map[n.seq] = n
+            }
+          }
+          return map
+        }, [tailTurns])
+
+        const displayedTailTurns = useMemo(
+          () => (tailNewestFirst ? [...tailTurns].reverse() : tailTurns),
+          [tailTurns, tailNewestFirst]
+        )
+
+        const selectedTailSeqs = useMemo(() => {
+          const out = []
+          for (const [k, v] of Object.entries(tailCheckedSeqs)) {
+            if (!v) continue
+            const seq = Number(k)
+            const node = tailNodeBySeq[seq]
+            if (node && node.deletable) out.push(seq)
+          }
+          return out.sort((a, b) => a - b)
+        }, [tailCheckedSeqs, tailNodeBySeq])
+
+        const selectedTailStats = useMemo(() => {
+          let textChars = 0
+          let reasoningChars = 0
+          for (const seq of selectedTailSeqs) {
+            const node = tailNodeBySeq[seq]
+            if (!node) continue
+            textChars += Number(node.textChars || 0)
+            reasoningChars += Number(node.reasoningChars || 0)
+          }
+          return { count: selectedTailSeqs.length, textChars, reasoningChars }
+        }, [selectedTailSeqs, tailNodeBySeq])
+
+        const toggleTailSeqs = (seqs, forceVal) => {
+          const expanded = new Set()
+          for (const s of seqs) {
+            const node = tailNodeBySeq[s]
+            if (!node || !node.deletable) continue
+            expanded.add(s)
+            for (const ps of node.pairSeqs || []) {
+              const pn = tailNodeBySeq[ps]
+              if (pn && pn.deletable) expanded.add(ps)
+            }
+          }
+          if (expanded.size === 0) return
+          setTailCheckedSeqs((prev) => {
+            const next = { ...prev }
+            const targetState =
+              forceVal !== undefined ? forceVal : ![...expanded].every((s) => Boolean(prev[s]))
+            for (const s of expanded) {
+              next[s] = targetState
+            }
+            return next
+          })
+          setPrunePreviewData(null)
+          setConfirmPrune(false)
+        }
+
+        const buildPrunePayload = (extra = {}) => {
+          const useLlm =
+            pruneCompactLlm === 'llm' ? true : pruneCompactLlm === 'local' ? false : undefined
+          return {
+            sessionId: selectedSid,
+            seqs: selectedTailSeqs,
+            mode: pruneMode,
+            turns: optInt(tailTurnsLimit) || 20,
+            ...(pruneMode === 'compact' && useLlm !== undefined ? { useLlm } : {}),
+            ...extra,
+          }
+        }
+
+        const handlePrunePreview = async (openConfirmAfter = false) => {
+          if (!selectedSid || selectedTailSeqs.length === 0) return null
+          setBusy('prune-preview')
+          setErr('')
+          setNote('')
+          setPruneReceipt(null)
+          try {
+            const res = await http('POST', '/session/prune', buildPrunePayload({ dryRun: true }))
+            if (!alive.current) return null
+            setPrunePreviewData(res)
+            if (openConfirmAfter) setConfirmPrune(true)
+            return res
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '排毒预览失败'))
+            return null
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }
+
+        const handlePruneExecute = async () => {
+          if (!selectedSid || selectedTailSeqs.length === 0) return
+          setBusy('prune')
+          setErr('')
+          setNote('')
+          try {
+            const res = await http(
+              'POST',
+              '/session/prune',
+              buildPrunePayload({ dryRun: false, confirm: true })
+            )
+            if (!alive.current) return
+            setConfirmPrune(false)
+            setPrunePreviewData(null)
+            setTailCheckedSeqs({})
+            setPruneReceipt(res.result)
+            if (res.tail) setTailData(res.tail)
+            if (res.inspection) applyInspection(res.inspection)
+            if (res.status) {
+              setData(res.status)
+              syncDraft(res.status)
+            }
+            if (res.result?.executed) {
+              setNote(
+                (res.result.mode === 'compact' ? '已强压选中尾巴并写入 ' : '已彻底移除 ') +
+                  (res.result.prunedNodes || 0) +
+                  ' 个节点（仅作用模型上下文，聊天记录原件已完整保留）'
+              )
+            } else {
+              setNote('本次未写入：' + (res.result?.reason || '表面状态已变化'))
+            }
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '执行尾巴排毒失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }
 
         const buildWorkbenchPayload = (extra = {}) => {
           const useLlm =
@@ -485,28 +829,366 @@
         const isAutoOn = cfg.autoCompact !== false
         const isMasterOn = cfg.enabled !== false
 
+        const updLinks = updateData?.manualLinks || {
+          giteeReleasesUrl: 'https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases',
+          githubReleasesUrl: 'https://github.com/guo932286-eng/dsh-compact-plugins/releases',
+          giteeTagUrl: 'https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases',
+          githubTagUrl: 'https://github.com/guo932286-eng/dsh-compact-plugins/releases',
+          giteeDownloadUrl: '',
+          githubDownloadUrl: '',
+          manualInstallCmd: 'dsh plugin --profile web add ./dsh-companion-compact-<版本>.tgz',
+        }
+        const updCheck = updateData?.lastCheck || null
+        const updPhase = updateData?.phase || 'idle'
+        const updHasNew = Boolean(updCheck?.ok && updCheck?.hasUpdate)
+        const updVisible = showUpdateCard
+
         return h('div', { className: 'dcc' }, [
           h('div', { className: 'dcc-head', key: 'head' }, [
             h('div', { key: 't' }, [
-              h('div', { className: 'dcc-title', key: 'h' }, '通用陪伴记忆压缩 · 完整工作台'),
+              h('div', { className: 'dcc-row', key: 'ht' }, [
+                h('div', { className: 'dcc-title', key: 'h' }, '通用陪伴记忆压缩 · 完整工作台'),
+                updateData?.currentVersion
+                  ? h(
+                      'span',
+                      {
+                        className: 'dcc-pill ' + (updHasNew ? 'warn' : ''),
+                        key: 'ver',
+                      },
+                      updHasNew
+                        ? 'v' + updateData.currentVersion + ' → 新版 v' + updCheck.latestVersion
+                        : 'v' + updateData.currentVersion
+                    )
+                  : null,
+              ]),
               h(
                 'p',
                 { className: 'dcc-sub', key: 's' },
                 '非破坏性原位折叠早期过程，优先保留用户原话；可随时切换「仅手动模式」，并在网页端检视选区、预览草稿与执行压缩。'
               ),
             ]),
-            h(
-              'button',
-              {
-                key: 'ref',
-                type: 'button',
-                className: 'dcc-btn',
-                disabled: Boolean(busy),
-                onClick: refresh,
-              },
-              busy === 'load' ? '刷新中…' : '刷新全局状态'
-            ),
+            h('div', { className: 'dcc-row', key: 'head-acts' }, [
+              h(
+                'button',
+                {
+                  key: 'upd-chk',
+                  type: 'button',
+                  className: 'dcc-btn sm ' + (updHasNew ? 'primary' : ''),
+                  disabled: Boolean(updateBusy),
+                  onClick: handleCheckUpdate,
+                },
+                updateBusy === 'check' ? '检查中…' : '检查更新'
+              ),
+              h(
+                'a',
+                {
+                  key: 'upd-man',
+                  className: 'dcc-btn sm dcc-link-btn',
+                  href: updLinks.giteeTagUrl || updLinks.giteeReleasesUrl,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  title: '打开 Gitee 国内免梯子发行版页面手动下载',
+                },
+                '手动下载 ↗'
+              ),
+              h(
+                'button',
+                {
+                  key: 'upd-tog',
+                  type: 'button',
+                  className: 'dcc-btn sm',
+                  onClick: () => setShowUpdateCard((v) => !v),
+                },
+                updVisible ? '收起升级' : '版本/升级'
+              ),
+              h(
+                'button',
+                {
+                  key: 'ref',
+                  type: 'button',
+                  className: 'dcc-btn sm',
+                  disabled: Boolean(busy),
+                  onClick: refresh,
+                },
+                busy === 'load' ? '刷新中…' : '刷新全局状态'
+              ),
+            ]),
           ]),
+
+          updVisible
+            ? h('div', { className: 'dcc-card', key: 'update-card' }, [
+                h('div', { className: 'dcc-between', key: 'uh' }, [
+                  h('h3', { key: 't' }, '插件版本、在线升级与手动跳转下载'),
+                  h('div', { className: 'dcc-row', key: 'pills' }, [
+                    h(
+                      'span',
+                      { className: 'dcc-pill', key: 'cur' },
+                      '当前版本：v' + (updateData?.currentVersion || '未知')
+                    ),
+                    updCheck?.ok && updCheck?.latestVersion
+                      ? h(
+                          'span',
+                          {
+                            className: 'dcc-pill ' + (updHasNew ? 'warn' : 'good'),
+                            key: 'lat',
+                          },
+                          updHasNew
+                            ? '最新：v' + updCheck.latestVersion + '（可升级）'
+                            : '已是最新（v' + updCheck.latestVersion + '）'
+                        )
+                      : null,
+                    updateData?.installMode
+                      ? h(
+                          'span',
+                          { className: 'dcc-pill', key: 'mode' },
+                          updateData.installMode === 'windows-auto-restart'
+                            ? 'Windows 一键重启升级'
+                            : updateData.installMode === 'posix-inplace'
+                              ? '在线安装（装完需重启）'
+                              : '仅手动安装模式'
+                        )
+                      : null,
+                  ]),
+                ]),
+
+                updateData?.installReason
+                  ? h('p', { className: 'dcc-sub', key: 'reason' }, updateData.installReason)
+                  : null,
+
+                h('div', { className: 'dcc-row', key: 'acts' }, [
+                  h(
+                    'button',
+                    {
+                      key: 'chk2',
+                      type: 'button',
+                      className: 'dcc-btn sm',
+                      disabled: Boolean(updateBusy) || updPhase === 'downloading' || updPhase === 'installing',
+                      onClick: handleCheckUpdate,
+                    },
+                    updateBusy === 'check' ? '检查中…' : '检查最新版本'
+                  ),
+                  updCheck?.ok && updCheck?.latestVersion
+                    ? h(
+                        'button',
+                        {
+                          key: 'dl',
+                          type: 'button',
+                          className: 'dcc-btn sm ' + (updHasNew && updPhase !== 'prepared' ? 'primary' : ''),
+                          disabled:
+                            Boolean(updateBusy) ||
+                            updPhase === 'downloading' ||
+                            updPhase === 'installing',
+                          onClick: handleDownloadUpdate,
+                        },
+                        updPhase === 'downloading'
+                          ? '下载校验中…' +
+                              (updateData?.total > 0
+                                ? ' (' + Math.min(100, Math.round((updateData.bytes * 100) / updateData.total)) + '%)'
+                                : updateData?.bytes > 0
+                                  ? ' (' + Math.round(updateData.bytes / 1024) + ' KB)'
+                                  : '')
+                          : updPhase === 'prepared' && updateData?.targetVersion === updCheck.latestVersion
+                            ? '重新下载 v' + updCheck.latestVersion
+                            : '下载并校验 v' + updCheck.latestVersion
+                      )
+                    : null,
+                  updPhase === 'prepared' && updateData?.canInstall
+                    ? h(
+                        'button',
+                        {
+                          key: 'inst',
+                          type: 'button',
+                          className: 'dcc-btn sm primary',
+                          disabled: Boolean(updateBusy),
+                          onClick: () => setConfirmInstallUpdate(true),
+                        },
+                        '一键安装升级 v' + updateData.targetVersion
+                      )
+                    : null,
+                ]),
+
+                confirmInstallUpdate && updPhase === 'prepared'
+                  ? h('div', { className: 'dcc-confirm', key: 'inst-cf' }, [
+                      h(
+                        'div',
+                        { key: 'txt', style: { fontSize: '12.5px' } },
+                        updateData?.installMode === 'windows-auto-restart'
+                          ? '确认升级到 v' +
+                              updateData.targetVersion +
+                              '？将自动关闭当前 DSH、安装已通过校验的新包并在完成后重新启动（若失败会自动回滚旧版）。'
+                          : '确认升级到 v' +
+                              updateData.targetVersion +
+                              '？将更新当前 profile 中的已校验插件包（失败自动回滚），完成后请重启 DSH 生效。'
+                      ),
+                      h('div', { className: 'dcc-row', key: 'btns' }, [
+                        h(
+                          'button',
+                          {
+                            key: 'ok',
+                            type: 'button',
+                            className: 'dcc-btn sm primary',
+                            disabled: Boolean(updateBusy),
+                            onClick: handleInstallUpdate,
+                          },
+                          updateBusy === 'install' ? '正在启动安装…' : '确认立即升级'
+                        ),
+                        h(
+                          'button',
+                          {
+                            key: 'cancel',
+                            type: 'button',
+                            className: 'dcc-btn sm',
+                            disabled: Boolean(updateBusy),
+                            onClick: () => setConfirmInstallUpdate(false),
+                          },
+                          '取消'
+                        ),
+                      ]),
+                    ])
+                  : null,
+
+                updPhase === 'prepared'
+                  ? h(
+                      'div',
+                      { className: 'dcc-banner good', key: 'prep' },
+                      '✅ v' +
+                        updateData.targetVersion +
+                        ' 已下载并校验通过（来源：' +
+                        (updateData.source || '官方源') +
+                        (updateData.sha256Verified ? ' · SHA256 + 解包双校验通过' : ' · 解包结构校验通过') +
+                        '）。' +
+                        (updateData.canInstall
+                          ? ' 点击上方「一键安装升级」即可完成更新。'
+                          : ' 当前环境不支持原地自动替换，已存至 ' + (updateData.file || 'updates 目录') + '，可手动执行安装命令。')
+                    )
+                  : null,
+
+                updPhase === 'installing' || updPhase === 'installed_restart_required'
+                  ? h(
+                      'div',
+                      {
+                        className:
+                          'dcc-banner ' + (updPhase === 'installed_restart_required' ? 'good' : 'warn'),
+                        key: 'inst-st',
+                      },
+                      updateData?.note || '正在执行升级安装…'
+                    )
+                  : null,
+
+                updateNote ? h('p', { className: 'dcc-note ok', key: 'unote' }, updateNote) : null,
+                updateErr || (updPhase === 'failed' && updateData?.error)
+                  ? h(
+                      'p',
+                      { className: 'dcc-note bad', key: 'uerr' },
+                      updateErr || updateData?.error
+                    )
+                  : null,
+
+                // 手动跳转下载区（始终显示）
+                h('div', { className: 'dcc-banner', key: 'manual-box' }, [
+                  h(
+                    'div',
+                    { className: 'dcc-sub', key: 'ml', style: { marginBottom: '6px' } },
+                    '手动跳转下载（若网络受限、处于开发版或想手动留存 .tgz 包，可直接跳转下载后运行安装命令）：'
+                  ),
+                  h('div', { className: 'dcc-row', key: 'mlinks' }, [
+                    h(
+                      'a',
+                      {
+                        key: 'gitee-page',
+                        className: 'dcc-btn sm dcc-link-btn',
+                        href: updLinks.giteeTagUrl || updLinks.giteeReleasesUrl,
+                        target: '_blank',
+                        rel: 'noopener noreferrer',
+                      },
+                      'Gitee 发行版（国内免梯子）↗'
+                    ),
+                    h(
+                      'a',
+                      {
+                        key: 'github-page',
+                        className: 'dcc-btn sm dcc-link-btn',
+                        href: updLinks.githubTagUrl || updLinks.githubReleasesUrl,
+                        target: '_blank',
+                        rel: 'noopener noreferrer',
+                      },
+                      'GitHub Releases ↗'
+                    ),
+                    updLinks.giteeDownloadUrl
+                      ? h(
+                          'a',
+                          {
+                            key: 'gitee-tgz',
+                            className: 'dcc-btn sm on dcc-link-btn',
+                            href: updLinks.giteeDownloadUrl,
+                            target: '_blank',
+                            rel: 'noopener noreferrer',
+                          },
+                          '直链下载 .tgz（Gitee）↗'
+                        )
+                      : null,
+                    updLinks.githubDownloadUrl
+                      ? h(
+                          'a',
+                          {
+                            key: 'github-tgz',
+                            className: 'dcc-btn sm dcc-link-btn',
+                            href: updLinks.githubDownloadUrl,
+                            target: '_blank',
+                            rel: 'noopener noreferrer',
+                          },
+                          '直链下载 .tgz（GitHub）↗'
+                        )
+                      : null,
+                    updLinks.manualInstallCmd
+                      ? h(
+                          'button',
+                          {
+                            key: 'copy-cmd',
+                            type: 'button',
+                            className: 'dcc-btn sm',
+                            onClick: handleCopyInstallCmd,
+                          },
+                          '复制安装命令'
+                        )
+                      : null,
+                  ]),
+                  updLinks.manualInstallCmd
+                    ? h(
+                        'div',
+                        {
+                          key: 'mcmd',
+                          className: 'dcc-item-meta',
+                          style: { marginTop: '6px', fontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace' },
+                        },
+                        '手动安装命令：' + updLinks.manualInstallCmd
+                      )
+                    : null,
+                ]),
+
+                updCheck?.releaseNotes
+                  ? h('details', { key: 'rnotes' }, [
+                      h(
+                        'summary',
+                        { style: { cursor: 'pointer', fontSize: '12px', color: 'var(--dcc-muted)' } },
+                        '查看最新发行版更新说明（' + (updCheck.releaseTag || 'v' + updCheck.latestVersion) + '）'
+                      ),
+                      h('pre', { className: 'dcc-pre', style: { marginTop: '6px' } }, updCheck.releaseNotes),
+                    ])
+                  : null,
+
+                updateData?.lastLog
+                  ? h('details', { key: 'ulog' }, [
+                      h(
+                        'summary',
+                        { style: { cursor: 'pointer', fontSize: '12px', color: 'var(--dcc-muted)' } },
+                        '查看最近一次升级脚本日志'
+                      ),
+                      h('pre', { className: 'dcc-pre', style: { marginTop: '6px' } }, updateData.lastLog),
+                    ])
+                  : null,
+              ])
+            : null,
 
           // 1. 总开关、自动触发开关与匹配策略
           h('div', { className: 'dcc-card', key: 'strategy' }, [
@@ -742,11 +1424,26 @@
                             {
                               key: 'ins',
                               type: 'button',
-                              className: 'dcc-btn sm ' + (selectedSid === s.sessionId ? 'on' : ''),
+                              className:
+                                'dcc-btn sm ' +
+                                (selectedSid === s.sessionId && wbTab === 'compact' ? 'on' : ''),
                               disabled: Boolean(busy),
-                              onClick: () => selectAndInspect(s.sessionId),
+                              onClick: () => selectAndInspect(s.sessionId, 'compact'),
                             },
                             '检视 / 选区压缩'
+                          ),
+                          h(
+                            'button',
+                            {
+                              key: 'tail',
+                              type: 'button',
+                              className:
+                                'dcc-btn sm ' +
+                                (selectedSid === s.sessionId && wbTab === 'tail' ? 'on' : 'warn'),
+                              disabled: Boolean(busy),
+                              onClick: () => selectAndInspect(s.sessionId, 'tail'),
+                            },
+                            '尾巴排毒'
                           ),
                           !s.isExplicitlyBound
                             ? h(
@@ -924,7 +1621,617 @@
                       ? h('div', { className: 'dcc-banner warn', key: 'w-world' }, '检测到 dsh-world 世界线活动（其自带免工具压缩引擎），不建议在同一会话重复混用两套压缩。')
                       : null,
 
-                    h('div', { className: 'dcc-grid', key: 'wb-ctrl' }, [
+                    h('div', { className: 'dcc-tabs', key: 'wb-tabs' }, [
+                      h(
+                        'button',
+                        {
+                          key: 'tab-compact',
+                          type: 'button',
+                          className: 'dcc-tab ' + (wbTab === 'compact' ? 'on' : ''),
+                          onClick: () => setWbTab('compact'),
+                        },
+                        '早期选区压缩'
+                      ),
+                      h(
+                        'button',
+                        {
+                          key: 'tab-tail',
+                          type: 'button',
+                          className: 'dcc-tab ' + (wbTab === 'tail' ? 'on' : ''),
+                          onClick: () => setWbTab('tail'),
+                        },
+                        [
+                          h('span', { key: 'lb' }, '🛡️ 尾巴筛查 / 防循环排毒'),
+                          tailData?.metrics?.anomalyCount > 0
+                            ? h(
+                                'span',
+                                {
+                                  key: 'bdg',
+                                  className: 'dcc-pill bad',
+                                  style: { padding: '1px 7px', fontSize: '11px' },
+                                },
+                                '异常 ×' + tailData.metrics.anomalyCount
+                              )
+                            : null,
+                        ]
+                      ),
+                    ]),
+
+                    ...(wbTab === 'tail'
+                      ? [
+                          h('div', { key: 'tail-box', style: { display: 'flex', flexDirection: 'column', gap: '10px' } }, [
+                            !tailData
+                              ? h('p', { className: 'dcc-sub', key: 'tl-load' }, '正在扫描活跃尾巴与风险信号…')
+                              : [
+                                  h('div', { className: 'dcc-stats', key: 'tl-stats' }, [
+                                    h('div', { className: 'dcc-stat', key: 'st-t' }, [
+                                      h('div', { className: 'dcc-stat-k', key: 'k' }, '展示轮数 / 总轮数'),
+                                      h(
+                                        'div',
+                                        { className: 'dcc-stat-v', key: 'v' },
+                                        (tailData.metrics?.shownTurns ?? 0) +
+                                          ' / ' +
+                                          (tailData.metrics?.totalTurns ?? 0) +
+                                          ' 轮'
+                                      ),
+                                    ]),
+                                    h('div', { className: 'dcc-stat', key: 'st-c' }, [
+                                      h('div', { className: 'dcc-stat-k', key: 'k' }, '活跃正文 / 思考链'),
+                                      h(
+                                        'div',
+                                        { className: 'dcc-stat-v', key: 'v' },
+                                        (tailData.metrics?.activeChars ?? 0).toLocaleString() +
+                                          ' / ' +
+                                          (tailData.metrics?.activeReasoningChars ?? 0).toLocaleString() +
+                                          ' 字'
+                                      ),
+                                    ]),
+                                    h('div', { className: 'dcc-stat', key: 'st-a' }, [
+                                      h('div', { className: 'dcc-stat-k', key: 'k' }, '空正文 / 疑似复读'),
+                                      h(
+                                        'div',
+                                        { className: 'dcc-stat-v', key: 'v' },
+                                        (tailData.metrics?.anomalyCount ?? 0) + ' 处'
+                                      ),
+                                    ]),
+                                    h('div', { className: 'dcc-stat', key: 'st-h' }, [
+                                      h('div', { className: 'dcc-stat-k', key: 'k' }, '工具报错 / 大载荷'),
+                                      h(
+                                        'div',
+                                        { className: 'dcc-stat-v', key: 'v' },
+                                        (tailData.metrics?.toolErrorCount ?? 0) +
+                                          ' 错 / ' +
+                                          (tailData.metrics?.largeToolCount ?? 0) +
+                                          ' 大'
+                                      ),
+                                    ]),
+                                  ]),
+
+                                  tailData.metrics?.hasOpenTurn
+                                    ? h(
+                                        'div',
+                                        { className: 'dcc-banner warn', key: 'tl-open' },
+                                        '当前会话有一轮对话正在生成中，该活跃轮次已自动锁定保护；建议等生成结束或先停止生成后再执行清理。'
+                                      )
+                                    : null,
+
+                                  h('div', { className: 'dcc-between', key: 'tl-ctrl' }, [
+                                    h('div', { className: 'dcc-row', key: 'l' }, [
+                                      h('span', { className: 'dcc-sub', key: 'lb' }, '拉取范围：'),
+                                      h(
+                                        'select',
+                                        {
+                                          key: 'sel',
+                                          className: 'dcc-select',
+                                          style: { width: 'auto', minWidth: '140px' },
+                                          value: tailTurnsLimit,
+                                          disabled: Boolean(busy),
+                                          onChange: (e) => {
+                                            const v = e.target.value
+                                            setTailTurnsLimit(v)
+                                            loadTailSession(selectedSid, Number(v) || 20)
+                                          },
+                                        },
+                                        [
+                                          h('option', { value: '12', key: '12' }, '最近 12 轮'),
+                                          h('option', { value: '20', key: '20' }, '最近 20 轮'),
+                                          h('option', { value: '50', key: '50' }, '最近 50 轮'),
+                                          h('option', { value: '200', key: '200' }, '全部活跃轮次 (≤200)'),
+                                        ]
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'ord',
+                                          type: 'button',
+                                          className: 'dcc-btn sm',
+                                          onClick: () => setTailNewestFirst((v) => !v),
+                                        },
+                                        tailNewestFirst ? '排序：最新轮次在上 ⇅' : '排序：按时间正序 ⇅'
+                                      ),
+                                    ]),
+                                    h(
+                                      'button',
+                                      {
+                                        key: 'ref',
+                                        type: 'button',
+                                        className: 'dcc-btn sm',
+                                        disabled: Boolean(busy),
+                                        onClick: () => loadTailSession(selectedSid),
+                                      },
+                                      busy === 'tail' ? '筛查中…' : '刷新尾巴筛查'
+                                    ),
+                                  ]),
+
+                                  h('div', { className: 'dcc-field', key: 'tl-modes' }, [
+                                    h('label', null, '处理模式（两种均仅修改模型上下文，人类聊天记录原件一字不删）'),
+                                    h('div', { className: 'dcc-mode-grid' }, [
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'm-drop',
+                                          type: 'button',
+                                          className: 'dcc-mode-box ' + (pruneMode === 'drop' ? 'on' : ''),
+                                          onClick: () => {
+                                            setPruneMode('drop')
+                                            setPrunePreviewData(null)
+                                            setConfirmPrune(false)
+                                          },
+                                        },
+                                        [
+                                          h(
+                                            'strong',
+                                            { style: { fontSize: '13px' }, key: 't' },
+                                            '🗑️ 模式一：彻底移除（0 Token 蒸发 · 推荐清循环）'
+                                          ),
+                                          h(
+                                            'span',
+                                            { className: 'dcc-sub', key: 'd' },
+                                            '写入空替换节点，模型视野彻底抹除不留痕；工具调用与返回自动成对连选。'
+                                          ),
+                                        ]
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'm-compact',
+                                          type: 'button',
+                                          className: 'dcc-mode-box ' + (pruneMode === 'compact' ? 'on' : ''),
+                                          onClick: () => {
+                                            setPruneMode('compact')
+                                            setPrunePreviewData(null)
+                                            setConfirmPrune(false)
+                                          },
+                                        },
+                                        [
+                                          h(
+                                            'strong',
+                                            { style: { fontSize: '13px' }, key: 't' },
+                                            '📦 模式二：强压选中尾巴（绕过保护线压成备忘）'
+                                          ),
+                                          h(
+                                            'span',
+                                            { className: 'dcc-sub', key: 'd' },
+                                            '绕过 keepRecentTurns 保护线，剥离思考链与大段工具输出，强压为简短备忘。'
+                                          ),
+                                        ]
+                                      ),
+                                    ]),
+                                  ]),
+
+                                  pruneMode === 'compact'
+                                    ? h('div', { className: 'dcc-row', key: 'tl-llm' }, [
+                                        h('span', { className: 'dcc-sub', key: 'lb' }, '强压摘要方式：'),
+                                        h(
+                                          'select',
+                                          {
+                                            key: 'sel',
+                                            className: 'dcc-select',
+                                            style: { width: 'auto', minWidth: '185px' },
+                                            value: pruneCompactLlm,
+                                            onChange: (e) => {
+                                              setPruneCompactLlm(e.target.value)
+                                              setPrunePreviewData(null)
+                                              setConfirmPrune(false)
+                                            },
+                                          },
+                                          [
+                                            h('option', { value: 'follow', key: 'follow' }, '跟随全局设置'),
+                                            h('option', { value: 'llm', key: 'llm' }, '模型生成摘要 (LLM)'),
+                                            h('option', { value: 'local', key: 'local' }, '仅本地规则（零额度）'),
+                                          ]
+                                        ),
+                                      ])
+                                    : null,
+
+                                  h('div', { className: 'dcc-between', key: 'tl-selbar' }, [
+                                    h('div', { className: 'dcc-row', key: 'btns' }, [
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'anom',
+                                          type: 'button',
+                                          className: 'dcc-btn sm danger',
+                                          disabled: !(tailData.anomalySeqs?.length > 0),
+                                          onClick: () => toggleTailSeqs(tailData.anomalySeqs || [], true),
+                                        },
+                                        '🔴 一键勾选异常项 (' + (tailData.anomalySeqs?.length || 0) + ')'
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'heavy',
+                                          type: 'button',
+                                          className: 'dcc-btn sm warn',
+                                          disabled: !(tailData.heavyToolSeqs?.length > 0),
+                                          onClick: () => toggleTailSeqs(tailData.heavyToolSeqs || [], true),
+                                        },
+                                        '🟡 勾选报错/大载荷工具 (' + (tailData.heavyToolSeqs?.length || 0) + ')'
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'all',
+                                          type: 'button',
+                                          className: 'dcc-btn sm',
+                                          disabled: tailTurns.length === 0,
+                                          onClick: () => {
+                                            const allSeqs = []
+                                            for (const t of tailTurns) {
+                                              for (const s of t.deletableSeqs || []) allSeqs.push(s)
+                                            }
+                                            toggleTailSeqs(allSeqs, true)
+                                          },
+                                        },
+                                        '全选可删项'
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'clr',
+                                          type: 'button',
+                                          className: 'dcc-btn sm',
+                                          disabled: selectedTailStats.count === 0,
+                                          onClick: () => {
+                                            setTailCheckedSeqs({})
+                                            setPrunePreviewData(null)
+                                            setConfirmPrune(false)
+                                          },
+                                        },
+                                        '清空勾选'
+                                      ),
+                                    ]),
+                                    h(
+                                      'span',
+                                      { className: 'dcc-sub', key: 'cnt' },
+                                      '已选 ' +
+                                        selectedTailStats.count +
+                                        ' 个节点 · 预计释放正文 ' +
+                                        selectedTailStats.textChars.toLocaleString() +
+                                        ' 字 / 思考链 ' +
+                                        selectedTailStats.reasoningChars.toLocaleString() +
+                                        ' 字'
+                                    ),
+                                  ]),
+
+                                  displayedTailTurns.length === 0
+                                    ? h('p', { className: 'dcc-sub', key: 'tl-empty' }, '暂无可展示的活跃尾巴节点。')
+                                    : h(
+                                        'div',
+                                        { className: 'dcc-turn-list', key: 'tl-turns' },
+                                        displayedTailTurns.map((turn) => {
+                                          const deletable = turn.deletableSeqs || []
+                                          const turnAllChecked =
+                                            deletable.length > 0 &&
+                                            deletable.every((s) => Boolean(tailCheckedSeqs[s]))
+                                          return h('div', { className: 'dcc-turn', key: 'turn-' + turn.turnIndex }, [
+                                            h('div', { className: 'dcc-turn-head', key: 'hd' }, [
+                                              h('label', { className: 'dcc-row', style: { cursor: deletable.length > 0 ? 'pointer' : 'default' }, key: 'lb' }, [
+                                                h('input', {
+                                                  key: 'cb',
+                                                  type: 'checkbox',
+                                                  disabled: deletable.length === 0,
+                                                  checked: turnAllChecked,
+                                                  onChange: () => toggleTailSeqs(deletable, !turnAllChecked),
+                                                }),
+                                                h(
+                                                  'strong',
+                                                  { style: { fontSize: '13px' }, key: 'tt' },
+                                                  (turn.turnIndex === 0
+                                                    ? '前置系统/初始化'
+                                                    : '第 ' + turn.turnIndex + ' 轮') +
+                                                    ' · seq ' +
+                                                    turn.startSeq +
+                                                    '-' +
+                                                    turn.endSeq
+                                                ),
+                                                turn.inProtectedTail
+                                                  ? h('span', { className: 'dcc-pill', key: 'pt', style: { padding: '1px 7px', fontSize: '11px' } }, '保护区尾巴')
+                                                  : null,
+                                                turn.isOpenTurn
+                                                  ? h('span', { className: 'dcc-pill warn', key: 'op', style: { padding: '1px 7px', fontSize: '11px' } }, '生成中(锁定)')
+                                                  : null,
+                                              ]),
+                                              h(
+                                                'span',
+                                                { className: 'dcc-sub', key: 'mt' },
+                                                '正文 ' +
+                                                  (turn.totalTextChars || 0).toLocaleString() +
+                                                  ' 字 · 思考 ' +
+                                                  (turn.totalReasoningChars || 0).toLocaleString() +
+                                                  ' 字 · ' +
+                                                  (turn.nodes?.length || 0) +
+                                                  ' 节点'
+                                              ),
+                                            ]),
+                                            ...(turn.nodes || []).map((node) => {
+                                              const isChecked = node.deletable && Boolean(tailCheckedSeqs[node.seq])
+                                              const onNodeToggle = () => {
+                                                if (!node.deletable) return
+                                                const targets =
+                                                  node.pairSeqs && node.pairSeqs.length > 0
+                                                    ? node.pairSeqs
+                                                    : [node.seq]
+                                                toggleTailSeqs(targets)
+                                              }
+                                              return h(
+                                                'div',
+                                                {
+                                                  key: 'n-' + node.seq,
+                                                  className:
+                                                    'dcc-node ' +
+                                                    (isChecked ? 'checked ' : '') +
+                                                    (!node.deletable ? 'locked' : ''),
+                                                  onClick: onNodeToggle,
+                                                },
+                                                [
+                                                  h('input', {
+                                                    key: 'cb',
+                                                    type: 'checkbox',
+                                                    disabled: !node.deletable,
+                                                    checked: isChecked,
+                                                    onChange: onNodeToggle,
+                                                    onClick: (e) => e.stopPropagation(),
+                                                  }),
+                                                  h('div', { className: 'dcc-run-body', key: 'bd' }, [
+                                                    h('div', { className: 'dcc-between', key: 'top' }, [
+                                                      h('div', { className: 'dcc-row', key: 'l', style: { gap: '6px' } }, [
+                                                        h(
+                                                          'strong',
+                                                          { style: { fontSize: '12.5px' }, key: 'rl' },
+                                                          '#' + node.seq + ' · ' + node.roleLabel
+                                                        ),
+                                                        ...(node.riskFlags || []).map((f, fi) =>
+                                                          h(
+                                                            'span',
+                                                            {
+                                                              key: 'rf-' + fi,
+                                                              className: 'dcc-pill ' + riskPillClass(f.level),
+                                                              style: { padding: '1px 7px', fontSize: '11px' },
+                                                            },
+                                                            riskBadgePrefix(f.code) + f.label
+                                                          )
+                                                        ),
+                                                        node.pairSeqs && node.pairSeqs.length > 1
+                                                          ? h(
+                                                              'span',
+                                                              {
+                                                                key: 'pr',
+                                                                className: 'dcc-sub',
+                                                              },
+                                                              '🔗 配对(#' + node.pairSeqs.join(', #') + ')'
+                                                            )
+                                                          : null,
+                                                      ]),
+                                                      h(
+                                                        'span',
+                                                        { className: 'dcc-sub', key: 'r' },
+                                                        [
+                                                          node.time,
+                                                          '正文 ' + (node.textChars || 0) + ' 字',
+                                                          node.reasoningChars > 0
+                                                            ? '思考 ' + node.reasoningChars.toLocaleString() + ' 字'
+                                                            : '',
+                                                        ]
+                                                          .filter(Boolean)
+                                                          .join(' · ')
+                                                      ),
+                                                    ]),
+                                                    node.textPreview
+                                                      ? h('p', { className: 'dcc-quote', key: 'tp' }, node.textPreview)
+                                                      : null,
+                                                    node.reasoningPreview
+                                                      ? h(
+                                                          'div',
+                                                          { className: 'dcc-thought', key: 'rp' },
+                                                          '💭 思考链预览：' + node.reasoningPreview
+                                                        )
+                                                      : null,
+                                                  ]),
+                                                ]
+                                              )
+                                            }),
+                                          ])
+                                        })
+                                      ),
+
+                                  h('div', { className: 'dcc-row', key: 'tl-acts' }, [
+                                    h(
+                                      'button',
+                                      {
+                                        key: 'pv',
+                                        type: 'button',
+                                        className: 'dcc-btn',
+                                        disabled: Boolean(busy) || selectedTailStats.count === 0,
+                                        onClick: () => handlePrunePreview(false),
+                                      },
+                                      busy === 'prune-preview' ? '计算预览中…' : '预览处理效果（不写入）'
+                                    ),
+                                    h(
+                                      'button',
+                                      {
+                                        key: 'ex',
+                                        type: 'button',
+                                        className:
+                                          'dcc-btn ' + (pruneMode === 'drop' ? 'danger' : 'primary'),
+                                        disabled:
+                                          Boolean(busy) ||
+                                          selectedTailStats.count === 0 ||
+                                          !isMasterOn ||
+                                          inspectData.match?.reason === 'excluded',
+                                        onClick: () => {
+                                          if (prunePreviewData && prunePreviewData.mode === pruneMode) {
+                                            setConfirmPrune(true)
+                                          } else {
+                                            handlePrunePreview(true)
+                                          }
+                                        },
+                                      },
+                                      busy === 'prune'
+                                        ? '正在写入…'
+                                        : pruneMode === 'drop'
+                                          ? '🗑️ 彻底移除选中项（0 Token）'
+                                          : '📦 强压选中尾巴'
+                                    ),
+                                    selectedTailStats.count === 0
+                                      ? h('span', { className: 'dcc-sub', key: 'ht' }, '请至少勾选 1 个可处理节点')
+                                      : null,
+                                  ]),
+
+                                  confirmPrune && prunePreviewData
+                                    ? h('div', { className: 'dcc-confirm', key: 'tl-cf' }, [
+                                        h(
+                                          'span',
+                                          { key: 'tx' },
+                                          (pruneMode === 'drop'
+                                            ? '确认彻底移除 '
+                                            : '确认强压 ') +
+                                            (prunePreviewData.totalNodes || 0) +
+                                            ' 个节点（' +
+                                            (prunePreviewData.previews || [])
+                                              .map((p) => 'seq ' + p.startSeq + '-' + p.endSeq)
+                                              .join(', ') +
+                                            '），释放正文 ' +
+                                            (prunePreviewData.savedTextChars || 0).toLocaleString() +
+                                            ' 字 + 思考链 ' +
+                                            (prunePreviewData.savedReasoningChars || 0).toLocaleString() +
+                                            ' 字？仅作用于模型上下文，人类聊天记录与 .zstd 原件完整保留。'
+                                        ),
+                                        h('div', { className: 'dcc-row', key: 'bs' }, [
+                                          h(
+                                            'button',
+                                            {
+                                              key: 'ok',
+                                              type: 'button',
+                                              className:
+                                                'dcc-btn sm ' +
+                                                (pruneMode === 'drop' ? 'danger' : 'primary'),
+                                              disabled: Boolean(busy),
+                                              onClick: handlePruneExecute,
+                                            },
+                                            '确认执行'
+                                          ),
+                                          h(
+                                            'button',
+                                            {
+                                              key: 'no',
+                                              type: 'button',
+                                              className: 'dcc-btn sm',
+                                              onClick: () => setConfirmPrune(false),
+                                            },
+                                            '取消'
+                                          ),
+                                        ]),
+                                      ])
+                                    : null,
+
+                                  prunePreviewData
+                                    ? h('div', { className: 'dcc-card', key: 'tl-pv', style: { padding: '10px 12px' } }, [
+                                        h('div', { className: 'dcc-between', key: 'ph' }, [
+                                          h(
+                                            'strong',
+                                            { style: { fontSize: '13px' }, key: 't' },
+                                            prunePreviewData.mode === 'drop'
+                                              ? '彻底移除预览（0 Token · 尚未写入）'
+                                              : '强压尾巴草稿预览（尚未写入）'
+                                          ),
+                                          h(
+                                            'span',
+                                            { className: 'dcc-pill good', key: 'sv' },
+                                            '共 ' +
+                                              (prunePreviewData.segmentCount || 0) +
+                                              ' 段 · 释放正文 ' +
+                                              (prunePreviewData.savedTextChars || 0).toLocaleString() +
+                                              ' 字 + 思考 ' +
+                                              (prunePreviewData.savedReasoningChars || 0).toLocaleString() +
+                                              ' 字'
+                                          ),
+                                        ]),
+                                        prunePreviewData.autoExpandedSeqs?.length > 0
+                                          ? h(
+                                              'p',
+                                              { className: 'dcc-sub', key: 'ax' },
+                                              '已自动连选完整工具配对节点：#' +
+                                                prunePreviewData.autoExpandedSeqs.join(', #')
+                                            )
+                                          : null,
+                                        ...(prunePreviewData.previews || []).map((p, idx) =>
+                                          h('div', { key: 'pp-' + idx, style: { display: 'flex', flexDirection: 'column', gap: '4px' } }, [
+                                            h(
+                                              'div',
+                                              { className: 'dcc-sub', key: 'm' },
+                                              'seq ' +
+                                                p.startSeq +
+                                                '-' +
+                                                p.endSeq +
+                                                ' · ' +
+                                                p.nodeCount +
+                                                ' 节点 · ' +
+                                                (p.origin === 'drop'
+                                                  ? '模型侧 0 Token 彻底移除'
+                                                  : (p.origin === 'llm' ? '模型' : '本地兜底') +
+                                                    (p.model ? ' (' + p.model + ')' : '') +
+                                                    ' · ' +
+                                                    p.rawChars +
+                                                    '→' +
+                                                    p.afterChars +
+                                                    ' 字')
+                                            ),
+                                            p.text ? h('pre', { className: 'dcc-pre', key: 'tx' }, p.text) : null,
+                                          ])
+                                        ),
+                                      ])
+                                    : null,
+
+                                  pruneReceipt && pruneReceipt.tombstones?.length > 0
+                                    ? h('div', { className: 'dcc-banner good', key: 'tl-rcpt' }, [
+                                        h(
+                                          'div',
+                                          { key: 'h', style: { fontWeight: 600, marginBottom: '4px' } },
+                                          (pruneReceipt.mode === 'drop'
+                                            ? '已彻底移除 '
+                                            : '已强压写入 ') +
+                                            pruneReceipt.prunedNodes +
+                                            ' 个节点（' +
+                                            pruneReceipt.count +
+                                            ' 段），释放正文 ' +
+                                            (pruneReceipt.releasedTextChars || 0).toLocaleString() +
+                                            ' 字 + 思考链 ' +
+                                            (pruneReceipt.releasedReasoningChars || 0).toLocaleString() +
+                                            ' 字。'
+                                        ),
+                                        ...pruneReceipt.tombstones
+                                          .filter((t) => Boolean(t.text))
+                                          .map((t, idx) =>
+                                            h('pre', { className: 'dcc-pre', key: 'rt-' + idx, style: { marginTop: '4px' } }, t.text)
+                                          ),
+                                      ])
+                                    : null,
+                                ],
+                          ]),
+                        ]
+                      : [
+                          h('div', { className: 'dcc-grid', key: 'wb-ctrl' }, [
                       h('div', { className: 'dcc-field', key: 'kt' }, [
                         h('label', null, '本次保留最近轮数（不改全局配置）'),
                         h('input', {
@@ -1280,6 +2587,7 @@
                           ),
                         ])
                       : null,
+                        ]),
 
                     h('div', { key: 'exist-wrap', style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, [
                       h('div', { className: 'dcc-row', key: 'ex-bar' }, [
@@ -1373,7 +2681,11 @@
                                     h(
                                       'span',
                                       { className: 'dcc-item-title', key: 'tt' },
-                                      (es.isRollup ? '[二级总览] ' : '') +
+                                      (es.isDrop
+                                        ? '[已彻底移除 · 0 Token] '
+                                        : es.isRollup
+                                          ? '[二级总览] '
+                                          : '') +
                                         '节点 seq ' +
                                         es.seq +
                                         ' · 覆盖 ' +
@@ -1381,10 +2693,12 @@
                                         '-' +
                                         es.range[1] +
                                         ' · ' +
-                                        (es.origin === 'llm' ? '模型' : '本地兜底') +
-                                        ' · ' +
-                                        es.chars +
-                                        ' 字'
+                                        (es.isDrop
+                                          ? '原文 ' + (es.rawChars || 0) + ' 字'
+                                          : (es.origin === 'llm' ? '模型' : '本地兜底') +
+                                            ' · ' +
+                                            es.chars +
+                                            ' 字')
                                     ),
                                     h('div', { className: 'dcc-row', key: 'acts', style: { gap: '6px' } }, [
                                       h(
@@ -1403,21 +2717,25 @@
                                         },
                                         '回查原话'
                                       ),
-                                      h(
-                                        'button',
-                                        {
-                                          key: 'tg',
-                                          type: 'button',
-                                          className: 'dcc-btn sm',
-                                          onClick: () => setExpandedSummarySeq(open ? null : es.seq),
-                                        },
-                                        open ? '收起正文' : '展开正文'
-                                      ),
+                                      !es.isDrop
+                                        ? h(
+                                            'button',
+                                            {
+                                              key: 'tg',
+                                              type: 'button',
+                                              className: 'dcc-btn sm',
+                                              onClick: () => setExpandedSummarySeq(open ? null : es.seq),
+                                            },
+                                            open ? '收起正文' : '展开正文'
+                                          )
+                                        : null,
                                     ]),
                                   ]),
-                                  open
-                                    ? h('pre', { className: 'dcc-pre', key: 'bd' }, es.text)
-                                    : h('p', { className: 'dcc-item-meta', key: 'pv', style: { margin: 0 } }, es.text.slice(0, 120)),
+                                  es.isDrop
+                                    ? null
+                                    : open
+                                      ? h('pre', { className: 'dcc-pre', key: 'bd' }, es.text)
+                                      : h('p', { className: 'dcc-item-meta', key: 'pv', style: { margin: 0 } }, es.text.slice(0, 120)),
                                 ])
                               })
                             )

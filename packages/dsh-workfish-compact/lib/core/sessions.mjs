@@ -130,6 +130,153 @@ function extractRouteFromEvents(events) {
   return { provider, model }
 }
 
+/**
+ * 统一解包宿主标题返回值（兼容字符串与 `{ title, text, name, label }` 快照对象）。
+ */
+export function extractTitleText(value) {
+  if (typeof value === 'string') return value.trim()
+  if (value && typeof value === 'object') {
+    for (const key of ['title', 'text', 'name', 'label']) {
+      if (typeof value[key] === 'string' && value[key].trim() !== '') {
+        return value[key].trim()
+      }
+    }
+  }
+  return ''
+}
+
+/**
+ * 从会话事件流中提取最后一条非空 `session/title` 事件的标题。
+ */
+export function extractTitleFromEvents(events) {
+  if (!Array.isArray(events)) return ''
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const e = events[i]
+    if (e?.type !== 'session/title') continue
+    const title = extractTitleText(e?.data?.title ?? e?.data)
+    if (title !== '') return title
+  }
+  return ''
+}
+
+/**
+ * 从内存活跃会话读取最新标题：
+ * 1) 宿主 `sessionTitle.get(live)`（实时折叠结果，含启动前历史）；
+ * 2) 事件流 `session/title`；
+ * 3) 会话 header / 对象字段兜底。
+ */
+export function resolveLiveSessionTitle(ctx, live, preloadedEvents) {
+  if (!live || typeof live !== 'object') return ''
+  try {
+    const titleService = getService(ctx, 'sessionTitle')
+    if (titleService && typeof titleService.get === 'function') {
+      const got = titleService.get(live)
+      if (!got || typeof got.then !== 'function') {
+        const text = extractTitleText(got)
+        if (text !== '') return text
+      }
+    }
+  } catch {
+    // 宿主无 sessionTitle 服务或签名不同，继续兜底
+  }
+
+  let events = Array.isArray(preloadedEvents) ? preloadedEvents : null
+  if (!events && typeof live.snapshotEvents === 'function') {
+    try {
+      const snap = live.snapshotEvents()
+      events = Array.isArray(snap) ? snap : snap?.events ?? []
+    } catch {
+      events = []
+    }
+  }
+  const fromEvents = extractTitleFromEvents(events)
+  if (fromEvents !== '') return fromEvents
+
+  return firstStr(
+    live.header?.title,
+    live.header?.name,
+    live.title,
+    live.name,
+    live.label
+  )
+}
+
+export async function readTitleSnapshotsMap(ctx, sessionIds) {
+  const titles = new Map()
+  if (!Array.isArray(sessionIds) || sessionIds.length === 0) return titles
+
+  const queryService = getService(ctx, 'sessionQuery')
+  const controllerService = getService(ctx, 'sessionController')
+  const reader =
+    typeof queryService?.readTitleSnapshots === 'function'
+      ? queryService
+      : typeof controllerService?.readTitleSnapshots === 'function'
+        ? controllerService
+        : null
+
+  if (reader) {
+    try {
+      const results = await reader.readTitleSnapshots(sessionIds)
+      if (Array.isArray(results)) {
+        for (let i = 0; i < results.length; i += 1) {
+          const item = results[i]
+          if (!item || item.status === 'rejected') continue
+          const payload =
+            item.status === 'fulfilled' && item.value && typeof item.value === 'object'
+              ? item.value
+              : item
+          const rawId = firstStr(
+            payload?.session?.id,
+            payload?.session?.sessionId,
+            payload?.sessionId,
+            payload?.id,
+            sessionIds[i]
+          )
+          const title = extractTitleText(
+            payload?.title ?? payload?.titleSnapshot ?? (typeof payload === 'string' ? payload : null)
+          )
+          if (rawId !== '' && title !== '') {
+            titles.set(rawId, title)
+            const sid = normalizeSid(rawId)
+            if (sid !== '') titles.set(sid, title)
+          }
+        }
+      } else if (results && typeof results === 'object') {
+        const entries = results instanceof Map ? results.entries() : Object.entries(results)
+        for (const [rawId, val] of entries) {
+          const title = extractTitleText(val?.title ?? val)
+          if (rawId && title !== '') {
+            titles.set(String(rawId), title)
+            const sid = normalizeSid(rawId)
+            if (sid !== '') titles.set(sid, title)
+          }
+        }
+      }
+    } catch {
+      // 标题快照批量读取失败不影响会话列表展示
+    }
+  }
+
+  return titles
+}
+
+function getLiveSessionById(sessionsService, id) {
+  if (!sessionsService || typeof sessionsService.get !== 'function') return null
+  const sid = normalizeSid(id)
+  const candidates = [id]
+  if (sid && sid !== id) candidates.push(sid)
+  if (sid && `session-${sid}` !== id) candidates.push(`session-${sid}`)
+  for (const cid of candidates) {
+    try {
+      const live = sessionsService.get(cid)
+      if (live) return live
+    } catch {
+      // 忽略单次候选查找异常
+    }
+  }
+  return null
+}
+
 function normalizeRow(raw, workspace, archivedIds) {
   if (!raw || typeof raw !== 'object') return null
   const header = raw.header && typeof raw.header === 'object' ? raw.header : null
@@ -261,19 +408,72 @@ export async function listSessions(ctx, options = {}) {
     }
   }
 
+  const activeSessionIds = []
+  for (const [id, existing] of rows.entries()) {
+    if (!existing.archived) activeSessionIds.push(id)
+  }
+
+  // 批量从宿主 sessionQuery.readTitleSnapshots 补齐对话名称（同时覆盖冷/活会话，优先级高于旧登记名）
+  const snapshotTitles = await readTitleSnapshotsMap(ctx, activeSessionIds)
+  for (const [id, existing] of rows.entries()) {
+    if (existing.archived) continue
+    const snapTitle = snapshotTitles.get(id) || snapshotTitles.get(normalizeSid(id)) || ''
+    if (snapTitle !== '') {
+      rows.set(id, { ...existing, title: snapTitle })
+    }
+  }
+
   if (sessionsService && typeof sessionsService.get === 'function') {
+    const titleService = getService(ctx, 'sessionTitle')
     for (const [id, existing] of rows.entries()) {
-      if (existing.archived || (existing.provider && existing.model)) continue
+      if (existing.archived) continue
+      const needRoute = !(existing.provider && existing.model)
+      const needTitle = !existing.title
+      if (!needRoute && !needTitle && typeof titleService?.get !== 'function') continue
       try {
-        const live = sessionsService.get(id)
-        const snap = live?.snapshotEvents?.()
-        const events = Array.isArray(snap) ? snap : snap?.events ?? []
-        const route = extractRouteFromEvents(events)
-        if (route.provider || route.model) {
+        const live = getLiveSessionById(sessionsService, id)
+        if (!live) continue
+
+        let nextTitle = existing.title
+        if (titleService && typeof titleService.get === 'function') {
+          try {
+            const got = titleService.get(live)
+            if (!got || typeof got.then !== 'function') {
+              const svcTitle = extractTitleText(got)
+              if (svcTitle !== '') nextTitle = svcTitle
+            }
+          } catch {
+            // 忽略单条活跃会话标题服务异常
+          }
+        }
+
+        let nextProvider = existing.provider
+        let nextModel = existing.model
+        if (needRoute || !nextTitle) {
+          const snap = live?.snapshotEvents?.()
+          const events = Array.isArray(snap) ? snap : snap?.events ?? []
+          if (needRoute) {
+            const route = extractRouteFromEvents(events)
+            nextProvider = nextProvider || route.provider
+            nextModel = nextModel || route.model
+          }
+          if (!nextTitle) {
+            nextTitle =
+              extractTitleFromEvents(events) ||
+              firstStr(live.header?.title, live.header?.name, live.title, live.name, live.label)
+          }
+        }
+
+        if (
+          nextTitle !== existing.title ||
+          nextProvider !== existing.provider ||
+          nextModel !== existing.model
+        ) {
           rows.set(id, {
             ...existing,
-            provider: existing.provider || route.provider,
-            model: existing.model || route.model,
+            title: nextTitle,
+            provider: nextProvider,
+            model: nextModel,
           })
         }
       } catch {
