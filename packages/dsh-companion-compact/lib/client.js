@@ -93,6 +93,10 @@
           '.dcc-node.locked{opacity:.68;cursor:not-allowed;background:var(--dcc-soft)}',
           '.dcc-node input[type="checkbox"]{margin-top:3px;flex:0 0 auto}',
           '.dcc-thought{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--dcc-muted);background:var(--dcc-soft);border:1px dashed var(--dcc-line);border-radius:6px;padding:5px 7px;word-break:break-word}',
+          '.dcc-update-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 14px;border-radius:10px;border:1px solid rgba(217,119,6,.45);background:rgba(217,119,6,.10)}',
+          '.dcc-update-banner-main{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}',
+          '.dcc-update-banner-title{font-size:13.5px;font-weight:600;color:var(--dcc-fg)}',
+          '.dcc-update-banner-sub{font-size:12px;color:var(--dcc-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
           '@media (prefers-color-scheme:dark){.dcc-pill.purple{color:#c4b5fd;border-color:rgba(196,181,253,.35)}}',
           '@media (max-width:640px){.dcc-item{flex-direction:column;align-items:flex-start}.dcc-grid{grid-template-columns:1fr}.dcc-mode-grid{grid-template-columns:1fr}.dcc-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}',
         ].join('\n')
@@ -220,12 +224,29 @@
         const [selfCheckData, setSelfCheckData] = useState(null)
 
         // 插件自更新与手动下载状态
+        const DISMISS_KEY = 'dcc_dismissed_update_ver'
         const [updateData, setUpdateData] = useState(null)
         const [showUpdateCard, setShowUpdateCard] = useState(false)
         const [updateBusy, setUpdateBusy] = useState('')
         const [confirmInstallUpdate, setConfirmInstallUpdate] = useState(false)
         const [updateNote, setUpdateNote] = useState('')
         const [updateErr, setUpdateErr] = useState('')
+        const [dismissedUpdateVer, setDismissedUpdateVer] = useState(() => {
+          try {
+            return String(globalThis.localStorage?.getItem(DISMISS_KEY) || '')
+          } catch {
+            return ''
+          }
+        })
+
+        const dismissUpdateVersion = (ver) => {
+          const v = String(ver || '').trim()
+          setDismissedUpdateVer(v)
+          try {
+            if (v) globalThis.localStorage?.setItem(DISMISS_KEY, v)
+            else globalThis.localStorage?.removeItem(DISMISS_KEY)
+          } catch {}
+        }
 
         const alive = useRef(true)
         const workbenchRef = useRef(null)
@@ -384,6 +405,12 @@
 
         useEffect(() => {
           refresh()
+          // 打开设置页时自动静默检查更新（后端 24h 缓存，不阻塞首屏、失败不打扰）
+          http('POST', '/update/check', { silent: true })
+            .then((res) => {
+              if (alive.current && res) setUpdateData(res)
+            })
+            .catch(() => {})
         }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
         useEffect(() => {
@@ -405,13 +432,14 @@
         }, [updateData?.phase])
 
         const handleCheckUpdate = async () => {
+          dismissUpdateVersion('')
           setShowUpdateCard(true)
           setUpdateBusy('check')
           setUpdateErr('')
           setUpdateNote('')
           setConfirmInstallUpdate(false)
           try {
-            const res = await http('POST', '/update/check', {})
+            const res = await http('POST', '/update/check', { force: true })
             if (!alive.current) return
             setUpdateData(res)
             const ck = res?.checkResult || res?.lastCheck
@@ -844,6 +872,12 @@
         const updPhase = updateData?.phase || 'idle'
         const updHasNew = Boolean(updCheck?.ok && updCheck?.hasUpdate)
         const updVisible = showUpdateCard
+        const updBannerVisible =
+          updHasNew && !updVisible && dismissedUpdateVer !== String(updCheck?.latestVersion || '')
+        const updFirstNoteLine = String(updCheck?.releaseNotes || '')
+          .split(/\r?\n/)
+          .map((l) => l.trim().replace(/^[#*\-\s]+/, ''))
+          .find((l) => l.length > 0 && !l.startsWith('http')) || ''
 
         return h('div', { className: 'dcc' }, [
           h('div', { className: 'dcc-head', key: 'head' }, [
@@ -916,6 +950,60 @@
               ),
             ]),
           ]),
+
+          updBannerVisible
+            ? h('div', { className: 'dcc-update-banner', key: 'update-banner' }, [
+                h('div', { className: 'dcc-update-banner-main', key: 'bm' }, [
+                  h(
+                    'div',
+                    { className: 'dcc-update-banner-title', key: 'bt' },
+                    '发现新版本 v' +
+                      updCheck.latestVersion +
+                      '（当前 v' +
+                      (updateData?.currentVersion || '?') +
+                      ' · 来源：' +
+                      (updCheck.source || '官方 Release') +
+                      '）'
+                  ),
+                  updFirstNoteLine
+                    ? h('div', { className: 'dcc-update-banner-sub', key: 'bs' }, updFirstNoteLine)
+                    : null,
+                ]),
+                h('div', { className: 'dcc-row', key: 'ba' }, [
+                  h(
+                    'button',
+                    {
+                      key: 'b-go',
+                      type: 'button',
+                      className: 'dcc-btn sm primary',
+                      onClick: () => setShowUpdateCard(true),
+                    },
+                    '查看并升级'
+                  ),
+                  h(
+                    'a',
+                    {
+                      key: 'b-dl',
+                      className: 'dcc-btn sm dcc-link-btn',
+                      href: updLinks.giteeTagUrl || updLinks.giteeReleasesUrl,
+                      target: '_blank',
+                      rel: 'noopener noreferrer',
+                    },
+                    '手动下载 ↗'
+                  ),
+                  h(
+                    'button',
+                    {
+                      key: 'b-ign',
+                      type: 'button',
+                      className: 'dcc-btn sm',
+                      onClick: () => dismissUpdateVersion(updCheck.latestVersion),
+                    },
+                    '忽略此版本'
+                  ),
+                ]),
+              ])
+            : null,
 
           updVisible
             ? h('div', { className: 'dcc-card', key: 'update-card' }, [

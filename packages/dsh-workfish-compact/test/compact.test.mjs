@@ -59,6 +59,7 @@ import {
   buildWindowsInstallScript,
   classifySpec,
   compareVersions,
+  createSelfUpdater,
   encodeUtf16LeWithBom,
   inspectPackageTarball,
   isAllowedReleaseUrl,
@@ -3630,6 +3631,90 @@ test('自动批量积攒冷却门禁（minBatchTurns / minBatchChars）：防每
     assert.equal(setRes.ok, true)
     assert.equal(setRes.config.minBatchChars, 30000)
     assert.equal(setRes.config.minBatchTurns, 8)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('设置页自动静默更新提醒：24h 持久化缓存命中、过期刷新、强制手动检查与升级后重算 hasUpdate', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workfish-autochk-'))
+  try {
+    let now = 1_700_000_000_000
+    let fetchCalls = 0
+    const checkImpl = async ({ currentVersion }) => {
+      fetchCalls += 1
+      return {
+        ok: true,
+        packageName: 'dsh-workfish-compact',
+        currentVersion,
+        latestVersion: '0.2.9',
+        releaseTag: 'v1.0.19',
+        hasUpdate: compareVersions('0.2.9', currentVersion) > 0,
+        source: 'Gitee Releases',
+        releaseNotes: '新增设置页自动更新横幅',
+        manualLinks: buildManualLinks({ packageName: 'dsh-workfish-compact', releaseTag: 'v1.0.19', version: '0.2.9' }),
+      }
+    }
+
+    const updater1 = createSelfUpdater({
+      packageName: 'dsh-workfish-compact',
+      stateDir: tmpDir,
+      currentVersion: '0.2.6',
+      checkImpl,
+      autoCheckCacheTtlMs: 24 * 60 * 60 * 1000,
+      nowImpl: () => now,
+    })
+
+    const r1 = await updater1.check({ silent: true, force: false })
+    assert.equal(r1.ok, true)
+    assert.equal(r1.hasUpdate, true)
+    assert.equal(r1.cached, false)
+    assert.equal(fetchCalls, 1)
+
+    now += 60 * 60 * 1000
+    const r2 = await updater1.check({ silent: true, force: false })
+    assert.equal(r2.cached, true)
+    assert.equal(fetchCalls, 1)
+
+    const updater2 = createSelfUpdater({
+      packageName: 'dsh-workfish-compact',
+      stateDir: tmpDir,
+      currentVersion: '0.2.6',
+      checkImpl,
+      autoCheckCacheTtlMs: 24 * 60 * 60 * 1000,
+      nowImpl: () => now,
+    })
+    assert.equal(updater2.status().lastCheck?.hasUpdate, true)
+    const r3 = await updater2.check({ silent: true, force: false })
+    assert.equal(r3.cached, true)
+    assert.equal(fetchCalls, 1)
+
+    const rForce = await updater2.check({ silent: false, force: true })
+    assert.equal(rForce.cached, false)
+    assert.equal(fetchCalls, 2)
+
+    const updaterUpgraded = createSelfUpdater({
+      packageName: 'dsh-workfish-compact',
+      stateDir: tmpDir,
+      currentVersion: '0.2.9',
+      checkImpl,
+      autoCheckCacheTtlMs: 24 * 60 * 60 * 1000,
+      nowImpl: () => now,
+    })
+    assert.equal(updaterUpgraded.status().lastCheck?.hasUpdate, false)
+
+    now += 25 * 60 * 60 * 1000
+    const rExpired = await updater2.check({ silent: true, force: false })
+    assert.equal(rExpired.cached, false)
+    assert.equal(fetchCalls, 3)
+
+    const clientSrc = fs.readFileSync(
+      new URL('../lib/client.js', import.meta.url),
+      'utf8'
+    )
+    assert.match(clientSrc, /\/update\/check['"],\s*\{\s*silent:\s*true\s*\}/)
+    assert.match(clientSrc, /dcc-update-banner/)
+    assert.match(clientSrc, /忽略此版本/)
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }

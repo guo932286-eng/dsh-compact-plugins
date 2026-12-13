@@ -1154,10 +1154,12 @@ const ROUTES = [
   {
     method: 'POST',
     pattern: /^\/update\/check$/,
-    async run({ ctx, options }) {
+    async run({ ctx, body, options }) {
       const dshHome = resolveDshHome(ctx, options?.dshHome)
       const updater = getSelfUpdater(ctx, options)
-      const checkResult = await updater.check()
+      const silent = body?.silent === true
+      const force = body?.force === true || !silent
+      const checkResult = await updater.check({ silent, force })
       const payload = await formatUpdatePayload(updater, dshHome)
       return { ...payload, checkResult }
     },

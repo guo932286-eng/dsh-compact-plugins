@@ -75,6 +75,7 @@ import {
   buildWindowsInstallScript,
   classifySpec,
   compareVersions,
+  createSelfUpdater,
   encodeUtf16LeWithBom,
   inspectPackageTarball,
   isAllowedReleaseUrl,
@@ -4647,6 +4648,97 @@ test('自动批量积攒冷却门禁（minBatchTurns / minBatchChars）：防每
     assert.equal(setRes.ok, true)
     assert.equal(setRes.config.minBatchChars, 30000)
     assert.equal(setRes.config.minBatchTurns, 8)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('设置页自动静默更新提醒：24h 持久化缓存命中、过期刷新、强制手动检查与升级后重算 hasUpdate', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'companion-autochk-'))
+  try {
+    let now = 1_700_000_000_000
+    let fetchCalls = 0
+    const checkImpl = async ({ currentVersion }) => {
+      fetchCalls += 1
+      return {
+        ok: true,
+        packageName: 'dsh-companion-compact',
+        currentVersion,
+        latestVersion: '0.2.9',
+        releaseTag: 'v1.0.19',
+        hasUpdate: compareVersions('0.2.9', currentVersion) > 0,
+        source: 'Gitee Releases',
+        releaseNotes: '新增设置页自动更新横幅',
+        manualLinks: buildManualLinks({ packageName: 'dsh-companion-compact', releaseTag: 'v1.0.19', version: '0.2.9' }),
+      }
+    }
+
+    const updater1 = createSelfUpdater({
+      packageName: 'dsh-companion-compact',
+      stateDir: tmpDir,
+      currentVersion: '0.2.6',
+      checkImpl,
+      autoCheckCacheTtlMs: 24 * 60 * 60 * 1000,
+      nowImpl: () => now,
+    })
+
+    // 1. 首次静默检查应发一次远端请求并落盘缓存
+    const r1 = await updater1.check({ silent: true, force: false })
+    assert.equal(r1.ok, true)
+    assert.equal(r1.hasUpdate, true)
+    assert.equal(r1.cached, false)
+    assert.equal(fetchCalls, 1)
+
+    // 2. 1 小时后再次静默检查：命中 24h 缓存，零网络请求
+    now += 60 * 60 * 1000
+    const r2 = await updater1.check({ silent: true, force: false })
+    assert.equal(r2.cached, true)
+    assert.equal(fetchCalls, 1)
+
+    // 3. 模拟 DSH 重启（新建实例）：从 last-check.json 恢复缓存，静默检查仍零网络请求
+    const updater2 = createSelfUpdater({
+      packageName: 'dsh-companion-compact',
+      stateDir: tmpDir,
+      currentVersion: '0.2.6',
+      checkImpl,
+      autoCheckCacheTtlMs: 24 * 60 * 60 * 1000,
+      nowImpl: () => now,
+    })
+    assert.equal(updater2.status().lastCheck?.hasUpdate, true)
+    const r3 = await updater2.check({ silent: true, force: false })
+    assert.equal(r3.cached, true)
+    assert.equal(fetchCalls, 1)
+
+    // 4. 用户手动点「检查更新」（force: true）：强制刷新，发起远端请求
+    const rForce = await updater2.check({ silent: false, force: true })
+    assert.equal(rForce.cached, false)
+    assert.equal(fetchCalls, 2)
+
+    // 5. 升级到 0.2.9 后重启加载旧缓存：应按新版本动态重算 hasUpdate = false
+    const updaterUpgraded = createSelfUpdater({
+      packageName: 'dsh-companion-compact',
+      stateDir: tmpDir,
+      currentVersion: '0.2.9',
+      checkImpl,
+      autoCheckCacheTtlMs: 24 * 60 * 60 * 1000,
+      nowImpl: () => now,
+    })
+    assert.equal(updaterUpgraded.status().lastCheck?.hasUpdate, false)
+
+    // 6. 超过 24 小时缓存过期后再次静默检查：重新拉取远端
+    now += 25 * 60 * 60 * 1000
+    const rExpired = await updater2.check({ silent: true, force: false })
+    assert.equal(rExpired.cached, false)
+    assert.equal(fetchCalls, 3)
+
+    // 7. 前端 client.js 包含静默自动检查与更新横幅/忽略按钮
+    const clientSrc = fs.readFileSync(
+      new URL('../lib/client.js', import.meta.url),
+      'utf8'
+    )
+    assert.match(clientSrc, /\/update\/check['"],\s*\{\s*silent:\s*true\s*\}/)
+    assert.match(clientSrc, /dcc-update-banner/)
+    assert.match(clientSrc, /忽略此版本/)
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }

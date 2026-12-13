@@ -9,8 +9,8 @@
 
 | 插件 | 版本 | 适合人群 | 核心取舍 |
 | :--- | :--- | :--- | :--- |
-| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.2.5` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，并均衡保留角色关键判断与回应 |
-| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.2.5` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
+| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.2.6` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，并均衡保留角色关键判断与回应 |
+| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.2.6` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
 
 > **使用提示**：两款插件配置目录、路由、工具名与面板完全独立；但请**不要在同一条会话上同时开启两套自动压缩**（可在网页工作台按会话绑定/排除各自负责的窗口）。
 
@@ -37,8 +37,8 @@
   - 内置系统提示/最新上下文硬锁定、`tool-call` / `tool/result` 原子配对连选、未闭合轮次保护与不向 AI 暴露删除工具等四重防误删护栏，同时将 `reasoning` 思考链从字符阈值统计中剥离，避免空正文长思考虚抬字数误压早期正常对话。
 - **自动批量积攒冷却门禁（v0.2.5 新增，护 KV Cache 防卡顿）**：
   - 自动后台压缩新增 `minBatchTurns`（默认 `6` 轮）与 `minBatchChars`（默认 `24000` 字）双门禁，避免超长会话每轮挤牙膏式 `surfaceOp: replace` 击穿 Prompt Cache 或触发宿主反复重写工具表导致 `.zstd` 归档膨胀；单批暴涨超紧急水位自动放行，手动触发与工作台选区不受限制。
-- **🚀 网页工作台一键检查更新、在线升级与手动跳转下载（v0.2.2 新增）**：
-  - 顶部内置版本徽章、「检查更新」与「手动下载 ↗」快捷入口；默认优先查询 **Gitee Releases（国内免梯子）** 并在失败时自动切 **GitHub Releases**；
+- **🚀 网页工作台自动静默更新提醒、一键在线升级与手动跳转下载（v0.2.2 新增 · v0.2.6 升级）**：
+  - 打开插件设置页时自动按 24 小时本地缓存静默检查更新（不打扰主聊天界面、零后台轮询），发现新版本顶部自动亮出提醒横幅（含「查看并升级 / 手动下载 ↗ / 忽略此版本」）；默认优先查询 **Gitee Releases（国内免梯子）** 并在失败时自动切 **GitHub Releases**；
   - 在线下载 `.tgz` 时强制校验域名白名单、`SHA256SUMS.txt` 与 tar 解包结构（防篡改/半截包/SSRF），Windows 桌面端支持外部隐藏脚本安全重启替换并失败自动回滚，Linux/macOS 支持原地更新并提示重启生效，本地 `link:` 开发版自动保护免覆盖；
   - 始终提供 Gitee/GitHub 发行版跳转链接、`.tgz` 直链下载与一键复制手动安装命令。
 - **主流养鱼生态开箱兼容**：
@@ -60,9 +60,9 @@
 下载后执行安装（二选一）：
 
 ```bash
-dsh plugin --profile web add ./dsh-companion-compact-0.2.5.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.2.6.tgz
 # 或
-dsh plugin --profile web add ./dsh-workfish-compact-0.2.5.tgz
+dsh plugin --profile web add ./dsh-workfish-compact-0.2.6.tgz
 ```
 
 ### 方式二：从 npm 安装（发布 npm 后支持，国内走 npmmirror 免梯子）

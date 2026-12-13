@@ -1018,8 +1018,11 @@ export async function tailUpdateLog(logFile, maxLines = 12) {
   }
 }
 
+const AUTO_CHECK_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+const AUTO_CHECK_FAIL_BACKOFF_MS = 30 * 60 * 1000
+
 /**
- * 创建单插件自更新状态机（不跨重启持久化中间状态，避免安装历史陈旧文件）。
+ * 创建单插件自更新状态机（不跨重启持久化下载/安装中间状态，仅安全缓存最近一次版本检查元信息供设置页静默提示）。
  */
 export function createSelfUpdater({
   packageName,
@@ -1037,11 +1040,14 @@ export function createSelfUpdater({
   checkImpl = checkForUpdate,
   downloadImpl = downloadVerifiedTarball,
   installCheckMs = 12_000,
+  autoCheckCacheTtlMs = AUTO_CHECK_CACHE_TTL_MS,
+  nowImpl = () => Date.now(),
   allowCustomUrls = false,
 } = {}) {
   const pkg = String(packageName ?? '').trim()
   const updatesDir = path.join(stateDir, 'updates')
   const logFile = path.join(updatesDir, 'last.log')
+  const cacheFile = path.join(updatesDir, 'last-check.json')
   const current =
     normalizeVersion(currentVersion) || readCurrentPackageVersion(moduleUrl) || String(currentVersion ?? '').trim()
 
@@ -1049,7 +1055,51 @@ export function createSelfUpdater({
   const effectiveNodeBin = nodeBin || detectedBins.nodeBin
   const effectivePnpmScript = pnpmScript || detectedBins.pnpmScript
 
-  let lastCheck = null
+  function loadCachedCheck() {
+    try {
+      if (!fs.existsSync(cacheFile)) return null
+      const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'))
+      if (!parsed || typeof parsed !== 'object' || parsed.ok !== true) return null
+      if (parsed.packageName && parsed.packageName !== pkg) return null
+      const latestVersion = normalizeVersion(parsed.latestVersion)
+      if (!latestVersion) return null
+      const checkedAtMs = Number(parsed.checkedAtMs || 0)
+      if (!Number.isFinite(checkedAtMs) || checkedAtMs <= 0) return null
+      const hasUpdate = current ? compareVersions(latestVersion, current) > 0 : true
+      return {
+        ...parsed,
+        packageName: pkg,
+        currentVersion: current,
+        latestVersion,
+        hasUpdate,
+        checkedAtMs,
+        checkedAt: typeof parsed.checkedAt === 'string' ? parsed.checkedAt : new Date(checkedAtMs).toISOString(),
+        cached: true,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  function saveCachedCheck(res, checkedAtMs) {
+    if (!res || res.ok !== true || !res.latestVersion) return
+    try {
+      fs.mkdirSync(updatesDir, { recursive: true })
+      const payload = {
+        ...res,
+        packageName: pkg,
+        checkedAtMs,
+        checkedAt: new Date(checkedAtMs).toISOString(),
+      }
+      delete payload.cached
+      fs.writeFileSync(cacheFile, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 })
+    } catch {
+      // 忽略缓存落盘失败，不影响正常检查流程
+    }
+  }
+
+  let lastCheck = loadCachedCheck()
+  let lastFailedAtMs = 0
   let checking = false
   let downloading = false
   let installing = false
@@ -1118,12 +1168,31 @@ export function createSelfUpdater({
         cap.installMode !== 'manual-only' &&
         !installing,
       lastCheck,
+      checkedAt: lastCheck?.checkedAt || '',
+      autoCheckCached: Boolean(lastCheck?.ok && lastCheck?.cached),
+      autoCheckCacheTtlMs,
       manualLinks,
       logFile,
     }
   }
 
-  async function check() {
+  async function check({ silent = false, force = false } = {}) {
+    const now = nowImpl()
+    if (silent && !force) {
+      if (
+        lastCheck?.ok &&
+        Number.isFinite(lastCheck.checkedAtMs) &&
+        now - lastCheck.checkedAtMs < autoCheckCacheTtlMs
+      ) {
+        const latestVersion = normalizeVersion(lastCheck.latestVersion)
+        const hasUpdate = current && latestVersion ? compareVersions(latestVersion, current) > 0 : Boolean(lastCheck.hasUpdate)
+        lastCheck = { ...lastCheck, currentVersion: current, hasUpdate, cached: true }
+        return lastCheck
+      }
+      if (lastFailedAtMs > 0 && now - lastFailedAtMs < AUTO_CHECK_FAIL_BACKOFF_MS) {
+        return lastCheck ?? { ok: false, skipped: true, currentVersion: current, error: '近期静默检查未达官方源，稍后重试' }
+      }
+    }
     if (checking) {
       return lastCheck ?? { ok: false, error: '正在检查更新，请稍候…', currentVersion: current }
     }
@@ -1135,7 +1204,24 @@ export function createSelfUpdater({
         fetchImpl,
         allowCustomUrls,
       })
-      lastCheck = res
+      const checkedAtMs = nowImpl()
+      if (res && res.ok) {
+        const enriched = {
+          ...res,
+          packageName: pkg,
+          checkedAtMs,
+          checkedAt: new Date(checkedAtMs).toISOString(),
+          cached: false,
+        }
+        lastCheck = enriched
+        lastFailedAtMs = 0
+        saveCachedCheck(enriched, checkedAtMs)
+        return enriched
+      }
+      lastFailedAtMs = checkedAtMs
+      if (!silent || !lastCheck?.ok) {
+        lastCheck = res
+      }
       return res
     } finally {
       checking = false
