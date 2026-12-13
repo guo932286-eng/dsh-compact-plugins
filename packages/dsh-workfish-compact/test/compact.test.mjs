@@ -3524,3 +3524,113 @@ test('0.2.4 DSH 0.3.0-rc.1 双版本契约：peer 鉴权 / connection.admit / re
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('自动批量积攒冷却门禁（minBatchTurns / minBatchChars）：防每轮挤牙膏 replace、紧急逃生与手动绕过', async () => {
+  const mkTurn = (seqStart, turnNo, textLen = 800) => {
+    const body = `第${turnNo}轮有效工程讨论内容：${'排障方案'.repeat(Math.ceil(textLen / 4))}`
+    return [
+      { seq: seqStart, type: 'turn/start', data: { turn: turnNo } },
+      {
+        seq: seqStart + 1,
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: { id: `u-${turnNo}`, role: 'user', content: [{ type: 'text', text: body }], source: { kind: 'user' } },
+      },
+      {
+        seq: seqStart + 2,
+        type: 'assistant/message',
+        surfaceOp: 'append',
+        data: { id: `a-${turnNo}`, role: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: body }] } },
+      },
+      { seq: seqStart + 3, type: 'turn/end', data: { turn: turnNo, reason: { kind: 'completed' } } },
+    ]
+  }
+
+  const firstEvents = []
+  let seq = 0
+  for (let t = 1; t <= 5; t += 1) {
+    firstEvents.push(...mkTurn(seq, t, 1200))
+    seq += 4
+  }
+  const firstPlan = planCompaction(
+    firstEvents,
+    { thresholdChars: 4000, keepRecentTurns: 2, minBatchTurns: 6, minBatchChars: 24000 },
+    { enforceBatchGate: true }
+  )
+  assert.equal(firstPlan.shouldCompact, true)
+  assert.equal(firstPlan.reason, 'ready')
+
+  const afterCompact = [
+    ...firstEvents,
+    {
+      seq,
+      type: 'user/message',
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 6 },
+      sourceEventSeqs: [1, 2, 5, 6],
+      data: {
+        id: 'tomb-1',
+        role: 'user',
+        content: [{ type: 'text', text: '[短期记忆摘要 seq 1-6 · 2026-12-14]\n- 讨论了前两轮工程方案' }],
+        source: { kind: 'plugin:dsh-workfish-compact', origin: 'local' },
+      },
+    },
+  ]
+  seq += 1
+  for (let t = 6; t <= 7; t += 1) {
+    afterCompact.push(...mkTurn(seq, t, 1200))
+    seq += 4
+  }
+  const cooledPlan = planCompaction(
+    afterCompact,
+    { thresholdChars: 4000, keepRecentTurns: 1, minBatchTurns: 6, minBatchChars: 24000 },
+    { enforceBatchGate: true }
+  )
+  assert.equal(cooledPlan.shouldCompact, false)
+  assert.equal(cooledPlan.reason, 'batch_cooldown')
+  assert.equal(cooledPlan.batchGate.turnsSinceLastCompact, 2)
+
+  const manualPlan = planCompaction(
+    afterCompact,
+    { thresholdChars: 4000, keepRecentTurns: 1, minBatchTurns: 6, minBatchChars: 24000 },
+    { enforceBatchGate: true, ignoreBatchGate: true }
+  )
+  assert.equal(manualPlan.shouldCompact, true)
+
+  const lowCharsEvents = [...afterCompact]
+  let seqD = seq
+  for (let t = 8; t <= 12; t += 1) {
+    lowCharsEvents.push(...mkTurn(seqD, t, 400))
+    seqD += 4
+  }
+  lowCharsEvents.push(...mkTurn(seqD, 13, 35000))
+  const lowCharsPlan = planCompaction(
+    lowCharsEvents,
+    { thresholdChars: 70000, keepRecentTurns: 1, minBatchTurns: 6, minBatchChars: 24000 },
+    { enforceBatchGate: true }
+  )
+  assert.equal(lowCharsPlan.shouldCompact, false)
+  assert.equal(lowCharsPlan.reason, 'batch_below_min_chars')
+
+  const emergencyEvents = [...afterCompact]
+  emergencyEvents.push(...mkTurn(seq, 8, 30000))
+  emergencyEvents.push(...mkTurn(seq + 4, 9, 1000))
+  const emergencyPlan = planCompaction(
+    emergencyEvents,
+    { thresholdChars: 70000, keepRecentTurns: 1, minBatchTurns: 6, minBatchChars: 24000 },
+    { enforceBatchGate: true }
+  )
+  assert.equal(emergencyPlan.shouldCompact, true)
+  assert.equal(emergencyPlan.reason, 'ready')
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workfish-batch-'))
+  try {
+    const configPath = path.join(tmpDir, 'config.json')
+    const tool = createConfigToolDefinition({ configPath, dshHome: tmpDir })
+    const setRes = await tool.execute({ action: 'set', minBatchChars: 30000, minBatchTurns: 8 })
+    assert.equal(setRes.ok, true)
+    assert.equal(setRes.config.minBatchChars, 30000)
+    assert.equal(setRes.config.minBatchTurns, 8)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

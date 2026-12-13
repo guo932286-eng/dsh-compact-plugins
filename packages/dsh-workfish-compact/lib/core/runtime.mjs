@@ -681,21 +681,34 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       return { executed: false, reason: 'host_compaction_active', tombstones: [] }
     }
 
+    const hasSelectionFilter =
+      options.selectedRanges !== undefined ||
+      Number.isFinite(options.seqStart) ||
+      Number.isFinite(options.seqEnd)
+    const ignoreBatchGate = Boolean(
+      options.ignoreBatchGate ||
+        options.ignoreThreshold ||
+        options.manualTrigger ||
+        options.forceRun ||
+        options.dryRun ||
+        hasSelectionFilter
+    )
+    const enforceBatchGate =
+      Boolean(options.autoTrigger || options.enforceBatchGate) && !ignoreBatchGate
+
     const plan = planCompaction(events, effectiveConfig, {
       ignoreThreshold: Boolean(options.ignoreThreshold),
+      enforceBatchGate,
+      ignoreBatchGate,
       ignoreDisabled: Boolean(options.forceRun),
     })
     dbg(
-      `计划: shouldCompact=${plan.shouldCompact} reason=${plan.reason} activeChars=${plan.activeChars ?? '-'} runs=${plan.runs?.length ?? 0} match=${matchReason}`
+      `计划: shouldCompact=${plan.shouldCompact} reason=${plan.reason} activeChars=${plan.activeChars ?? '-'} runs=${plan.runs?.length ?? 0} match=${matchReason}${plan.batchGate ? ` batch=${plan.batchGate.turnsSinceLastCompact}/${plan.batchGate.minBatchTurns}轮,${plan.batchGate.pendingChars}/${plan.batchGate.minBatchChars}字` : ''}`
     )
     if (!plan.shouldCompact) {
       return { executed: false, reason: plan.reason, plan, tombstones: [] }
     }
 
-    const hasSelectionFilter =
-      options.selectedRanges !== undefined ||
-      Number.isFinite(options.seqStart) ||
-      Number.isFinite(options.seqEnd)
     const selectedRuns = hasSelectionFilter
       ? selectRunsForRange(
           plan.runs,

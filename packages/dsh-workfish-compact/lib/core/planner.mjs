@@ -911,6 +911,54 @@ export function trimBalancedRunEvents(events = []) {
   return events.slice(start, lastZeroIdx + 1)
 }
 
+/**
+ * 统计距离最近一次本插件写入摘要墓碑（surfaceOp: replace）之后已过去多少轮对话。
+ * 用于自动后台压缩的批量积攒冷却门禁，避免每轮挤牙膏式 replace 破坏 Prompt Cache 并导致宿主重复写 request/header。
+ */
+export function computeTurnsSinceLastCompact(sortedEvents = []) {
+  let lastOwnCompactSeq = -1
+  for (let i = sortedEvents.length - 1; i >= 0; i -= 1) {
+    const ev = sortedEvents[i]
+    if (isOwnTombstone(ev) && !isDropTombstone(ev)) {
+      lastOwnCompactSeq = ev.seq
+      break
+    }
+  }
+  if (lastOwnCompactSeq < 0) {
+    return {
+      hasPriorCompact: false,
+      lastOwnCompactSeq: -1,
+      turnsSinceLastCompact: Infinity,
+    }
+  }
+  const hasTurnMarkers = sortedEvents.some(
+    (e) => e.type === 'turn/end' || e.type === 'turn/start'
+  )
+  let turnsSinceLastCompact = 0
+  if (hasTurnMarkers) {
+    for (const ev of sortedEvents) {
+      if (ev.seq <= lastOwnCompactSeq) continue
+      if (ev.type === 'turn/end') turnsSinceLastCompact += 1
+    }
+  } else {
+    for (const ev of sortedEvents) {
+      if (ev.seq <= lastOwnCompactSeq) continue
+      if (
+        ev.type === 'user/message' &&
+        ev.surfaceOp?.op !== 'replace' &&
+        !isMachineNoiseUserEvent(ev)
+      ) {
+        turnsSinceLastCompact += 1
+      }
+    }
+  }
+  return {
+    hasPriorCompact: true,
+    lastOwnCompactSeq,
+    turnsSinceLastCompact,
+  }
+}
+
 export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
   indexDropCarrierOrigins(events)
   const config = normalizeConfig(rawConfig)
@@ -1063,9 +1111,38 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
   })
 
   const maintenanceRuns = tombGroups.filter((g) => g.needsUpdate).map(toMaintenanceRun)
+  const applyBatchGate =
+    Boolean(planOptions?.enforceBatchGate) &&
+    !planOptions?.ignoreThreshold &&
+    !planOptions?.ignoreBatchGate &&
+    (config.minBatchChars > 0 || config.minBatchTurns > 0)
+  const batchState = applyBatchGate
+    ? computeTurnsSinceLastCompact(sorted)
+    : { hasPriorCompact: false, lastOwnCompactSeq: -1, turnsSinceLastCompact: Infinity }
 
   if (activeChars < config.thresholdChars && !planOptions?.ignoreThreshold) {
     if (maintenanceRuns.length > 0) {
+      if (
+        applyBatchGate &&
+        batchState.hasPriorCompact &&
+        config.minBatchTurns > 0 &&
+        batchState.turnsSinceLastCompact < config.minBatchTurns
+      ) {
+        return {
+          shouldCompact: false,
+          reason: 'batch_cooldown',
+          activeChars,
+          thresholdChars: config.thresholdChars,
+          cutoffSeq: -Infinity,
+          runs: [],
+          batchGate: {
+            ...batchState,
+            minBatchTurns: config.minBatchTurns,
+            minBatchChars: config.minBatchChars,
+            pendingChars: 0,
+          },
+        }
+      }
       return {
         shouldCompact: true,
         reason: 'scrub_only',
@@ -1359,6 +1436,65 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
   }
 
   const finalRuns = [...unclaimedMaintenanceRuns, ...runs, ...rollupRuns]
+
+  if (finalRuns.length > 0 && applyBatchGate && batchState.hasPriorCompact) {
+    const pendingChars = [...runs, ...rollupRuns].reduce(
+      (sum, r) => sum + (Number.isFinite(r.rawChars) ? r.rawChars : 0),
+      0
+    )
+    const effectiveMinBatchChars =
+      config.minBatchChars > 0
+        ? Math.min(config.minBatchChars, Math.floor(config.thresholdChars * 0.4))
+        : 0
+    const emergencyChars =
+      effectiveMinBatchChars > 0
+        ? Math.max(effectiveMinBatchChars * 2, 48000)
+        : Math.max(config.thresholdChars, 48000)
+
+    if (
+      config.minBatchTurns > 0 &&
+      batchState.turnsSinceLastCompact < config.minBatchTurns &&
+      pendingChars < emergencyChars
+    ) {
+      return {
+        shouldCompact: false,
+        reason: 'batch_cooldown',
+        activeChars,
+        thresholdChars: config.thresholdChars,
+        cutoffSeq,
+        runs: [],
+        batchGate: {
+          ...batchState,
+          minBatchTurns: config.minBatchTurns,
+          minBatchChars: effectiveMinBatchChars,
+          pendingChars,
+          emergencyChars,
+        },
+      }
+    }
+
+    if (
+      effectiveMinBatchChars > 0 &&
+      pendingChars < effectiveMinBatchChars &&
+      rollupRuns.length === 0
+    ) {
+      return {
+        shouldCompact: false,
+        reason: 'batch_below_min_chars',
+        activeChars,
+        thresholdChars: config.thresholdChars,
+        cutoffSeq,
+        runs: [],
+        batchGate: {
+          ...batchState,
+          minBatchTurns: config.minBatchTurns,
+          minBatchChars: effectiveMinBatchChars,
+          pendingChars,
+          emergencyChars,
+        },
+      }
+    }
+  }
 
   return {
     shouldCompact: finalRuns.length > 0,
@@ -3083,6 +3219,7 @@ export function inspectSessionSurface(events = [], rawConfig = {}, inspectOption
 
   const plan = planCompaction(sorted, effectiveConfig, {
     ignoreThreshold: inspectOptions?.ignoreThreshold !== false,
+    ignoreBatchGate: inspectOptions?.ignoreBatchGate !== false,
     ignoreDisabled: true,
   })
   const filteredRuns = selectRunsForRange(

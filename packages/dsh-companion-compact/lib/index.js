@@ -156,6 +156,14 @@ export const COMPANION_COMPACT_CONFIG_SCHEMA = Object.freeze({
       type: 'integer',
       description: '每轮最多连续压缩的片段数（默认 2，范围 1 到 10）。',
     },
+    minBatchChars: {
+      type: 'integer',
+      description: '自动批量积攒字数门禁（默认 24000，范围 0 到 500000；0 表示关闭）。防止每轮挤牙膏式替换破坏 Prompt Cache 并导致宿主反复重写工具表。',
+    },
+    minBatchTurns: {
+      type: 'integer',
+      description: '自动压缩最小轮次冷却间隔（默认 6，范围 0 到 100；0 表示关闭）。距上次自动压缩未满该轮数时不重复触发（单批暴涨超紧急水位除外）。',
+    },
     rollupEnabled: {
       type: 'boolean',
       description: '是否启用旧摘要二级合拢（将较老的一批小摘要合拢为 1 条阶段记忆总览，默认 true）。',
@@ -270,6 +278,8 @@ export const COMPANION_COMPACT_OUTPUT_SCHEMA = Object.freeze({
         summarizationProvider: { type: 'string' },
         summarizationModel: { type: 'string' },
         maxRunsPerTurn: { type: 'integer' },
+        minBatchChars: { type: 'integer' },
+        minBatchTurns: { type: 'integer' },
         llmTimeoutMs: { type: 'integer' },
         rollupEnabled: { type: 'boolean' },
         rollupMinTombstones: { type: 'integer' },
@@ -576,6 +586,8 @@ export function createConfigToolDefinition({
         if (args.userName !== undefined) patch.userName = args.userName
         if (args.useLlm !== undefined) patch.useLlm = args.useLlm
         if (args.maxRunsPerTurn !== undefined) patch.maxRunsPerTurn = args.maxRunsPerTurn
+        if (args.minBatchChars !== undefined) patch.minBatchChars = args.minBatchChars
+        if (args.minBatchTurns !== undefined) patch.minBatchTurns = args.minBatchTurns
         if (args.rollupEnabled !== undefined) patch.rollupEnabled = args.rollupEnabled
         if (args.rollupMinTombstones !== undefined) {
           patch.rollupMinTombstones = args.rollupMinTombstones
@@ -863,7 +875,7 @@ export function apply(ctx, options = {}) {
             llm: options.llm ?? llmRef.current,
             ...(manual
               ? { manualTrigger: true, ignoreThreshold: Boolean(manual.force) }
-              : {}),
+              : { autoTrigger: true }),
           })
         )
         .catch((err) => {

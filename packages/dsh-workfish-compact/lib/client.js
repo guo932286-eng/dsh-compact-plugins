@@ -254,6 +254,8 @@
             summarizationProvider: cfg.summarizationProvider ?? '',
             summarizationModel: cfg.summarizationModel ?? '',
             maxRunsPerTurn: String(cfg.maxRunsPerTurn ?? 2),
+            minBatchChars: String(cfg.minBatchChars ?? 24000),
+            minBatchTurns: String(cfg.minBatchTurns ?? 6),
             llmTimeoutMs: String(cfg.llmTimeoutMs ?? 45000),
             rollupEnabled: cfg.rollupEnabled !== false,
             rollupMinTombstones: String(cfg.rollupMinTombstones ?? 12),
@@ -2878,6 +2880,24 @@
                       onChange: (e) => setDraft({ ...draft, maxRunsPerTurn: e.target.value }),
                     }),
                   ]),
+                  h('div', { className: 'dcc-field', key: 'mbc' }, [
+                    h('label', null, '批量积攒字数门禁（0=关闭，默认 24000 · 护 KV Cache 防卡顿）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.minBatchChars,
+                      onChange: (e) => setDraft({ ...draft, minBatchChars: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'mbt' }, [
+                    h('label', null, '自动压缩最小轮次冷却（0=关闭，默认 6 轮）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.minBatchTurns,
+                      onChange: (e) => setDraft({ ...draft, minBatchTurns: e.target.value }),
+                    }),
+                  ]),
                   h('div', { className: 'dcc-field' + (draft.useLlm ? '' : ' muted'), key: 'tm' }, [
                     h('label', null, '单次摘要超时（毫秒 · 仅模型生效）'),
                     h('input', {
@@ -3067,6 +3087,8 @@
                             summarizationProvider: draft.summarizationProvider,
                             summarizationModel: draft.summarizationModel,
                             maxRunsPerTurn: Number(draft.maxRunsPerTurn),
+                            minBatchChars: Number(draft.minBatchChars),
+                            minBatchTurns: Number(draft.minBatchTurns),
                             llmTimeoutMs: Number(draft.llmTimeoutMs),
                             rollupEnabled: draft.rollupEnabled,
                             rollupMinTombstones: Number(draft.rollupMinTombstones),

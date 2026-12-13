@@ -232,6 +232,10 @@ function buildConfigPatch(body = {}) {
   if (replySentenceLimit !== undefined) patch.replySentenceLimit = replySentenceLimit
   const maxRunsPerTurn = toOptNumber(body.maxRunsPerTurn)
   if (maxRunsPerTurn !== undefined) patch.maxRunsPerTurn = maxRunsPerTurn
+  const minBatchChars = toOptNumber(body.minBatchChars)
+  if (minBatchChars !== undefined) patch.minBatchChars = minBatchChars
+  const minBatchTurns = toOptNumber(body.minBatchTurns)
+  if (minBatchTurns !== undefined) patch.minBatchTurns = minBatchTurns
   const llmTimeoutMs = toOptNumber(body.llmTimeoutMs)
   if (llmTimeoutMs !== undefined) patch.llmTimeoutMs = llmTimeoutMs
   if (typeof body.rollupEnabled === 'boolean') patch.rollupEnabled = body.rollupEnabled

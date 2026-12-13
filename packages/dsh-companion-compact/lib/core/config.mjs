@@ -32,6 +32,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   summarizationProvider: '',
   summarizationModel: '',
   maxRunsPerTurn: 2,
+  minBatchChars: 24000,
+  minBatchTurns: 6,
   llmTimeoutMs: 45000,
   rollupEnabled: true,
   rollupMinTombstones: 12,
@@ -252,6 +254,8 @@ export function normalizeConfig(raw = {}) {
         ? src.summarizationModel.trim().slice(0, 120)
         : DEFAULT_CONFIG.summarizationModel,
     maxRunsPerTurn: toFiniteInt(src.maxRunsPerTurn, DEFAULT_CONFIG.maxRunsPerTurn, 1, 10),
+    minBatchChars: toFiniteInt(src.minBatchChars, DEFAULT_CONFIG.minBatchChars, 0, 500000),
+    minBatchTurns: toFiniteInt(src.minBatchTurns, DEFAULT_CONFIG.minBatchTurns, 0, 100),
     llmTimeoutMs: toFiniteInt(src.llmTimeoutMs, DEFAULT_CONFIG.llmTimeoutMs, 5000, 180000),
     rollupEnabled:
       typeof src.rollupEnabled === 'boolean' ? src.rollupEnabled : DEFAULT_CONFIG.rollupEnabled,

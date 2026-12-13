@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-14（v1.0.12）
+
+- **双插件统一升级至 `dsh-companion-compact@0.2.5` / `dsh-workfish-compact@0.2.5`（自动批量积攒冷却门禁：护 Prompt Cache、防长会话文件膨胀与卡顿）**：
+  - **根因背景**：当超长会话的历史摘要与活跃节点使 `activeChars` 常年高于 `thresholdChars` 时，旧版在每轮 `turn/end` 都会挤牙膏式执行 1–2 次 `surfaceOp: replace`（含 `scrub_only` 绕过阈值触发）。在 DSH 宿主中，每次 `surface` 替换不仅会打断模型侧 Prompt Cache（KV Cache）前缀，还会促使 `dsh-agent-loop` 追加一条完整的 `request/header (reason: "series")`（含全部工具定义），长期累积会使本地 `.zstd` 会话文件膨胀数十 MB 并拖慢加载与扫描。
+  - **新增两项自动批量门禁配置（默认开启，已接入工具 Schema、Web API 与网页工作台）**：
+    - `minBatchTurns`（默认 **`6`** 轮，范围 `0–100`，`0` 关闭）：自动后台压缩距上次本插件写入摘要未满该轮数时进入冷却（`reason: "batch_cooldown"`），同时抑制冷却期内的 `scrub_only` 维护性微调；
+    - `minBatchChars`（默认 **`24000`** 字，范围 `0–500000`，`0` 关闭，自动按 `min(minBatchChars, floor(thresholdChars * 0.4))` 自适应）：轮次满后若保护线前待压新增内容仍过少则继续积攒（`reason: "batch_below_min_chars"`），攒够一批一次性合成较高质量的大段摘要，显著减少碎墓碑、`surfaceOp: replace` 与重复 `request/header` 次数。
+  - **逃生与免拦截护栏**：首次越过阈值（尚无历史墓碑）直接放行；单批待压字数冲破紧急水位（`≥ max(effectiveMinBatchChars * 2, 48000)`）立即放行防止撑爆上下文；手动压缩、`compact_now`、工作台预览与选区压缩均不受冷却门禁限制。
+  - **测试覆盖**：双插件新增批量积攒冷却门禁全分支回归测试（`dsh-companion-compact` 26/26、`dsh-workfish-compact` 17/17 全部通过）。
+
 ## 2026-12-13（v1.0.11）
 
 - **双插件统一升级至 `dsh-companion-compact@0.2.4` / `dsh-workfish-compact@0.2.4`（适配 DSH `0.3.0-rc.1` 与 `0.2.x` 双版本兼容）**：
