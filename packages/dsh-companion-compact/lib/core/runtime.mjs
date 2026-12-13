@@ -386,7 +386,18 @@ async function resolveLiveEventsOnly(ctx, session, sessionId, customGetEvents, d
     return Array.isArray(got) ? got : null
   }
 
-  // 优先读取 DSH 0.2 原生 snapshotEvents（返回只读冻结快照，只做浅数组拷贝不修改原对象）
+  // 优先读取 DSH 0.3+ 异步 readEvents()，回退 0.2.x 原生 snapshotEvents（只读浅数组拷贝不修改原对象）
+  if (typeof session?.readEvents === 'function') {
+    try {
+      const read = await session.readEvents()
+      if (Array.isArray(read) && read.length > 0) {
+        return [...read]
+      }
+    } catch {
+      // 回落到 snapshotEvents 或其余读取路径
+    }
+  }
+
   if (typeof session?.snapshotEvents === 'function') {
     try {
       const snap = session.snapshotEvents()

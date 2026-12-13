@@ -1288,50 +1288,113 @@ async function dispatch(req, res, ctx, options = {}) {
   return send(res, 200, { ok: true, data: data ?? null })
 }
 
+function verifyHostAccess(ctx, req, peer) {
+  if (peer && typeof peer === 'object') {
+    if (peer.signal?.aborted) {
+      return {
+        status: 401,
+        code: 'unauthenticated',
+        error: 'unauthorized',
+      }
+    }
+    return null
+  }
+  let conn = null
+  try {
+    conn = safeGet(ctx, 'connection')
+  } catch {
+    conn = null
+  }
+  if (!conn) {
+    return {
+      status: 503,
+      code: 'connection-unavailable',
+      error: 'connection service unavailable',
+    }
+  }
+  if (typeof conn.admit === 'function') {
+    let decision
+    try {
+      const host = getHeader(req, 'host').trim() || '127.0.0.1'
+      const fullUrl = new URL(String(req?.url || '/'), `http://${host}`).href
+      decision = conn.admit({
+        headers: req?.headers || {},
+        method: String(req?.method || 'GET').toUpperCase(),
+        url: fullUrl,
+        transport: 'http',
+        socket: req?.socket,
+      })
+    } catch {
+      return {
+        status: 503,
+        code: 'trust-check-failed',
+        error: 'trust check failed',
+      }
+    }
+    if (decision && typeof decision === 'object' && 'rejection' in decision && decision.rejection) {
+      const code =
+        typeof decision.rejection === 'number' && decision.rejection >= 400
+          ? decision.rejection
+          : Number(decision.rejection?.status) >= 400
+            ? Number(decision.rejection.status)
+            : 403
+      return {
+        status: code,
+        code: code === 401 ? 'unauthenticated' : 'rejected',
+        error: code === 401 ? 'unauthorized' : 'forbidden',
+      }
+    }
+    if (!decision?.peer || decision.peer.signal?.aborted) {
+      return {
+        status: 401,
+        code: 'unauthenticated',
+        error: 'unauthorized',
+      }
+    }
+    return null
+  }
+  if (typeof conn.requestRejection !== 'function') {
+    return {
+      status: 503,
+      code: 'trust-check-unavailable',
+      error: 'host requestRejection unavailable',
+    }
+  }
+  let rejection
+  try {
+    rejection = conn.requestRejection(req)
+  } catch {
+    return {
+      status: 503,
+      code: 'trust-check-failed',
+      error: 'trust check failed',
+    }
+  }
+  if (rejection) {
+    const code =
+      typeof rejection === 'number'
+        ? rejection
+        : Number(rejection?.status) >= 400
+          ? Number(rejection.status)
+          : 403
+    return {
+      status: code,
+      code: code === 401 ? 'unauthenticated' : 'rejected',
+      error: code === 401 ? 'unauthorized' : 'forbidden',
+    }
+  }
+  return null
+}
+
 function makeGuarded(ctx) {
   return function guarded(handler) {
-    return async function guardedHandler(req, res) {
-      let conn = null
-      try {
-        conn = safeGet(ctx, 'connection')
-      } catch {
-        conn = null
-      }
-      if (!conn) {
-        return send(res, 503, {
+    return async function guardedHandler(req, res, peer) {
+      const authErr = verifyHostAccess(ctx, req, peer)
+      if (authErr) {
+        return send(res, authErr.status, {
           ok: false,
-          code: 'connection-unavailable',
-          error: 'connection service unavailable',
-        })
-      }
-      if (typeof conn.requestRejection !== 'function') {
-        return send(res, 503, {
-          ok: false,
-          code: 'trust-check-unavailable',
-          error: 'host requestRejection unavailable',
-        })
-      }
-      let rejection
-      try {
-        rejection = conn.requestRejection(req)
-      } catch {
-        return send(res, 503, {
-          ok: false,
-          code: 'trust-check-failed',
-          error: 'trust check failed',
-        })
-      }
-      if (rejection) {
-        const code =
-          typeof rejection === 'number'
-            ? rejection
-            : Number(rejection?.status) >= 400
-              ? Number(rejection.status)
-              : 403
-        return send(res, code, {
-          ok: false,
-          code: code === 401 ? 'unauthenticated' : 'rejected',
-          error: code === 401 ? 'unauthorized' : 'forbidden',
+          code: authErr.code,
+          error: authErr.error,
         })
       }
       try {

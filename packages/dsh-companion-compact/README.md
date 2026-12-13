@@ -1,6 +1,6 @@
 # dsh-companion-compact
 
-适用于 **DSH 0.2.x（Node 22.15+）** 的通用陪伴 / 养鱼长对话短期记忆压缩插件。零第三方依赖，不侵入其他插件源码，跨 Windows / macOS / Linux / Android `dsh-go` 通用。
+适用于 **DSH 0.2.x / 0.3.x（Node 22.15+）** 的通用陪伴 / 养鱼长对话短期记忆压缩插件。零第三方依赖，不侵入其他插件源码，跨 Windows / macOS / Linux / Android `dsh-go` 通用。
 
 ---
 
@@ -49,7 +49,7 @@
 
 ## 安装方法
 
-> 要求：DSH `>=0.2.0-rc.2 <0.3.0-0`，Node.js `>=22.15.0`（低版本 Node 22.0–22.14 会自动降级为仅压缩内存活跃事件，无法回读 `.zstd` 冷历史文件）。
+> 要求：DSH `>=0.2.0-rc.2 <0.4.0-0`，Node.js `>=22.15.0`（低版本 Node 22.0–22.14 会自动降级为仅压缩内存活跃事件，无法回读 `.zstd` 冷历史文件）。
 
 ### 方式一：下载 Release `.tgz` 离线包安装（推荐）
 
@@ -59,7 +59,7 @@
 下载后执行：
 
 ```sh
-dsh plugin --profile web add ./dsh-companion-compact-0.2.3.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.2.4.tgz
 ```
 
 ### 方式二：从本地目录链接安装
@@ -90,7 +90,7 @@ dsh plugin --profile web add dsh-companion-compact
    - 支持直接开关总控与「切为仅手动 / 开启自动触发」、绑定/排除当前会话与切换常用档位。
 3. **对话工具 `companion_compact_config`**：在聊天里让助手操作**当前对话会话**
    - 支持 `action`: `status` / `on` / `off` / `bind` / `unbind` / `bind_workdir` / `unbind_workdir` / `set` / `compact_now` / `recall` / `self_check`；网页设置页与手机面板均支持「自检 2k / 2轮」快捷档位与「一键自检」（零 Token 只读验机）。
-   - **安全边界**：模型可调用工具中的 `compact_now`、`recall`、`bind`、`unbind` 与 `bind_workdir` / `unbind_workdir` 严格锁定仅允许读写**当前对话会话及其所属工作区**，且 `set` 禁止模型改写 `targetMode`、`summaryPrompt`、`summarizationProvider`、`summarizationModel` 与 `ignoreSourceKinds`；跨会话统一管理、跨会话检视/回查与高敏感路由配置保留给受 `connection.requestRejection`、同源校验与 `Content-Type: application/json` 护栏保护的网页工作台。
+   - **安全边界**：模型可调用工具中的 `compact_now`、`recall`、`bind`、`unbind` 与 `bind_workdir` / `unbind_workdir` 严格锁定仅允许读写**当前对话会话及其所属工作区**，且 `set` 禁止模型改写 `targetMode`、`summaryPrompt`、`summarizationProvider`、`summarizationModel` 与 `ignoreSourceKinds`；跨会话统一管理、跨会话检视/回查与高敏感路由配置保留给受宿主 `WebServer` 认证与 `connection.admit` / `requestRejection`、同源校验及 `Content-Type: application/json` 护栏保护的网页工作台。
    - *提示*：如果使用 `@ssamurias/dsh-fish` 且开启了 `tools.restrict: true`，需在 `tools.allow` 中放行 `companion_compact_config` 才能通过对话调用该工具（不放行也不影响自动压缩本身及网页/手机面板操作）。
 
 ---

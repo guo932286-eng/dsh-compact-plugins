@@ -1,6 +1,6 @@
 # DSH Compact Plugins
 
-面向 **DeepSeek Harness (DSH 0.2.x · Node 22.15+)** 的长对话非破坏性记忆压缩插件套件，零第三方依赖，跨 Windows / macOS / Linux / Android `dsh-go` 通用。
+面向 **DeepSeek Harness (DSH 0.2.x / 0.3.x · Node 22.15+)** 的长对话非破坏性记忆压缩插件套件，零第三方依赖，跨 Windows / macOS / Linux / Android `dsh-go` 通用。
 
 - **GitHub 主仓库**：[guo932286-eng/dsh-compact-plugins](https://github.com/guo932286-eng/dsh-compact-plugins)（[GitHub Releases](https://github.com/guo932286-eng/dsh-compact-plugins/releases)）
 - **Gitee 国内镜像（免梯子直链）**：[guo-yuxuan123456/dsh-compact-plugins](https://gitee.com/guo-yuxuan123456/dsh-compact-plugins)（[Gitee 发行版下载](https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases)）
@@ -9,8 +9,8 @@
 
 | 插件 | 版本 | 适合人群 | 核心取舍 |
 | :--- | :--- | :--- | :--- |
-| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.2.3` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，并均衡保留角色关键判断与回应 |
-| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.2.3` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
+| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.2.4` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，并均衡保留角色关键判断与回应 |
+| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.2.4` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
 
 > **使用提示**：两款插件配置目录、路由、工具名与面板完全独立；但请**不要在同一条会话上同时开启两套自动压缩**（可在网页工作台按会话绑定/排除各自负责的窗口）。
 
@@ -58,9 +58,9 @@
 下载后执行安装（二选一）：
 
 ```bash
-dsh plugin --profile web add ./dsh-companion-compact-0.2.3.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.2.4.tgz
 # 或
-dsh plugin --profile web add ./dsh-workfish-compact-0.2.3.tgz
+dsh plugin --profile web add ./dsh-workfish-compact-0.2.4.tgz
 ```
 
 ### 方式二：从 npm 安装（发布 npm 后支持，国内走 npmmirror 免梯子）

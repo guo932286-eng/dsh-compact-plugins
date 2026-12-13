@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-13（v1.0.11）
+
+- **双插件统一升级至 `dsh-companion-compact@0.2.4` / `dsh-workfish-compact@0.2.4`（适配 DSH `0.3.0-rc.1` 与 `0.2.x` 双版本兼容）**：
+  - **Manifest 兼容门禁放宽至 `<0.4.0-0`**：`dsh-companion-compact` 声明 `>=0.2.0-rc.2 <0.4.0-0`、`dsh-workfish-compact` 声明 `>=0.2.1-rc.2 <0.4.0-0`，并同步 `dsh.compatibility.dsh`，避免在 DSH `0.3.0-alpha.1` / `0.3.0-rc.1` 下被 `app-boot` 拦截跳过。
+  - **Web API 鉴权双版本适配**：`DSH 0.3.0-rc.1` 的 `HostConnectionService` 删除了 `connection.requestRejection(req)`，改为由 `WebServer` (`auth: 'required'`) 注入第 3 参数 `peer` 并提供 `connection.admit(request)`。`web-api.mjs` 改为优先校验传入 `peer`（含 `peer.signal?.aborted`）与 `connection.admit()`，再兼容回退 `connection.requestRejection(req)`，缺失时仍严格 fail-closed 返回 `503`。
+  - **会话读取 / 模型探测 / 工具声明对齐 `0.3.0-rc.1`**：
+    - `resolveLiveEventsOnly` 与 `listSessions` 异步路径优先调用 `session.readEvents()`，再回退 `snapshotEvents()`；
+    - `llm-summarizer.mjs` 回退分支优先调用 `llm.resolveModelInfo(provider, model, signal)`；
+    - 工具定义新增 `host: 'independent'`，兼容远程执行宿主场景。
+  - **验证说明**：已完成与 DSH `0.3.0-rc.1`（`bb6cdc3`）源码契约逐项核对、双版本鉴权与 `readEvents` 单测回归，以及在已安装 `0.2.2-rc.1` 宿主上通过隔离 `DSH_HOME` 运行 `--dump-config` 组合验证。
+
 ## 2026-12-11（v1.0.10）
 
 - **双插件统一升级至 `dsh-companion-compact@0.2.3` / `dsh-workfish-compact@0.2.3`（0 Token 清理不再留下空 user 消息）**：

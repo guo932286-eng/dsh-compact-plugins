@@ -352,6 +352,7 @@ export function createConfigToolDefinition({
 
   return {
     name: 'companion_compact_config',
+    host: 'independent',
     description:
       '管理通用陪伴短期记忆压缩插件（dsh-companion-compact）并支持回查原话：当上下文里的 [短期记忆摘要 seq A-B] 或 [阶段记忆总览 seq A-B] 太简略时，可调用 action="recall"（传 startSeq/endSeq 或 query）只读翻回本会话原始对话；也支持状态查询、只读健康自检（self_check）、一键开关、绑定/排除当前会话与目录、调整阈值/二级合拢参数以及排队立即压缩。',
     parameters: COMPANION_COMPACT_CONFIG_SCHEMA,

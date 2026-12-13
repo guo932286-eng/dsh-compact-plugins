@@ -364,7 +364,9 @@ export function createHostLlmSummarizer({
         } else {
           let modelInfo = null
           try {
-            if (typeof llm.resolveModel === 'function') {
+            if (typeof llm.resolveModelInfo === 'function') {
+              modelInfo = await llm.resolveModelInfo(route.provider, route.model, ac.signal)
+            } else if (typeof llm.resolveModel === 'function') {
               modelInfo = await llm.resolveModel(route.provider, route.model)
             } else if (typeof llm.getModelInfo === 'function') {
               modelInfo = await llm.getModelInfo(route.provider, route.model)

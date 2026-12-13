@@ -4440,3 +4440,104 @@ test('0.2.3 排毒落盘（真实 DSH 宿主 Session + V4 重载契约）', asyn
     },
   })
 })
+
+test('0.2.4 DSH 0.3.0-rc.1 双版本契约：peer 鉴权 / connection.admit / readEvents / host:independent', async () => {
+  const tmpDir = createTempDir()
+  try {
+    const dshHome = path.join(tmpDir, '.dsh')
+    const configPath = path.join(dshHome, 'companion-compact', 'config.json')
+    saveConfig({ enabled: true }, configPath)
+
+    // 1. WebServer 传入有效 peer（无 requestRejection）-> 200
+    const peerHandler = createHandler({ get: () => null }, { configPath, dshHome })
+    const invokeWithPeer = async (peer) => {
+      const req = new EventEmitter()
+      req.method = 'GET'
+      req.url = '/companion-compact/api/status'
+      req.headers = { host: '127.0.0.1' }
+      let status = 0
+      let raw = ''
+      const res = {
+        writableEnded: false,
+        writeHead(code) {
+          status = code
+        },
+        end(chunk) {
+          raw += String(chunk || '')
+          this.writableEnded = true
+        },
+      }
+      const p = peerHandler(req, res, peer)
+      req.emit('end')
+      await p
+      return { status, json: JSON.parse(raw || '{}') }
+    }
+
+    const okAc = new AbortController()
+    const rPeerOk = await invokeWithPeer({ principal: { kind: 'local' }, signal: okAc.signal })
+    assert.equal(rPeerOk.status, 200)
+    assert.equal(rPeerOk.json.ok, true)
+
+    // peer.signal aborted -> 401
+    const abortedAc = new AbortController()
+    abortedAc.abort()
+    const rPeerAborted = await invokeWithPeer({ principal: { kind: 'local' }, signal: abortedAc.signal })
+    assert.equal(rPeerAborted.status, 401)
+
+    // 2. 无 peer 时优先使用 connection.admit() (DSH 0.3.0+)
+    const admitCalls = []
+    const admitOkHandler = createHandler(
+      {
+        get: (k) =>
+          k === 'connection'
+            ? {
+                admit: (reqInfo) => {
+                  admitCalls.push(reqInfo)
+                  return { peer: { principal: { kind: 'local' }, signal: okAc.signal } }
+                },
+              }
+            : null,
+      },
+      { configPath, dshHome }
+    )
+    const rAdmitOk = await mockHttpCall(admitOkHandler, 'GET', '/companion-compact/api/status')
+    assert.equal(rAdmitOk.status, 200)
+    assert.equal(admitCalls.length, 1)
+    assert.equal(admitCalls[0].transport, 'http')
+
+    const admitDenyHandler = createHandler(
+      { get: (k) => (k === 'connection' ? { admit: () => ({ rejection: 403 }) } : null) },
+      { configPath, dshHome }
+    )
+    const rAdmitDeny = await mockHttpCall(admitDenyHandler, 'GET', '/companion-compact/api/status')
+    assert.equal(rAdmitDeny.status, 403)
+
+    // 3. 工具定义声明 host: 'independent' 且异步会话事件优先 readEvents()
+    const toolDef = createConfigToolDefinition({
+      configPath,
+      dshHome,
+    })
+    assert.equal(toolDef.host, 'independent')
+
+    let readEventsCalled = false
+    const readEventsSess = {
+      id: 'session-readevents-check',
+      header: { version: 4, id: 'session-readevents-check', createdAt: Date.now(), isSeeded: false },
+      async readEvents() {
+        readEventsCalled = true
+        return [
+          { seq: 0, type: 'user/message', surfaceOp: 'append', time: 1, data: { id: 'u0', role: 'user', content: [{ type: 'text', text: '测试原话读回' }], source: { kind: 'user' } } },
+        ]
+      },
+    }
+    const recalled = await toolDef.execute(
+      { action: 'recall', startSeq: 0, endSeq: 0 },
+      { agent: { session: readEventsSess } }
+    )
+    assert.equal(readEventsCalled, true)
+    assert.equal(recalled.ok, true)
+    assert.match(recalled.recall.text, /测试原话读回/)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

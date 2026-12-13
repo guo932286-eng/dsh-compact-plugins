@@ -3412,3 +3412,115 @@ test('0.2.3 排毒落盘（真实 DSH 宿主 Session + V4 重载契约）', asyn
     },
   })
 })
+
+test('0.2.4 DSH 0.3.0-rc.1 双版本契约：peer 鉴权 / connection.admit / readEvents / host:independent', async () => {
+  const tmpDir = createTempDir()
+  try {
+    const dshHome = path.join(tmpDir, '.dsh')
+    const configPath = path.join(dshHome, 'workfish-compact', 'config.json')
+    saveConfig({ enabled: true }, configPath)
+
+    // 1. WebServer 传入有效 peer（无 requestRejection）-> 200
+    const peerHandler = createHandler({ get: () => null }, { configPath, dshHome })
+    const invokeWithPeer = async (peer) => {
+      const req = new EventEmitter()
+      req.method = 'GET'
+      req.url = '/workfish-compact/api/status'
+      req.headers = { host: '127.0.0.1' }
+      let statusCode = 0
+      let rawBody = ''
+      const res = {
+        writableEnded: false,
+        writeHead(code) {
+          statusCode = code
+        },
+        end(chunk) {
+          rawBody += String(chunk || '')
+          this.writableEnded = true
+        },
+      }
+      const p = peerHandler(req, res, peer)
+      req.emit('end')
+      await p
+      return { statusCode, body: JSON.parse(rawBody || '{}') }
+    }
+
+    const okAc = new AbortController()
+    const rPeerOk = await invokeWithPeer({ principal: { kind: 'local' }, signal: okAc.signal })
+    assert.equal(rPeerOk.statusCode, 200)
+    assert.equal(rPeerOk.body.ok, true)
+
+    // peer.signal aborted -> 401
+    const abortedAc = new AbortController()
+    abortedAc.abort()
+    const rPeerAborted = await invokeWithPeer({ principal: { kind: 'local' }, signal: abortedAc.signal })
+    assert.equal(rPeerAborted.statusCode, 401)
+
+    // 2. 无 peer 时优先使用 connection.admit() (DSH 0.3.0+)
+    const invokeNoPeer = async (handler) => {
+      const req = new EventEmitter()
+      req.method = 'GET'
+      req.url = '/workfish-compact/api/status'
+      req.headers = { host: '127.0.0.1' }
+      let statusCode = 0
+      let rawBody = ''
+      const res = {
+        writableEnded: false,
+        writeHead(code) {
+          statusCode = code
+        },
+        end(chunk) {
+          rawBody += String(chunk || '')
+          this.writableEnded = true
+        },
+      }
+      const p = handler(req, res)
+      req.emit('end')
+      await p
+      return { statusCode, body: JSON.parse(rawBody || '{}') }
+    }
+    const admitOkHandler = createHandler(
+      {
+        get: (k) =>
+          k === 'connection'
+            ? { admit: () => ({ peer: { principal: { kind: 'local' }, signal: okAc.signal } }) }
+            : null,
+      },
+      { configPath, dshHome }
+    )
+    const rAdmitOk = await invokeNoPeer(admitOkHandler)
+    assert.equal(rAdmitOk.statusCode, 200)
+
+    const admitDenyHandler = createHandler(
+      { get: (k) => (k === 'connection' ? { admit: () => ({ rejection: 403 }) } : null) },
+      { configPath, dshHome }
+    )
+    const rAdmitDeny = await invokeNoPeer(admitDenyHandler)
+    assert.equal(rAdmitDeny.statusCode, 403)
+
+    // 3. 工具定义声明 host: 'independent' 且异步会话事件优先 readEvents()
+    const toolDef = createConfigToolDefinition({ configPath, dshHome })
+    assert.equal(toolDef.host, 'independent')
+
+    let readEventsCalled = false
+    const readEventsSess = {
+      id: 'session-workfish-readevents',
+      header: { version: 4, id: 'session-workfish-readevents', createdAt: Date.now(), isSeeded: false },
+      async readEvents() {
+        readEventsCalled = true
+        return [
+          { seq: 0, type: 'user/message', surfaceOp: 'append', time: 1, data: { id: 'u0', role: 'user', content: [{ type: 'text', text: '工具鱼回查测试原话' }], source: { kind: 'user' } } },
+        ]
+      },
+    }
+    const recalled = await toolDef.execute(
+      { action: 'recall', startSeq: 0, endSeq: 0 },
+      { agent: { session: readEventsSess } }
+    )
+    assert.equal(readEventsCalled, true)
+    assert.equal(recalled.ok, true)
+    assert.match(recalled.recall.text, /工具鱼回查测试原话/)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

@@ -450,8 +450,11 @@ export async function listSessions(ctx, options = {}) {
         let nextProvider = existing.provider
         let nextModel = existing.model
         if (needRoute || !nextTitle) {
-          const snap = live?.snapshotEvents?.()
-          const events = Array.isArray(snap) ? snap : snap?.events ?? []
+          const raw =
+            typeof live?.readEvents === 'function'
+              ? await live.readEvents()
+              : live?.snapshotEvents?.()
+          const events = Array.isArray(raw) ? raw : raw?.events ?? []
           if (needRoute) {
             const route = extractRouteFromEvents(events)
             nextProvider = nextProvider || route.provider

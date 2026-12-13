@@ -371,6 +371,7 @@ export function createConfigToolDefinition({
 
   return {
     name: 'workfish_compact_config',
+    host: 'independent',
     description:
       '管理工具鱼（干活+陪伴双轨）短期记忆压缩插件（dsh-workfish-compact）并支持回查原话：当上下文里的 [短期记忆摘要 seq A-B] 或 [阶段记忆总览 seq A-B] 太简略时，可调用 action="recall"（传 startSeq/endSeq 或 query）只读翻回本会话原始对话；也支持只读健康自检（self_check）、切换 hybrid/work/companion 档位、状态查询、绑定/排除当前会话与目录及排队立即压缩。',
     parameters: WORKFISH_COMPACT_CONFIG_SCHEMA,
