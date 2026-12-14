@@ -16,6 +16,7 @@ import {
   normalizeDirPath,
   normalizeSid,
   resolveConfigPath,
+  resolveDefaultColdArchiveRoot,
   resolveDshHome,
   resolveStateDir,
   resolveSummaryConfigPriority,
@@ -23,8 +24,14 @@ import {
   unbindSessionInConfig,
 } from './core/config.mjs'
 import {
+  listColdArchives,
+  readColdArchive,
+  resolveColdArchiveRoot,
+} from './core/cold-archive.mjs'
+import {
   inspectSessionSurface,
   inspectTailSurface,
+  planColdArchive,
   recallRawEvents,
   redactSensitiveText,
 } from './core/planner.mjs'
@@ -32,6 +39,7 @@ import {
   getInFlightSet,
   readSessionFileEvents,
   resolveSessionEvents,
+  runColdArchiveForSession,
   runCompactionForSession,
   runTailPruneForSession,
 } from './core/runtime.mjs'
@@ -249,6 +257,22 @@ function buildConfigPatch(body = {}) {
   if (rollupBatchSize !== undefined) patch.rollupBatchSize = rollupBatchSize
   const rollupMaxSummaryChars = toOptNumber(body.rollupMaxSummaryChars)
   if (rollupMaxSummaryChars !== undefined) patch.rollupMaxSummaryChars = rollupMaxSummaryChars
+  if (typeof body.coldArchiveEnabled === 'boolean') {
+    patch.coldArchiveEnabled = body.coldArchiveEnabled
+  }
+  const coldArchiveTriggerChars = toOptNumber(body.coldArchiveTriggerChars)
+  if (coldArchiveTriggerChars !== undefined) {
+    patch.coldArchiveTriggerChars = coldArchiveTriggerChars
+  }
+  const coldArchiveKeepRecent = toOptNumber(body.coldArchiveKeepRecent)
+  if (coldArchiveKeepRecent !== undefined) patch.coldArchiveKeepRecent = coldArchiveKeepRecent
+  const coldArchiveBatchSize = toOptNumber(body.coldArchiveBatchSize)
+  if (coldArchiveBatchSize !== undefined) patch.coldArchiveBatchSize = coldArchiveBatchSize
+  const coldArchiveMaxImpressionChars = toOptNumber(body.coldArchiveMaxImpressionChars)
+  if (coldArchiveMaxImpressionChars !== undefined) {
+    patch.coldArchiveMaxImpressionChars = coldArchiveMaxImpressionChars
+  }
+  if (typeof body.coldArchiveDir === 'string') patch.coldArchiveDir = body.coldArchiveDir
 
   if (typeof body.assistantName === 'string') patch.assistantName = body.assistantName
   if (typeof body.userName === 'string') patch.userName = body.userName
@@ -1133,6 +1157,216 @@ const ROUTES = [
         fs.writeFileSync(logPath, '', 'utf8')
       }
       return { cleared: true, logPath: maskDisplayPath(logPath, dshHome) }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/session\/archives$/,
+    async run({ ctx, url, options }) {
+      const rawSid = String(url.searchParams.get('sessionId') ?? '').trim()
+      const sid = normalizeSid(rawSid)
+      if (!sid) {
+        return errResult(400, 'missing-session-id', '缺少有效的 sessionId')
+      }
+      const query = String(url.searchParams.get('query') ?? '').trim()
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
+      const config = loadConfig(resolveConfigPath(ctx, options))
+      const defaultRoot = resolveDefaultColdArchiveRoot(ctx, { ...options, dshHome })
+      const rootDir = resolveColdArchiveRoot(defaultRoot, config)
+      const listed = listColdArchives(rootDir, rawSid, { query, limit: 80 })
+      const { events } = await loadReadOnlySessionSnapshot(ctx, rawSid, options)
+      const plan =
+        events.length > 0
+          ? planColdArchive(events, config, { manualTrigger: true })
+          : {
+              shouldArchive: false,
+              reason: 'no_events',
+              warmSummaryCount: 0,
+              warmSummaryChars: 0,
+              coldArchiveCount: 0,
+              triggerChars: config.coldArchiveTriggerChars,
+              keepRecent: config.coldArchiveKeepRecent,
+              batches: [],
+            }
+      return {
+        sessionId: rawSid,
+        archiveDir: maskDisplayPath(listed.sessionDir || rootDir, dshHome),
+        totalCount: listed.totalCount,
+        matchedCount: listed.matchedCount ?? listed.entries.length,
+        totalRawChars: listed.totalRawChars,
+        entries: listed.entries,
+        plan: {
+          shouldArchive: Boolean(plan.shouldArchive),
+          reason: plan.reason,
+          warmSummaryCount: plan.warmSummaryCount,
+          warmSummaryChars: plan.warmSummaryChars,
+          coldArchiveCount: plan.coldArchiveCount,
+          triggerChars: plan.triggerChars,
+          keepRecent: plan.keepRecent,
+          batchCount: plan.batches.length,
+          totalCandidateChars: plan.batches.reduce((s, b) => s + Number(b.rawChars || 0), 0),
+          batches: plan.batches.map((b) => ({
+            startSeq: b.startSeq,
+            endSeq: b.endSeq,
+            displayStartSeq: b.displayStartSeq,
+            displayEndSeq: b.displayEndSeq,
+            itemCount: b.itemCount,
+            rawChars: b.rawChars,
+          })),
+        },
+      }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/session\/archive\/read$/,
+    async run({ ctx, url, options }) {
+      const rawSid = String(url.searchParams.get('sessionId') ?? '').trim()
+      const sid = normalizeSid(rawSid)
+      if (!sid) {
+        return errResult(400, 'missing-session-id', '缺少有效的 sessionId')
+      }
+      const archiveId = String(url.searchParams.get('archiveId') ?? '').trim()
+      const query = String(url.searchParams.get('query') ?? '').trim()
+      const maxChars = parseOptInt(url.searchParams.get('maxChars'))
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
+      const config = loadConfig(resolveConfigPath(ctx, options))
+      const defaultRoot = resolveDefaultColdArchiveRoot(ctx, { ...options, dshHome })
+      const rootDir = resolveColdArchiveRoot(defaultRoot, config)
+      const res = readColdArchive(rootDir, rawSid, {
+        archiveId,
+        query,
+        ...(maxChars !== undefined ? { maxChars } : {}),
+      })
+      if (!res.ok) {
+        return errResult(400, 'archive-read-failed', res.error || '读取冷归档失败')
+      }
+      return res
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/session\/archive$/,
+    async run({ ctx, body, options }) {
+      const rawSid = String(body?.sessionId ?? '').trim()
+      const sid = normalizeSid(rawSid)
+      if (!sid) {
+        return errResult(400, 'missing-session-id', '缺少有效的 sessionId')
+      }
+      const dryRun = body?.dryRun === true
+      const useLlm = typeof body?.useLlm === 'boolean' ? body.useLlm : undefined
+      const maxBatches = parseOptInt(body?.maxBatches)
+      const keepRecent = parseOptInt(body?.keepRecent)
+      if (!dryRun && body?.confirm !== true) {
+        return errResult(409, 'confirm-required', '执行冷归档减重前需要 confirm: true 二次确认')
+      }
+
+      const inFlight = getInFlightSet(options)
+      if (inFlight.has(sid)) {
+        return errResult(409, 'compaction-in-flight', '该会话正在执行压缩或归档，请稍后再试。')
+      }
+
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
+      if (dryRun) {
+        if (useLlm !== false) {
+          const rate = checkPreviewRateLimit(sid, options)
+          if (!rate.allowed) {
+            return errResult(429, 'rate-limited', '预览请求过于频繁，请稍后再试')
+          }
+        }
+        inFlight.add(sid)
+        let res
+        try {
+          const { live, events } = await loadReadOnlySessionSnapshot(ctx, rawSid, options)
+          if (events.length === 0) {
+            return errResult(404, 'session-events-not-found', '未读取到该会话的对话记录')
+          }
+          const readOnlySession = live || { id: rawSid, header: { id: rawSid } }
+          res = await runColdArchiveForSession(ctx, readOnlySession, {
+            ...options,
+            inFlightSessions: inFlight,
+            lockHeldByCaller: true,
+            llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
+            getEvents: async () => events,
+            manualTrigger: true,
+            dryRun: true,
+            ...(maxBatches !== undefined ? { maxBatches } : {}),
+            ...(keepRecent !== undefined ? { keepRecent } : {}),
+            useLlm,
+          })
+        } finally {
+          inFlight.delete(sid)
+        }
+        return {
+          dryRun: true,
+          reason: res.reason,
+          archiveDir: maskDisplayPath(res.archiveRoot || '', dshHome),
+          previews: res.previews || [],
+          plan: res.plan
+            ? {
+                shouldArchive: Boolean(res.plan.shouldArchive),
+                reason: res.plan.reason,
+                warmSummaryCount: res.plan.warmSummaryCount,
+                warmSummaryChars: res.plan.warmSummaryChars,
+                batchCount: res.plan.batches.length,
+              }
+            : null,
+        }
+      }
+
+      inFlight.add(sid)
+      let res
+      try {
+        const acquired = await acquireWritableSession(ctx, rawSid, options)
+        if (!acquired.session) {
+          return errResult(409, 'session-not-writable', acquired.error)
+        }
+        res = await runColdArchiveForSession(ctx, acquired.session, {
+          ...options,
+          inFlightSessions: inFlight,
+          lockHeldByCaller: true,
+          llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
+          manualTrigger: true,
+          dryRun: false,
+          ...(maxBatches !== undefined ? { maxBatches } : {}),
+          ...(keepRecent !== undefined ? { keepRecent } : {}),
+          useLlm,
+        })
+      } finally {
+        inFlight.delete(sid)
+      }
+
+      if (
+        !res.executed &&
+        ['open_turn_active', 'host_compaction_active', 'insufficient_warm_summaries', 'no_contiguous_batches'].includes(
+          res.reason
+        )
+      ) {
+        return errResult(409, res.reason, res.error || '当前会话暂无可外存的连续旧摘要批次')
+      }
+
+      const inspection = await buildInspectionPayload(ctx, rawSid, options, {})
+      const status = await collectStatus(ctx, options)
+      return {
+        result: {
+          executed: Boolean(res.executed),
+          reason: String(res.reason || ''),
+          count: Array.isArray(res.archives) ? res.archives.length : 0,
+          releasedChars: Number(res.releasedChars || 0),
+          archiveDir: maskDisplayPath(res.archiveRoot || '', dshHome),
+          archives: (res.archives || []).map((a) => ({
+            archiveId: a.archiveId,
+            fileName: a.fileName,
+            displayStartSeq: a.displayStartSeq,
+            displayEndSeq: a.displayEndSeq,
+            itemCount: a.itemCount,
+            rawChars: a.rawChars,
+            impression: a.impression,
+          })),
+        },
+        inspection,
+        status,
+      }
     },
   },
   {

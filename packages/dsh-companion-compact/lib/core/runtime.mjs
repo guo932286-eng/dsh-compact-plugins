@@ -9,19 +9,29 @@ import {
   normalizeSid,
   resolveConfigPath,
   resolveDebugLogPath,
+  resolveDefaultColdArchiveRoot,
   resolveDshHome,
 } from './config.mjs'
+import {
+  removeColdArchiveBatch,
+  resolveColdArchiveRoot,
+  writeColdArchiveBatch,
+} from './cold-archive.mjs'
 import { createHostLlmSummarizer } from './llm-summarizer.mjs'
 import {
   PLUGIN_NAME,
   buildAbsorbedDropEvent,
+  buildColdArchiveImpressionDetailed,
+  buildColdArchiveTombstoneEvent,
   buildDropTombstoneEvent,
   buildMergedDropTombstoneEvent,
   buildSummaryDetailed,
   buildTombstoneEvent,
+  computeTurnsSinceLastCompact,
   findOpenTurnStartSeq,
   getActiveSurfaceEvents,
   hasActiveHostCompaction,
+  planColdArchive,
   planCompaction,
   planDropWrite,
   planTailPrune,
@@ -924,6 +934,235 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       executed: true,
       reason: runsToDo.length < selectedRuns.length ? 'compacted_partial' : 'compacted',
       plan,
+      tombstones,
+    }
+  } finally {
+    if (shouldLock) {
+      inFlight.delete(normSid)
+    }
+  }
+}
+
+export async function runColdArchiveForSession(ctx, session, options = {}) {
+  const sessionId = resolveSessionId(session)
+  const cwd = resolveSessionCwd(session)
+  const normSid = normalizeSid(sessionId)
+  const inFlight = getInFlightSet(options)
+  const shouldLock = Boolean(normSid) && !options.dryRun && !options.lockHeldByCaller
+
+  if (shouldLock) {
+    if (inFlight.has(normSid)) {
+      return { executed: false, reason: 'in_flight', archives: [], tombstones: [] }
+    }
+    inFlight.add(normSid)
+  }
+
+  try {
+    const dshHome = resolveDshHome(ctx, options.dshHome)
+    const configPath = resolveConfigPath(ctx, { configPath: options.configPath, dshHome })
+    const config = loadConfig(configPath)
+    const effectiveConfig = normalizeConfig({
+      ...config,
+      ...(typeof options.useLlm === 'boolean' ? { useLlm: options.useLlm } : {}),
+    })
+    if (Number.isFinite(options.llmTimeoutMs) && options.llmTimeoutMs >= 20) {
+      effectiveConfig.llmTimeoutMs = Math.floor(options.llmTimeoutMs)
+    }
+    const dbg = createLogger(
+      resolveDebugLogPath(ctx, effectiveConfig, { ...options, configPath, dshHome })
+    )
+
+    if (!normSid) {
+      return { executed: false, reason: 'missing_session_id', archives: [], tombstones: [] }
+    }
+
+    if (!options.forceTargetMatch && !options.manualTrigger) {
+      if (!effectiveConfig.enabled || !effectiveConfig.coldArchiveEnabled) {
+        return { executed: false, reason: 'cold_archive_disabled', archives: [], tombstones: [] }
+      }
+      const match = matchTargetSession({ sessionId, cwd }, effectiveConfig, {
+        ctx,
+        dshHome,
+        fishHomeDir: options.fishHomeDir,
+        perchHomeDir: options.perchHomeDir,
+        homeJsonPath: options.homeJsonPath,
+        lockJsonPath: options.lockJsonPath,
+      })
+      if (!match.matched) {
+        return { executed: false, reason: 'not_target_session', archives: [], tombstones: [] }
+      }
+    }
+
+    const events = await resolveSessionEvents(
+      ctx,
+      session,
+      sessionId,
+      options.getEvents,
+      dshHome,
+      options
+    )
+    if (!Array.isArray(events) || events.length === 0) {
+      return { executed: false, reason: 'no_events', archives: [], tombstones: [] }
+    }
+
+    if (!options.dryRun) {
+      if (hasActiveHostCompaction(events)) {
+        return { executed: false, reason: 'host_compaction_active', archives: [], tombstones: [] }
+      }
+      if (options.manualTrigger && findOpenTurnStartSeq(events) !== null) {
+        return {
+          executed: false,
+          reason: 'open_turn_active',
+          error: '检测到当前会话仍有正在进行的回复轮次，请等待回复结束后再执行冷归档减重。',
+          archives: [],
+          tombstones: [],
+        }
+      }
+    }
+
+    if (
+      options.autoTrigger &&
+      !options.manualTrigger &&
+      !options.sameTurnAfterCompact &&
+      effectiveConfig.minBatchTurns > 0
+    ) {
+      const sorted = [...events]
+        .filter((e) => e && typeof e.seq === 'number')
+        .sort((a, b) => a.seq - b.seq)
+      const turnState = computeTurnsSinceLastCompact(sorted)
+      if (
+        turnState.hasPriorCompact &&
+        turnState.turnsSinceLastCompact < effectiveConfig.minBatchTurns
+      ) {
+        return {
+          executed: false,
+          reason: 'batch_cooldown',
+          archives: [],
+          tombstones: [],
+        }
+      }
+    }
+
+    const plan = planColdArchive(events, effectiveConfig, {
+      manualTrigger: Boolean(options.manualTrigger),
+      ignoreDisabled: Boolean(options.manualTrigger || options.forceRun),
+      ignoreThreshold: Boolean(options.manualTrigger || options.ignoreThreshold),
+      keepRecent: options.keepRecent,
+      batchSize: options.batchSize,
+    })
+    if (!plan.shouldArchive || plan.batches.length === 0) {
+      return { executed: false, reason: plan.reason, plan, archives: [], tombstones: [] }
+    }
+
+    const defaultMaxBatches = options.manualTrigger ? 5 : 1
+    const maxBatches = Number.isFinite(options.maxBatches)
+      ? Math.max(1, Math.min(30, Math.floor(options.maxBatches)))
+      : defaultMaxBatches
+    const batchesToDo = plan.batches.slice(0, maxBatches)
+
+    const llm = options.llm ?? ctx?.llm ?? null
+    let effectiveSummarizer = null
+    if (typeof options.summarizer === 'function') {
+      effectiveSummarizer = options.summarizer
+    } else if (effectiveConfig.useLlm && llm) {
+      effectiveSummarizer = createHostLlmSummarizer({
+        llm,
+        session,
+        events,
+        config: effectiveConfig,
+        sessionId,
+        log: (msg) => dbg(msg),
+      })
+    }
+
+    const defaultArchiveRoot = resolveDefaultColdArchiveRoot(ctx, { ...options, dshHome })
+    const archiveRoot = resolveColdArchiveRoot(defaultArchiveRoot, effectiveConfig)
+
+    if (options.dryRun) {
+      const previews = []
+      for (const batch of batchesToDo) {
+        const imp = await buildColdArchiveImpressionDetailed(
+          batch,
+          effectiveConfig,
+          effectiveSummarizer
+        )
+        previews.push({
+          startSeq: batch.startSeq,
+          endSeq: batch.endSeq,
+          displayStartSeq: batch.displayStartSeq,
+          displayEndSeq: batch.displayEndSeq,
+          itemCount: batch.itemCount,
+          rawChars: batch.rawChars,
+          impressionChars: imp.text.length,
+          savedChars: Math.max(0, batch.rawChars - imp.text.length - 120),
+          summarizer: imp.summarizer,
+          origin: imp.origin,
+          ...(imp.model ? { model: imp.model } : {}),
+          impression: imp.text,
+        })
+      }
+      return {
+        executed: false,
+        dryRun: true,
+        reason: 'dry_run',
+        plan,
+        archiveRoot,
+        previews,
+        archives: [],
+        tombstones: [],
+      }
+    }
+
+    const archives = []
+    const tombstones = []
+    let releasedChars = 0
+
+    for (const batch of batchesToDo) {
+      const imp = await buildColdArchiveImpressionDetailed(
+        batch,
+        effectiveConfig,
+        effectiveSummarizer
+      )
+      const liveEvents = await resolveLiveEventsOnly(ctx, session, sessionId, options.getEvents)
+      if (!Array.isArray(liveEvents) || liveEvents.length === 0) break
+      if (hasActiveHostCompaction(liveEvents)) break
+      if (!isRunStillOnSurface(session, batch, liveEvents)) {
+        dbg(`冷归档跳过 seq ${batch.startSeq}-${batch.endSeq}：surface 已变更`)
+        continue
+      }
+
+      const written = writeColdArchiveBatch({
+        rootDir: archiveRoot,
+        sessionId,
+        run: batch,
+        impressionText: imp.text,
+      })
+      const tombstone = buildColdArchiveTombstoneEvent(batch, imp.text, written, imp)
+
+      let res
+      try {
+        res = await appendTombstoneToSession(ctx, session, sessionId, tombstone, options.appendEvent)
+      } catch (err) {
+        removeColdArchiveBatch(archiveRoot, sessionId, written.archiveId)
+        dbg(`冷归档写入会话冲突，已回滚归档 ${written.archiveId}: ${err?.message ?? String(err)}`)
+        continue
+      }
+      if (!res.appended) {
+        removeColdArchiveBatch(archiveRoot, sessionId, written.archiveId)
+        break
+      }
+      archives.push(written)
+      tombstones.push(tombstone)
+      releasedChars += Math.max(0, batch.rawChars - String(tombstone.content?.[0]?.text || '').length)
+    }
+
+    return {
+      executed: tombstones.length > 0,
+      reason: tombstones.length > 0 ? 'cold_archived' : 'skipped_contended_or_changed',
+      plan,
+      archiveRoot,
+      releasedChars,
+      archives,
       tombstones,
     }
   } finally {

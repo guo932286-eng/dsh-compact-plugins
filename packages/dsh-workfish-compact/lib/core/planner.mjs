@@ -605,6 +605,13 @@ export function isRollupTombstone(event) {
   return isRollupTombstoneText(extractEventText(event))
 }
 
+export function isColdArchiveTombstone(event) {
+  if (!isOwnTombstone(event)) return false
+  const src = sourceOf(event)
+  if (src?.coldArchive === true || src?.form === 'cold_archive') return true
+  return /^\s*\[远期记忆印象/.test(extractEventText(event))
+}
+
 export function isAnyTombstone(event) {
   if (isOwnTombstone(event)) return true
   if (!event || event.type !== 'user/message') return false
@@ -1047,7 +1054,8 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
     groupByEndIdx.set(surfaceEndIdx, group)
   }
 
-  const isSummaryOwnTombstone = (ev) => isOwnTombstone(ev) && !isDropTombstone(ev)
+  const isSummaryOwnTombstone = (ev) =>
+    isOwnTombstone(ev) && !isDropTombstone(ev) && !isColdArchiveTombstone(ev)
 
   let chainIdx = 0
   while (chainIdx < activeSurface.length) {
@@ -2937,6 +2945,282 @@ export function buildTombstoneEvent(run, summaryText, meta = {}) {
     id: randomUUID(),
     role: 'user',
     content: [{ type: 'text', text: summaryText }],
+    surfaceOp: {
+      op: 'replace',
+      startSeq: run.startSeq,
+      endSeq: run.endSeq,
+    },
+    sourceEventSeqs: [...run.sourceEventSeqs].sort((a, b) => a - b),
+    source,
+  }
+}
+
+export function planColdArchive(events = [], rawConfig = {}, planOptions = {}) {
+  indexDropCarrierOrigins(events)
+  const config = normalizeConfig(rawConfig)
+  const sorted = [...events]
+    .filter((e) => e && typeof e.seq === 'number')
+    .sort((a, b) => a.seq - b.seq)
+  const activeSurface = getActiveSurfaceEvents(sorted)
+
+  const cutoffSeq = computeCutoffSeq(sorted, config.keepRecentTurns)
+  let cutoffSurfaceIdx = activeSurface.length
+  if (Number.isFinite(cutoffSeq)) {
+    const isCutoffAnchor = (e) =>
+      !isAnyTombstone(e) &&
+      (e.surfaceOp?.op !== 'replace' || isDropCarrier(e)) &&
+      positionalSeqRange(e)[0] >= cutoffSeq
+    const foundIdx = activeSurface.findIndex(isCutoffAnchor)
+    if (foundIdx !== -1) cutoffSurfaceIdx = foundIdx
+  }
+
+  const warmItems = []
+  for (let idx = 0; idx < cutoffSurfaceIdx; idx += 1) {
+    const ev = activeSurface[idx]
+    if (!isOwnTombstone(ev) || isDropTombstone(ev) || isColdArchiveTombstone(ev)) continue
+    const text = extractEventText(ev)
+    if (isEmptyShellTombstoneText(text, config.userName)) continue
+    warmItems.push({
+      idx,
+      ev,
+      text,
+      chars: getEventCharLength(ev),
+    })
+  }
+
+  const warmSummaryCount = warmItems.length
+  const warmSummaryChars = warmItems.reduce((sum, x) => sum + x.chars, 0)
+  const coldArchiveCount = activeSurface.filter((ev) => isColdArchiveTombstone(ev)).length
+
+  if (!config.coldArchiveEnabled && !planOptions?.ignoreDisabled && !planOptions?.manualTrigger) {
+    return {
+      shouldArchive: false,
+      reason: 'cold_archive_disabled',
+      warmSummaryCount,
+      warmSummaryChars,
+      coldArchiveCount,
+      triggerChars: config.coldArchiveTriggerChars,
+      keepRecent: config.coldArchiveKeepRecent,
+      batches: [],
+    }
+  }
+
+  if (
+    warmSummaryChars < config.coldArchiveTriggerChars &&
+    !planOptions?.ignoreThreshold &&
+    !planOptions?.manualTrigger
+  ) {
+    return {
+      shouldArchive: false,
+      reason: 'below_cold_archive_threshold',
+      warmSummaryCount,
+      warmSummaryChars,
+      coldArchiveCount,
+      triggerChars: config.coldArchiveTriggerChars,
+      keepRecent: config.coldArchiveKeepRecent,
+      batches: [],
+    }
+  }
+
+  const keepRecent = Number.isFinite(planOptions?.keepRecent)
+    ? Math.max(0, Math.floor(planOptions.keepRecent))
+    : config.coldArchiveKeepRecent
+  const batchSize = Number.isFinite(planOptions?.batchSize)
+    ? Math.max(3, Math.min(80, Math.floor(planOptions.batchSize)))
+    : config.coldArchiveBatchSize
+  const minItems = planOptions?.manualTrigger ? 2 : 3
+
+  const eligibleCount = warmItems.length - keepRecent
+  if (eligibleCount < minItems) {
+    return {
+      shouldArchive: false,
+      reason: 'insufficient_warm_summaries',
+      warmSummaryCount,
+      warmSummaryChars,
+      coldArchiveCount,
+      triggerChars: config.coldArchiveTriggerChars,
+      keepRecent,
+      batches: [],
+    }
+  }
+
+  const candidates = warmItems.slice(0, eligibleCount)
+  const segments = []
+  let seg = []
+  for (const item of candidates) {
+    if (seg.length === 0 || item.idx === seg[seg.length - 1].idx + 1) {
+      seg.push(item)
+    } else {
+      segments.push(seg)
+      seg = [item]
+    }
+  }
+  if (seg.length > 0) segments.push(seg)
+
+  const batches = []
+  for (const s of segments) {
+    if (s.length < minItems) continue
+    for (let off = 0; off < s.length; off += batchSize) {
+      const slice = s.slice(off, off + batchSize)
+      if (slice.length < minItems) continue
+      const surfaceNodes = slice.map((x) => x.ev.seq)
+      const ranges = slice.map((x) => parseSummaryHeaderRange(x.text, x.ev.seq, x.ev.seq))
+      const displayStartSeq = Math.min(...ranges.map((r) => r[0]))
+      const displayEndSeq = Math.max(...ranges.map((r) => r[1]))
+      const rawChars = slice.reduce((sum, x) => sum + x.chars, 0)
+      batches.push({
+        kind: 'cold_archive',
+        coldArchive: true,
+        itemCount: slice.length,
+        startSeq: surfaceNodes[0],
+        endSeq: surfaceNodes[surfaceNodes.length - 1],
+        displayStartSeq,
+        displayEndSeq,
+        surfaceStartIdx: slice[0].idx,
+        surfaceEndIdx: slice[slice.length - 1].idx,
+        surfaceNodes,
+        sourceEventSeqs: [...surfaceNodes].sort((a, b) => a - b),
+        rawChars,
+        events: slice.map((x) => x.ev),
+      })
+    }
+  }
+
+  return {
+    shouldArchive: batches.length > 0,
+    reason: batches.length > 0 ? 'ready' : 'no_contiguous_batches',
+    warmSummaryCount,
+    warmSummaryChars,
+    coldArchiveCount,
+    triggerChars: config.coldArchiveTriggerChars,
+    keepRecent,
+    batches,
+  }
+}
+
+export function buildLocalColdArchiveImpression(run, rawConfig = {}) {
+  const config = normalizeConfig(rawConfig)
+  const budget = Math.max(120, Math.min(2000, config.coldArchiveMaxImpressionChars || 500))
+  const events = Array.isArray(run?.events) ? run.events : []
+  const highlights = []
+  const seen = new Set()
+
+  for (const ev of events) {
+    const raw = extractEventText(ev)
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !isSummaryMetaLine(l) && !/^\[(?:短期记忆摘要|阶段记忆总览|远期记忆印象)/.test(l))
+    for (const line of lines) {
+      const clean = line.replace(/^[-*•\d.)、\s]+/, '').trim()
+      if (clean.length < 6) continue
+      const key = clean.slice(0, 18)
+      if (seen.has(key)) continue
+      seen.add(key)
+      highlights.push(`- ${clampText(clean, 72)}`)
+      break
+    }
+    if (highlights.length >= 8) break
+  }
+
+  const body =
+    highlights.length > 0
+      ? highlights.join('\n')
+      : `- 涵盖早期 ${events.length} 段历史摘要（原文与详细摘要已完整外存至冷归档文件）`
+  return redactSensitiveText(clampText(body, budget))
+}
+
+export async function buildColdArchiveImpressionDetailed(run, rawConfig = {}, summarizer = null) {
+  const config = normalizeConfig(rawConfig)
+  const budget = Math.max(120, Math.min(2000, config.coldArchiveMaxImpressionChars || 500))
+  let body = ''
+  let summarizerKind = 'local'
+  let origin = 'local'
+  let model
+  let fallbackReason
+
+  if (config.useLlm && typeof summarizer === 'function') {
+    try {
+      const llmRes = await summarizer({
+        run,
+        prompt: config.summaryPrompt,
+        maxSummaryChars: budget,
+        isRollup: true,
+        isColdArchive: true,
+      })
+      const rawText = typeof llmRes === 'string' ? llmRes : llmRes?.text
+      const cleaned = typeof rawText === 'string' ? cleanLlmSummaryOutput(rawText, budget) : ''
+      if (cleaned && cleaned.length >= 12) {
+        body = redactSensitiveText(clampText(cleaned, budget))
+        summarizerKind = 'llm'
+        origin = 'llm'
+        if (typeof llmRes?.model === 'string' && llmRes.model.trim()) {
+          model = llmRes.model.trim()
+        }
+      } else {
+        fallbackReason = 'llm_empty_or_short'
+      }
+    } catch (err) {
+      fallbackReason = err?.message ? String(err.message).slice(0, 120) : 'llm_error'
+    }
+  }
+
+  if (!body) {
+    body = buildLocalColdArchiveImpression(run, config)
+  }
+
+  return {
+    text: body,
+    summarizer: summarizerKind,
+    origin,
+    ...(model ? { model } : {}),
+    ...(fallbackReason ? { fallbackReason } : {}),
+  }
+}
+
+export function formatColdArchiveTombstoneText(run, impressionBody, archiveMeta = {}) {
+  const dispStart = run?.displayStartSeq ?? run?.startSeq ?? 0
+  const dispEnd = run?.displayEndSeq ?? run?.endSeq ?? dispStart
+  const count = Number(run?.itemCount || run?.events?.length || 0)
+  const rawChars = Number(run?.rawChars || 0)
+  const archiveId = String(archiveMeta?.archiveId || 'pending')
+  const header = `[远期记忆印象 · 冷归档 ${archiveId} · seq ${dispStart}-${dispEnd} · 原 ${count} 条摘要/${rawChars}字已外存]`
+  const footer = `（详细历史摘要已存至独立冷归档 ${archiveId}，如需核对当年细节可调工具 action="archive_read" archiveId="${archiveId}" 或查阅冷归档文件夹）`
+  return `${header}\n${String(impressionBody || '').trim()}\n${footer}`
+}
+
+export function buildColdArchiveTombstoneEvent(run, impressionBody, archiveMeta = {}, meta = {}) {
+  const text = formatColdArchiveTombstoneText(run, impressionBody, archiveMeta)
+  const source = {
+    kind: TOMBSTONE_SOURCE_KIND,
+    form: 'cold_archive',
+    plugin: PLUGIN_NAME,
+    coldArchive: true,
+    archiveId: String(archiveMeta?.archiveId || ''),
+    archiveFile: String(archiveMeta?.fileName || ''),
+    itemCount: Number(run?.itemCount || run?.events?.length || 0),
+    rawChars: Number(run?.rawChars || 0),
+    displayStartSeq: run?.displayStartSeq ?? run?.startSeq ?? 0,
+    displayEndSeq: run?.displayEndSeq ?? run?.endSeq ?? 0,
+  }
+  if (typeof meta?.summarizer === 'string' && meta.summarizer.trim()) {
+    source.summarizer = meta.summarizer.trim()
+  }
+  if (typeof meta?.origin === 'string' && meta.origin.trim()) {
+    source.origin = meta.origin.trim()
+  }
+  if (typeof meta?.model === 'string' && meta.model.trim()) {
+    source.model = meta.model.trim()
+  }
+  if (typeof meta?.fallbackReason === 'string' && meta.fallbackReason.trim()) {
+    source.fallbackReason = meta.fallbackReason.trim()
+  }
+
+  return {
+    type: 'user/message',
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
     surfaceOp: {
       op: 'replace',
       startSeq: run.startSeq,

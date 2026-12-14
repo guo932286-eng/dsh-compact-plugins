@@ -38,8 +38,10 @@ import {
   isDropCarrier,
   isDropTombstone,
   isRollupTombstone,
+  isColdArchiveTombstone,
   isWakeSource,
   isWakeUserEvent,
+  planColdArchive,
   planCompaction,
   planTailPrune,
   recallRawEvents,
@@ -53,7 +55,8 @@ import {
 } from '../lib/core/planner.mjs'
 import { createHostLlmSummarizer } from '../lib/core/llm-summarizer.mjs'
 import { createNativePanel } from '../lib/core/native-panel.mjs'
-import { clearSessionReadCache } from '../lib/core/runtime.mjs'
+import { clearSessionReadCache, runColdArchiveForSession } from '../lib/core/runtime.mjs'
+import { listColdArchives } from '../lib/core/cold-archive.mjs'
 import {
   buildManualLinks,
   buildWindowsInstallScript,
@@ -3715,6 +3718,100 @@ test('设置页自动静默更新提醒：24h 持久化缓存命中、过期刷�
     assert.match(clientSrc, /\/update\/check['"],\s*\{\s*silent:\s*true\s*\}/)
     assert.match(clientSrc, /dcc-update-banner/)
     assert.match(clientSrc, /忽略此版本/)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('冷归档减重（自动/手动）：默认手动、15w 阈值、外存独立文件夹 Markdown、短印象防套娃与只读回翻', async () => {
+  assert.equal(DEFAULT_CONFIG.coldArchiveEnabled, false)
+  assert.equal(DEFAULT_CONFIG.coldArchiveTriggerChars, 150000)
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workfish-cold-arc-'))
+  try {
+    const configPath = path.join(tmpDir, 'dsh-workfish-compact', 'config.json')
+    const events = [
+      { seq: 0, type: 'system/message', surfaceOp: 'append', data: { role: 'system', content: [{ type: 'text', text: '系统提示词' }] } },
+    ]
+    let seq = 1
+    for (let i = 1; i <= 24; i += 1) {
+      events.push({
+        seq,
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: {
+          id: `tomb-${i}`,
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: `[阶段记忆总览 seq ${i * 10}-${i * 10 + 9} · 2026-12-${String((i % 20) + 1).padStart(2, '0')} · 合并 6 段]\n- 第 ${i} 阶段工程锚点：修改 src/worker-${i}.mjs 并通过单测。\n${'工程背景记录。'.repeat(1000)}`,
+            },
+          ],
+          source: { kind: 'plugin:dsh-workfish-compact', rollup: true, rollupLevel: 2, origin: 'local' },
+        },
+      })
+      seq += 1
+    }
+    for (let t = 1; t <= 2; t += 1) {
+      events.push({ seq: seq++, type: 'turn/start', data: { turn: t } })
+      events.push({
+        seq: seq++,
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: { id: `u-${t}`, role: 'user', content: [{ type: 'text', text: `最近第 ${t} 轮` }], source: { kind: 'user' } },
+      })
+      events.push({
+        seq: seq++,
+        type: 'assistant/message',
+        surfaceOp: 'append',
+        data: { id: `a-${t}`, role: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: `回复第 ${t} 轮` }] } },
+      })
+      events.push({ seq: seq++, type: 'turn/end', data: { turn: t, reason: { kind: 'completed' } } })
+    }
+
+    assert.equal(planColdArchive(events, { keepRecentTurns: 2 }).reason, 'cold_archive_disabled')
+    assert.equal(
+      planColdArchive(events, { keepRecentTurns: 2, coldArchiveEnabled: true, coldArchiveTriggerChars: 150000, coldArchiveKeepRecent: 4, coldArchiveBatchSize: 10 }).shouldArchive,
+      true
+    )
+
+    saveConfig({ enabled: true, keepRecentTurns: 2, coldArchiveEnabled: false, coldArchiveKeepRecent: 4, coldArchiveBatchSize: 10, coldArchiveMaxImpressionChars: 400, useLlm: false }, configPath)
+    const session = {
+      id: 'session-wf-arc-1',
+      header: { id: 'session-wf-arc-1', cwd: tmpDir },
+      snapshotEvents: () => events,
+      get surface() {
+        return { nodes: getActiveSurfaceEvents(events).map((e) => e.seq) }
+      },
+      async append(type, data, opts) {
+        events.push({ seq: events.length, type, data, surfaceOp: opts?.surfaceOp, sourceEventSeqs: opts?.sourceEventSeqs })
+      },
+    }
+
+    const dry = await runColdArchiveForSession(null, session, { configPath, dshHome: tmpDir, manualTrigger: true, dryRun: true, maxBatches: 1 })
+    assert.equal(dry.dryRun, true)
+    assert.equal(dry.previews.length, 1)
+    assert.equal(listColdArchives(path.join(tmpDir, 'dsh-workfish-compact', 'cold-archives'), 'session-wf-arc-1').totalCount, 0)
+
+    const execRes = await runColdArchiveForSession(null, session, { configPath, dshHome: tmpDir, manualTrigger: true, dryRun: false, maxBatches: 1 })
+    assert.equal(execRes.executed, true)
+    const arcId = execRes.archives[0].archiveId
+    assert.ok(fs.existsSync(execRes.archives[0].filePath))
+
+    const coldNodes = getActiveSurfaceEvents(events).filter((e) => isColdArchiveTombstone(e))
+    assert.equal(coldNodes.length, 1)
+    assert.equal(planCompaction(events, { thresholdChars: 999999, keepRecentTurns: 2 }).runs.some((r) => r.surfaceNodes.includes(coldNodes[0].seq)), false)
+
+    const tool = createConfigToolDefinition({ configPath, dshHome: tmpDir })
+    const listed = await tool.execute({ action: 'archive_list' }, { agent: { session } })
+    assert.equal(listed.ok, true)
+    assert.equal(listed.archive.totalCount, 1)
+    const readRes = await tool.execute({ action: 'archive_read', archiveId: arcId }, { agent: { session } })
+    assert.equal(readRes.ok, true)
+    assert.match(readRes.archive.text, /worker-1\.mjs/)
+    const badRes = await tool.execute({ action: 'archive_read', archiveId: '../secret' }, { agent: { session } })
+    assert.equal(badRes.ok, false)
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }

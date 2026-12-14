@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-14（v1.0.14）
+
+- **双插件统一升级至 `dsh-companion-compact@0.2.7` / `dsh-workfish-compact@0.2.7`（新增「📦 冷归档减重」三级分层记忆：外存独立文件夹 + 对话留极短印象 + 只读回翻）**：
+  - **三级记忆减重机制（热原文 → 温摘要 → 冷归档文件夹）**：当超长会话累积大量一级摘要与二级阶段总览导致底座常年过大时，可将保护线之前最老的连续温摘要打包外存到独立归档目录（`<插件状态目录>/cold-archives/<sessionId>/arc-*.md` + `index.json`，支持 `coldArchiveDir` 自定义），并在活跃上下文中通过合规 `surfaceOp: replace` 仅保留一条 **≤ 500 字的「远期记忆印象」**（带归档 ID 索引与防套娃标记，绝不被重复压缩或二次归档）。
+  - **默认手动、自动按需开启（默认触发水位 150,000 字）**：
+    - 新增配置项 `coldArchiveEnabled`（默认 `false` = 仅手动）、`coldArchiveTriggerChars`（默认 `150000` 字）、`coldArchiveKeepRecent`（默认保留最近 `16` 条温摘要）、`coldArchiveBatchSize`（默认 `20` 条/批）、`coldArchiveMaxImpressionChars`（默认 `500` 字）与 `coldArchiveDir`（自定义目录，AI 工具侧受限禁止篡改）；
+    - 自动触发同样受 `minBatchTurns` 冷却门禁保护（或在常规压缩同一轮顺带合批），绝不额外击穿 Prompt Cache；落盘采用「先脱敏原子写入 `.md` 与索引 → 再写会话 `replace` → 冲突自动回滚清理」两阶段安全提交，底层 `.zstd` 原话永不删除。
+  - **网页工作台与 AI 只读回翻闭环**：
+    - 网页工作台新增「📦 冷归档减重」Tab 与接口（`GET /session/archives`、`GET /session/archive/read`、`POST /session/archive`），支持预览短印象草稿、二次确认执行手动减重、按关键词搜索与点开阅读独立冷归档全文；
+    - AI 工具新增只读 `action: "archive_list"` 与 `action: "archive_read"`（按 `archiveId` 或 `query` 翻读，严格锁死当前会话与 ID 白名单防路径穿越）。
+  - **测试覆盖**：双包新增冷归档减重端到端测试（`dsh-companion-compact` 28/28、`dsh-workfish-compact` 19/19 全部通过）。
+
 ## 2026-12-14（v1.0.13）
 
 - **双插件统一升级至 `dsh-companion-compact@0.2.6` / `dsh-workfish-compact@0.2.6`（设置页自动静默检查更新与醒目更新横幅）**：

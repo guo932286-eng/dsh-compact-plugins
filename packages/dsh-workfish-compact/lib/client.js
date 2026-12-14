@@ -217,6 +217,17 @@
         const [confirmPrune, setConfirmPrune] = useState(false)
         const [pruneReceipt, setPruneReceipt] = useState(null)
 
+        // 冷归档减重状态
+        const [archiveData, setArchiveData] = useState(null)
+        const [archiveQuery, setArchiveQuery] = useState('')
+        const [archiveMaxBatches, setArchiveMaxBatches] = useState('3')
+        const [archiveModeLlm, setArchiveModeLlm] = useState('follow')
+        const [archivePreviewData, setArchivePreviewData] = useState(null)
+        const [confirmArchive, setConfirmArchive] = useState(false)
+        const [archiveReceipt, setArchiveReceipt] = useState(null)
+        const [expandedArchiveId, setExpandedArchiveId] = useState('')
+        const [archiveReadData, setArchiveReadData] = useState(null)
+
         // 日志与自检状态
         const [showLogs, setShowLogs] = useState(false)
         const [logData, setLogData] = useState(null)
@@ -283,6 +294,12 @@
             rollupKeepRecentTombstones: String(cfg.rollupKeepRecentTombstones ?? 8),
             rollupBatchSize: String(cfg.rollupBatchSize ?? 8),
             rollupMaxSummaryChars: String(cfg.rollupMaxSummaryChars ?? 5000),
+            coldArchiveEnabled: cfg.coldArchiveEnabled === true,
+            coldArchiveTriggerChars: String(cfg.coldArchiveTriggerChars ?? 150000),
+            coldArchiveKeepRecent: String(cfg.coldArchiveKeepRecent ?? 16),
+            coldArchiveBatchSize: String(cfg.coldArchiveBatchSize ?? 20),
+            coldArchiveMaxImpressionChars: String(cfg.coldArchiveMaxImpressionChars ?? 500),
+            coldArchiveDir: cfg.coldArchiveDir ?? '',
             ignoreSourceKinds: Array.isArray(cfg.ignoreSourceKinds)
               ? cfg.ignoreSourceKinds.join(', ')
               : '',
@@ -532,8 +549,108 @@
           }
         }
 
+        const loadArchives = useCallback(async (sid, q = '') => {
+          if (!sid) return
+          setBusy('archive-load')
+          setErr('')
+          try {
+            const qs =
+              '?sessionId=' +
+              encodeURIComponent(sid) +
+              (q ? '&query=' + encodeURIComponent(q) : '')
+            const res = await http('GET', '/session/archives' + qs)
+            if (alive.current) setArchiveData(res)
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '冷归档列表读取失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }, [])
+
+        const handlePreviewArchive = async () => {
+          if (!selectedSid) return
+          setBusy('archive-preview')
+          setErr('')
+          setNote('')
+          setConfirmArchive(false)
+          setArchiveReceipt(null)
+          try {
+            const body = {
+              sessionId: selectedSid,
+              dryRun: true,
+              maxBatches: Math.max(1, Number(archiveMaxBatches) || 3),
+            }
+            if (archiveModeLlm === 'local') body.useLlm = false
+            else if (archiveModeLlm === 'llm') body.useLlm = true
+            const res = await http('POST', '/session/archive', body)
+            if (alive.current) setArchivePreviewData(res)
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '预览冷归档失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }
+
+        const handleExecuteArchive = async () => {
+          if (!selectedSid) return
+          setBusy('archive-exec')
+          setErr('')
+          setNote('')
+          try {
+            const body = {
+              sessionId: selectedSid,
+              dryRun: false,
+              confirm: true,
+              maxBatches: Math.max(1, Number(archiveMaxBatches) || 3),
+            }
+            if (archiveModeLlm === 'local') body.useLlm = false
+            else if (archiveModeLlm === 'llm') body.useLlm = true
+            const res = await http('POST', '/session/archive', body)
+            if (!alive.current) return
+            setConfirmArchive(false)
+            setArchivePreviewData(null)
+            setArchiveReceipt(res.result || null)
+            if (res.inspection) applyInspection(res.inspection)
+            if (res.status) setData(res.status)
+            await loadArchives(selectedSid, archiveQuery)
+            setNote(
+              '冷归档减重完成：已外存 ' +
+                (res.result?.count || 0) +
+                ' 批历史摘要，释放约 ' +
+                Number(res.result?.releasedChars || 0).toLocaleString() +
+                ' 字上下文。'
+            )
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '执行冷归档减重失败'))
+          } finally {
+            if (alive.current) setBusy('')
+          }
+        }
+
+        const handleReadArchive = async (archiveId) => {
+          if (!selectedSid || !archiveId) return
+          if (expandedArchiveId === archiveId && archiveReadData?.archiveId === archiveId) {
+            setExpandedArchiveId('')
+            return
+          }
+          setExpandedArchiveId(archiveId)
+          setArchiveReadData(null)
+          try {
+            const res = await http(
+              'GET',
+              '/session/archive/read?sessionId=' +
+                encodeURIComponent(selectedSid) +
+                '&archiveId=' +
+                encodeURIComponent(archiveId)
+            )
+            if (alive.current) setArchiveReadData(res)
+          } catch (e) {
+            if (alive.current) setErr(String(e?.message || e || '读取冷归档原文失败'))
+          }
+        }
+
         const selectAndInspect = async (sid, targetTab) => {
-          if (targetTab === 'tail' || targetTab === 'compact') {
+          if (targetTab === 'tail' || targetTab === 'compact' || targetTab === 'archive') {
             setWbTab(targetTab)
           }
           setSelectedSid(sid)
@@ -545,6 +662,15 @@
           setPrunePreviewData(null)
           setConfirmPrune(false)
           setPruneReceipt(null)
+          setArchiveData(null)
+          setArchivePreviewData(null)
+          setConfirmArchive(false)
+          setArchiveReceipt(null)
+          setExpandedArchiveId('')
+          setArchiveReadData(null)
+          if (targetTab === 'archive' || wbTab === 'archive') {
+            loadArchives(sid, '')
+          }
           if (sid) {
             await inspectSession(sid)
             try {
@@ -1770,9 +1896,298 @@
                             : null,
                         ]
                       ),
+                      h(
+                        'button',
+                        {
+                          key: 'tab-archive',
+                          type: 'button',
+                          className: 'dcc-tab ' + (wbTab === 'archive' ? 'on' : ''),
+                          onClick: () => {
+                            setWbTab('archive')
+                            if (selectedSid) loadArchives(selectedSid, archiveQuery)
+                          },
+                        },
+                        [
+                          h('span', { key: 'lb' }, '📦 冷归档减重'),
+                          archiveData?.plan?.batchCount > 0
+                            ? h(
+                                'span',
+                                {
+                                  key: 'abdg',
+                                  className: 'dcc-pill warn',
+                                  style: { padding: '1px 7px', fontSize: '11px' },
+                                },
+                                '可外存 ' + archiveData.plan.batchCount + ' 批'
+                              )
+                            : null,
+                        ]
+                      ),
                     ]),
 
-                    ...(wbTab === 'tail'
+                    ...(wbTab === 'archive'
+                      ? [
+                          h('div', { key: 'arc-box', style: { display: 'flex', flexDirection: 'column', gap: '10px' } }, [
+                            !archiveData
+                              ? h('p', { className: 'dcc-sub', key: 'al-load' }, '正在读取冷归档目录与温摘要底座…')
+                              : [
+                                  h('div', { className: 'dcc-stats', key: 'al-stats' }, [
+                                    h('div', { className: 'dcc-stat', key: 'as1' }, [
+                                      h('div', { className: 'dcc-stat-k', key: 'k' }, '温摘要底座（条 / 字）'),
+                                      h(
+                                        'div',
+                                        { className: 'dcc-stat-v', key: 'v' },
+                                        (archiveData.plan?.warmSummaryCount || 0) +
+                                          ' 条 / ' +
+                                          Number(archiveData.plan?.warmSummaryChars || 0).toLocaleString()
+                                      ),
+                                    ]),
+                                    h('div', { className: 'dcc-stat', key: 'as2' }, [
+                                      h('div', { className: 'dcc-stat-k', key: 'k' }, '本次可外存批次 / 预计减重'),
+                                      h(
+                                        'div',
+                                        { className: 'dcc-stat-v', key: 'v' },
+                                        (archiveData.plan?.batchCount || 0) +
+                                          ' 批 / ~' +
+                                          Number(archiveData.plan?.totalCandidateChars || 0).toLocaleString() +
+                                          ' 字'
+                                      ),
+                                    ]),
+                                    h('div', { className: 'dcc-stat', key: 'as3' }, [
+                                      h('div', { className: 'dcc-stat-k', key: 'k' }, '已存冷归档（份 / 原字数）'),
+                                      h(
+                                        'div',
+                                        { className: 'dcc-stat-v', key: 'v' },
+                                        (archiveData.totalCount || 0) +
+                                          ' 份 / ' +
+                                          Number(archiveData.totalRawChars || 0).toLocaleString()
+                                      ),
+                                    ]),
+                                    h('div', { className: 'dcc-stat', key: 'as4' }, [
+                                      h('div', { className: 'dcc-stat-k', key: 'k' }, '自动减重水位'),
+                                      h(
+                                        'div',
+                                        { className: 'dcc-stat-v', key: 'v' },
+                                        (data?.config?.coldArchiveEnabled ? '自动开 · ' : '仅手动 · ') +
+                                          Number(archiveData.plan?.triggerChars || 150000).toLocaleString() +
+                                          ' 字'
+                                      ),
+                                    ]),
+                                  ]),
+                                  h(
+                                    'div',
+                                    { className: 'dcc-banner', key: 'al-dir' },
+                                    '独立归档文件夹：' +
+                                      (archiveData.archiveDir || '默认目录') +
+                                      '（每批存为独立 Markdown，对话里仅留极短远期印象，AI 可调 archive_read 随时回翻）'
+                                  ),
+                                  h('div', { className: 'dcc-row', key: 'al-ctrl' }, [
+                                    h(
+                                      'select',
+                                      {
+                                        key: 'mb',
+                                        className: 'dcc-select',
+                                        value: archiveMaxBatches,
+                                        onChange: (e) => setArchiveMaxBatches(e.target.value),
+                                      },
+                                      [
+                                        h('option', { key: '1', value: '1' }, '单次归档最多 1 批'),
+                                        h('option', { key: '3', value: '3' }, '单次归档最多 3 批'),
+                                        h('option', { key: '5', value: '5' }, '单次归档最多 5 批'),
+                                        h('option', { key: '15', value: '15' }, '单次归档最多 15 批（深度减重）'),
+                                      ]
+                                    ),
+                                    h(
+                                      'select',
+                                      {
+                                        key: 'ml',
+                                        className: 'dcc-select',
+                                        value: archiveModeLlm,
+                                        onChange: (e) => setArchiveModeLlm(e.target.value),
+                                      },
+                                      [
+                                        h('option', { key: 'f', value: 'follow' }, '短印象：跟随全局摘要模式'),
+                                        h('option', { key: 'l', value: 'local' }, '短印象：仅本地规则（0 Token / 秒完成）'),
+                                        h('option', { key: 'm', value: 'llm' }, '短印象：强制使用模型浓缩'),
+                                      ]
+                                    ),
+                                    h(
+                                      'button',
+                                      {
+                                        key: 'pv',
+                                        type: 'button',
+                                        className: 'dcc-btn sm primary',
+                                        disabled: Boolean(busy) || !(archiveData.plan?.batchCount > 0),
+                                        onClick: handlePreviewArchive,
+                                      },
+                                      busy === 'archive-preview' ? '生成预览中…' : '预览短印象草稿'
+                                    ),
+                                    h(
+                                      'button',
+                                      {
+                                        key: 'rf',
+                                        type: 'button',
+                                        className: 'dcc-btn sm',
+                                        disabled: Boolean(busy),
+                                        onClick: () => loadArchives(selectedSid, archiveQuery),
+                                      },
+                                      '刷新归档列表'
+                                    ),
+                                  ]),
+                                  archivePreviewData && archivePreviewData.previews?.length > 0
+                                    ? h('div', { className: 'dcc-card', key: 'al-pv' }, [
+                                        h('div', { className: 'dcc-between', key: 'h' }, [
+                                          h(
+                                            'strong',
+                                            { key: 't' },
+                                            '冷归档短印象预览（' + archivePreviewData.previews.length + ' 批，尚未写入）'
+                                          ),
+                                          !confirmArchive
+                                            ? h(
+                                                'button',
+                                                {
+                                                  key: 'ask',
+                                                  type: 'button',
+                                                  className: 'dcc-btn sm warn',
+                                                  disabled: Boolean(busy),
+                                                  onClick: () => setConfirmArchive(true),
+                                                },
+                                                '外存归档并减重…'
+                                              )
+                                            : h('div', { className: 'dcc-row', key: 'cf' }, [
+                                                h(
+                                                  'button',
+                                                  {
+                                                    key: 'yes',
+                                                    type: 'button',
+                                                    className: 'dcc-btn sm primary',
+                                                    disabled: Boolean(busy),
+                                                    onClick: handleExecuteArchive,
+                                                  },
+                                                  busy === 'archive-exec' ? '写入归档中…' : '确认写入归档并替换'
+                                                ),
+                                                h(
+                                                  'button',
+                                                  {
+                                                    key: 'no',
+                                                    type: 'button',
+                                                    className: 'dcc-btn sm',
+                                                    onClick: () => setConfirmArchive(false),
+                                                  },
+                                                  '取消'
+                                                ),
+                                              ]),
+                                        ]),
+                                        ...archivePreviewData.previews.map((p, idx) =>
+                                          h('div', { key: 'ap-' + idx, style: { marginTop: '8px' } }, [
+                                            h(
+                                              'div',
+                                              { className: 'dcc-sub', key: 'm' },
+                                              '批次 #' +
+                                                (idx + 1) +
+                                                ' · seq ' +
+                                                p.displayStartSeq +
+                                                '-' +
+                                                p.displayEndSeq +
+                                                ' · 外存 ' +
+                                                p.itemCount +
+                                                ' 条（' +
+                                                p.rawChars +
+                                                ' 字 → 短印象 ' +
+                                                p.impressionChars +
+                                                ' 字，预计省 ~' +
+                                                p.savedChars +
+                                                ' 字）'
+                                            ),
+                                            h('pre', { className: 'dcc-pre', key: 'tx' }, p.impression),
+                                          ])
+                                        ),
+                                      ])
+                                    : null,
+                                  archiveReceipt && archiveReceipt.archives?.length > 0
+                                    ? h(
+                                        'div',
+                                        { className: 'dcc-banner good', key: 'al-rcpt' },
+                                        '已外存 ' +
+                                          archiveReceipt.count +
+                                          ' 批冷归档至 ' +
+                                          (archiveReceipt.archiveDir || '归档目录') +
+                                          '，共释放约 ' +
+                                          Number(archiveReceipt.releasedChars || 0).toLocaleString() +
+                                          ' 字上下文。'
+                                      )
+                                    : null,
+                                  h('div', { className: 'dcc-row', key: 'al-search', style: { marginTop: '6px' } }, [
+                                    h('input', {
+                                      key: 'sq',
+                                      className: 'dcc-input',
+                                      style: { flex: 1 },
+                                      placeholder: '按关键词搜索已外存的冷归档文件…',
+                                      value: archiveQuery,
+                                      onChange: (e) => setArchiveQuery(e.target.value),
+                                    }),
+                                    h(
+                                      'button',
+                                      {
+                                        key: 'sb',
+                                        type: 'button',
+                                        className: 'dcc-btn sm',
+                                        onClick: () => loadArchives(selectedSid, archiveQuery),
+                                      },
+                                      '检索归档'
+                                    ),
+                                  ]),
+                                  archiveData.entries?.length > 0
+                                    ? h(
+                                        'div',
+                                        { key: 'al-list', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                                        archiveData.entries.map((item) =>
+                                          h('div', { className: 'dcc-item', key: item.archiveId, style: { flexDirection: 'column', alignItems: 'stretch' } }, [
+                                            h('div', { className: 'dcc-between', key: 'h' }, [
+                                              h(
+                                                'strong',
+                                                { key: 'id', style: { fontSize: '12.5px' } },
+                                                item.archiveId +
+                                                  '（seq ' +
+                                                  (item.displayStartSeq ?? '?') +
+                                                  '-' +
+                                                  (item.displayEndSeq ?? '?') +
+                                                  ' · ' +
+                                                  (item.itemCount || 0) +
+                                                  ' 条 / ' +
+                                                  Number(item.rawChars || 0).toLocaleString() +
+                                                  ' 字）'
+                                              ),
+                                              h(
+                                                'button',
+                                                {
+                                                  key: 'rd',
+                                                  type: 'button',
+                                                  className: 'dcc-btn sm',
+                                                  onClick: () => handleReadArchive(item.archiveId),
+                                                },
+                                                expandedArchiveId === item.archiveId ? '收起全文' : '翻阅原文'
+                                              ),
+                                            ]),
+                                            item.impression
+                                              ? h('div', { className: 'dcc-sub', key: 'im', style: { whiteSpace: 'pre-wrap' } }, item.impression)
+                                              : null,
+                                            expandedArchiveId === item.archiveId
+                                              ? h(
+                                                  'pre',
+                                                  { className: 'dcc-pre', key: 'full', style: { maxHeight: '320px', overflow: 'auto' } },
+                                                  archiveReadData?.archiveId === item.archiveId
+                                                    ? archiveReadData.text
+                                                    : '正在读取冷归档文件…'
+                                                )
+                                              : null,
+                                          ])
+                                        )
+                                      )
+                                    : h('p', { className: 'dcc-sub', key: 'al-empty' }, '当前会话尚无外存冷归档文件。'),
+                                ],
+                          ]),
+                        ]
+                      : wbTab === 'tail'
                       ? [
                           h('div', { key: 'tail-box', style: { display: 'flex', flexDirection: 'column', gap: '10px' } }, [
                             !tailData
@@ -3072,6 +3487,52 @@
                       onChange: (e) => setDraft({ ...draft, rollupMaxSummaryChars: e.target.value }),
                     }),
                   ]),
+                  h('div', { className: 'dcc-field', key: 'cat' }, [
+                    h('label', null, '冷归档自动减重水位（温摘要字数阈值 · 默认 150000）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.coldArchiveTriggerChars,
+                      onChange: (e) => setDraft({ ...draft, coldArchiveTriggerChars: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'cakr' }, [
+                    h('label', null, '冷归档保留最近温摘要条数（2–100，默认 16）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.coldArchiveKeepRecent,
+                      onChange: (e) => setDraft({ ...draft, coldArchiveKeepRecent: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'cabs' }, [
+                    h('label', null, '单次冷归档外存批大小（3–80 条，默认 20）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.coldArchiveBatchSize,
+                      onChange: (e) => setDraft({ ...draft, coldArchiveBatchSize: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'cami' }, [
+                    h('label', null, '冷归档短印象字数上限（120–2000，默认 500）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      value: draft.coldArchiveMaxImpressionChars,
+                      onChange: (e) =>
+                        setDraft({ ...draft, coldArchiveMaxImpressionChars: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'cadir' }, [
+                    h('label', null, '自定义冷归档目录（留空则使用默认独立归档文件夹）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      placeholder: '留空使用默认独立目录',
+                      value: draft.coldArchiveDir,
+                      onChange: (e) => setDraft({ ...draft, coldArchiveDir: e.target.value }),
+                    }),
+                  ]),
                 ]),
                 h('div', { className: 'dcc-row', key: 'flags' }, [
                   h(
@@ -3083,6 +3544,17 @@
                       onClick: () => setDraft({ ...draft, useLlm: !draft.useLlm }),
                     },
                     '模型生成摘要：' + (draft.useLlm ? '开' : '关（仅本地规则）')
+                  ),
+                  h(
+                    'button',
+                    {
+                      key: 'ca',
+                      type: 'button',
+                      className: 'dcc-btn',
+                      onClick: () =>
+                        setDraft({ ...draft, coldArchiveEnabled: !draft.coldArchiveEnabled }),
+                    },
+                    '自动冷归档减重：' + (draft.coldArchiveEnabled ? '开（超水位自动外存）' : '关（仅手动）')
                   ),
                   h(
                     'button',
@@ -3183,6 +3655,12 @@
                             rollupKeepRecentTombstones: Number(draft.rollupKeepRecentTombstones),
                             rollupBatchSize: Number(draft.rollupBatchSize),
                             rollupMaxSummaryChars: Number(draft.rollupMaxSummaryChars),
+                            coldArchiveEnabled: draft.coldArchiveEnabled,
+                            coldArchiveTriggerChars: Number(draft.coldArchiveTriggerChars),
+                            coldArchiveKeepRecent: Number(draft.coldArchiveKeepRecent),
+                            coldArchiveBatchSize: Number(draft.coldArchiveBatchSize),
+                            coldArchiveMaxImpressionChars: Number(draft.coldArchiveMaxImpressionChars),
+                            coldArchiveDir: draft.coldArchiveDir,
                             ignoreSourceKinds: draft.ignoreSourceKinds,
                             debug: draft.debug,
                             summaryPrompt: draft.summaryPrompt,

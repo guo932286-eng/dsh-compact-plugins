@@ -40,6 +40,12 @@ export const DEFAULT_CONFIG = Object.freeze({
   rollupKeepRecentTombstones: 8,
   rollupBatchSize: 8,
   rollupMaxSummaryChars: 5000,
+  coldArchiveEnabled: false,
+  coldArchiveTriggerChars: 150000,
+  coldArchiveKeepRecent: 16,
+  coldArchiveBatchSize: 20,
+  coldArchiveMaxImpressionChars: 500,
+  coldArchiveDir: '',
   ignoreSourceKinds: [],
   debug: false,
 })
@@ -207,6 +213,13 @@ export function resolveDebugLogPath(ctx = null, config = {}, options = {}) {
   return path.join(resolveStateDir(ctx, options), 'debug.log')
 }
 
+export function resolveDefaultColdArchiveRoot(ctx = null, options = {}) {
+  if (typeof options?.coldArchiveRoot === 'string' && options.coldArchiveRoot.trim()) {
+    return normalizeDirPath(options.coldArchiveRoot) || options.coldArchiveRoot.trim()
+  }
+  return path.join(resolveStateDir(ctx, options), 'cold-archives')
+}
+
 export function normalizeConfig(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {}
   const targetMode = TARGET_MODES.includes(src.targetMode) ? src.targetMode : DEFAULT_CONFIG.targetMode
@@ -278,6 +291,38 @@ export function normalizeConfig(raw = {}) {
       300,
       16000
     ),
+    coldArchiveEnabled:
+      typeof src.coldArchiveEnabled === 'boolean'
+        ? src.coldArchiveEnabled
+        : DEFAULT_CONFIG.coldArchiveEnabled,
+    coldArchiveTriggerChars: toFiniteInt(
+      src.coldArchiveTriggerChars,
+      DEFAULT_CONFIG.coldArchiveTriggerChars,
+      10000,
+      2000000
+    ),
+    coldArchiveKeepRecent: toFiniteInt(
+      src.coldArchiveKeepRecent,
+      DEFAULT_CONFIG.coldArchiveKeepRecent,
+      2,
+      100
+    ),
+    coldArchiveBatchSize: toFiniteInt(
+      src.coldArchiveBatchSize,
+      DEFAULT_CONFIG.coldArchiveBatchSize,
+      3,
+      80
+    ),
+    coldArchiveMaxImpressionChars: toFiniteInt(
+      src.coldArchiveMaxImpressionChars,
+      DEFAULT_CONFIG.coldArchiveMaxImpressionChars,
+      120,
+      2000
+    ),
+    coldArchiveDir:
+      typeof src.coldArchiveDir === 'string' && src.coldArchiveDir.trim()
+        ? normalizeDirPath(src.coldArchiveDir).slice(0, 260)
+        : DEFAULT_CONFIG.coldArchiveDir,
     ignoreSourceKinds: normalizeIgnoreSourceKinds(src.ignoreSourceKinds),
     debug: typeof src.debug === 'boolean' ? src.debug : DEFAULT_CONFIG.debug,
   }

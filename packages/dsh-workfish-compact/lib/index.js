@@ -10,17 +10,25 @@ import {
   normalizeDirPath,
   normalizeSid,
   resolveConfigPath,
+  resolveDefaultColdArchiveRoot,
   resolveDshHome,
   resolveSummaryConfigPriority,
   saveConfig,
   unbindSessionInConfig,
 } from './core/config.mjs'
+import {
+  listColdArchives,
+  readColdArchive,
+  resolveColdArchiveRoot,
+} from './core/cold-archive.mjs'
 import { createNativePanel } from './core/native-panel.mjs'
 import {
   buildDropTombstoneEvent,
   extractAssistantReasoningText,
   inspectTailSurface,
+  isColdArchiveTombstone,
   isDropTombstone,
+  planColdArchive,
   planCompaction,
   planTailPrune,
   recallRawEvents,
@@ -35,6 +43,7 @@ import {
   resolveSessionCwd,
   resolveSessionEvents,
   resolveSessionId,
+  runColdArchiveForSession,
   runCompactionForSession,
   runTailPruneForSession,
 } from './core/runtime.mjs'
@@ -55,11 +64,14 @@ export {
   extractAssistantReasoningText,
   hasActiveHostCompaction,
   inspectTailSurface,
+  isColdArchiveTombstone,
   isDropTombstone,
   isRunStillOnSurface,
+  planColdArchive,
   planTailPrune,
   readSessionFileEvents,
   resolveSessionEvents,
+  runColdArchiveForSession,
   runCompactionForSession,
   runSelfCheck,
   runTailPruneForSession,
@@ -76,6 +88,7 @@ const RESTRICTED_TOOL_CONFIG_KEYS = Object.freeze([
   'summarizationProvider',
   'summarizationModel',
   'ignoreSourceKinds',
+  'coldArchiveDir',
 ])
 
 export const WORKFISH_COMPACT_CONFIG_SCHEMA = Object.freeze({
@@ -96,10 +109,12 @@ export const WORKFISH_COMPACT_CONFIG_SCHEMA = Object.freeze({
         'set',
         'compact_now',
         'recall',
+        'archive_list',
+        'archive_read',
         'self_check',
       ],
       description:
-        '操作类型：status 查看状态，on/off 开关，bind/unbind 绑定或排除会话，bind_workdir/unbind_workdir 绑定或移除目录，set 修改参数（含干活/陪伴档位），compact_now 排队立即压缩当前会话，recall 按 seq 区间或关键词只读回查当前会话被折叠的历史原话，self_check 只读无 Token 消耗的插件体检。',
+        '操作类型：status 查看状态，on/off 开关，bind/unbind 绑定或排除会话，bind_workdir/unbind_workdir 绑定或移除目录，set 修改参数（含干活/陪伴档位），compact_now 排队立即压缩当前会话，recall 按 seq 区间或关键词只读回查当前会话被折叠的历史原话，archive_list 列出本会话冷归档目录与短印象，archive_read 按 archiveId 或关键词翻读独立冷归档文件夹里的远期摘要全文，self_check 只读无 Token 消耗的插件体检。',
     },
     compactProfile: {
       type: 'string',
@@ -199,6 +214,30 @@ export const WORKFISH_COMPACT_CONFIG_SCHEMA = Object.freeze({
       type: 'integer',
       description: '单条阶段记忆总览的最大字数（默认 5000，范围 300 到 16000）。',
     },
+    coldArchiveEnabled: {
+      type: 'boolean',
+      description: '是否开启自动冷归档减重（默认 false=仅手动；开启后当旧摘要底座超阈值时自动外存到独立冷归档文件夹并在对话里留短印象）。',
+    },
+    coldArchiveTriggerChars: {
+      type: 'integer',
+      description: '自动冷归档触发水位：保护线前温摘要总字数阈值（默认 150000，范围 10000 到 2000000）。',
+    },
+    coldArchiveKeepRecent: {
+      type: 'integer',
+      description: '冷归档时在上下文中保留最近多少条温摘要不移出（默认 16，范围 2 到 100）。',
+    },
+    coldArchiveBatchSize: {
+      type: 'integer',
+      description: '单次冷归档打包外存的连续温摘要条数（默认 20，范围 3 到 80）。',
+    },
+    coldArchiveMaxImpressionChars: {
+      type: 'integer',
+      description: '冷归档后留在对话里的短印象字数上限（默认 500，范围 120 到 2000）。',
+    },
+    archiveId: {
+      type: 'string',
+      description: '仅 archive_read 使用：要翻读的冷归档 ID（如 arc-20261214-seq10-6579-ab12）。',
+    },
     debug: {
       type: 'boolean',
       description: '是否开启调试日志（默认 false）。',
@@ -260,6 +299,20 @@ export const WORKFISH_COMPACT_OUTPUT_SCHEMA = Object.freeze({
         text: { type: 'string' },
       },
     },
+    archive: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        mode: { type: 'string' },
+        archiveId: { type: 'string' },
+        query: { type: 'string' },
+        totalCount: { type: 'integer' },
+        matchedCount: { type: 'integer' },
+        totalRawChars: { type: 'integer' },
+        truncated: { type: 'boolean' },
+        text: { type: 'string' },
+      },
+    },
     preview: {
       type: 'object',
       additionalProperties: false,
@@ -304,6 +357,12 @@ export const WORKFISH_COMPACT_OUTPUT_SCHEMA = Object.freeze({
         rollupKeepRecentTombstones: { type: 'integer' },
         rollupBatchSize: { type: 'integer' },
         rollupMaxSummaryChars: { type: 'integer' },
+        coldArchiveEnabled: { type: 'boolean' },
+        coldArchiveTriggerChars: { type: 'integer' },
+        coldArchiveKeepRecent: { type: 'integer' },
+        coldArchiveBatchSize: { type: 'integer' },
+        coldArchiveMaxImpressionChars: { type: 'integer' },
+        coldArchiveDir: { type: 'string' },
         ignoreSourceKinds: { type: 'array', items: { type: 'string' } },
         debug: { type: 'boolean' },
       },
@@ -390,6 +449,13 @@ export function createConfigToolDefinition({
       render: (_args, out) => {
         if (out?.action === 'recall' && out?.ok && typeof out?.recall?.text === 'string') {
           return [{ type: 'text', text: out.recall.text }]
+        }
+        if (
+          (out?.action === 'archive_list' || out?.action === 'archive_read') &&
+          out?.ok &&
+          typeof out?.archive?.text === 'string'
+        ) {
+          return [{ type: 'text', text: out.archive.text }]
         }
         return [{ type: 'text', text: JSON.stringify(out ?? {}, null, 2) }]
       },
@@ -623,6 +689,19 @@ export function createConfigToolDefinition({
         if (args.rollupMaxSummaryChars !== undefined) {
           patch.rollupMaxSummaryChars = args.rollupMaxSummaryChars
         }
+        if (args.coldArchiveEnabled !== undefined) patch.coldArchiveEnabled = args.coldArchiveEnabled
+        if (args.coldArchiveTriggerChars !== undefined) {
+          patch.coldArchiveTriggerChars = args.coldArchiveTriggerChars
+        }
+        if (args.coldArchiveKeepRecent !== undefined) {
+          patch.coldArchiveKeepRecent = args.coldArchiveKeepRecent
+        }
+        if (args.coldArchiveBatchSize !== undefined) {
+          patch.coldArchiveBatchSize = args.coldArchiveBatchSize
+        }
+        if (args.coldArchiveMaxImpressionChars !== undefined) {
+          patch.coldArchiveMaxImpressionChars = args.coldArchiveMaxImpressionChars
+        }
         if (args.debug !== undefined) patch.debug = args.debug
 
         try {
@@ -638,6 +717,88 @@ export function createConfigToolDefinition({
           }
         } catch (err) {
           return { ok: false, action: 'set', error: err?.message ?? String(err) }
+        }
+      }
+
+      if (action === 'archive_list') {
+        const normCallerSid = normalizeSid(callerSid)
+        if (!normCallerSid) {
+          return {
+            ok: false,
+            action: 'archive_list',
+            error: '无法识别当前调用会话，拒绝列出冷归档目录。',
+          }
+        }
+        const config = loadConfig(effConfigPath)
+        const defaultRoot = resolveDefaultColdArchiveRoot(ctx, {
+          configPath: effConfigPath,
+          dshHome: effDshHome,
+        })
+        const rootDir = resolveColdArchiveRoot(defaultRoot, config)
+        const listed = listColdArchives(rootDir, callerSid, { query: args.query })
+        const lines =
+          listed.entries.length === 0
+            ? [
+                args.query
+                  ? `未找到包含「${args.query}」的冷归档（当前会话共有 ${listed.totalCount} 份冷归档）。`
+                  : '当前会话尚无外存的冷归档记录。',
+              ]
+            : [
+                `当前会话共有 ${listed.totalCount} 份冷归档（累计外存 ${listed.totalRawChars} 字）：`,
+                ...listed.entries.map(
+                  (e) =>
+                    `- ${e.archiveId}（seq ${e.displayStartSeq ?? '?'}-${e.displayEndSeq ?? '?'} · ${e.itemCount} 条/${e.rawChars}字 · ${e.createdAtDisplay || e.createdAt || ''}）\n  印象：${String(e.impression || '').replace(/\n+/g, ' / ').slice(0, 180)}`
+                ),
+              ]
+        return {
+          ok: true,
+          action: 'archive_list',
+          archive: {
+            mode: 'list',
+            ...(typeof args.query === 'string' && args.query.trim() ? { query: args.query.trim() } : {}),
+            totalCount: listed.totalCount,
+            matchedCount: listed.matchedCount ?? listed.entries.length,
+            totalRawChars: listed.totalRawChars,
+            truncated: false,
+            text: lines.join('\n'),
+          },
+        }
+      }
+
+      if (action === 'archive_read') {
+        const normCallerSid = normalizeSid(callerSid)
+        if (!normCallerSid) {
+          return {
+            ok: false,
+            action: 'archive_read',
+            error: '无法识别当前调用会话，拒绝读取冷归档文件。',
+          }
+        }
+        const config = loadConfig(effConfigPath)
+        const defaultRoot = resolveDefaultColdArchiveRoot(ctx, {
+          configPath: effConfigPath,
+          dshHome: effDshHome,
+        })
+        const rootDir = resolveColdArchiveRoot(defaultRoot, config)
+        const res = readColdArchive(rootDir, callerSid, {
+          archiveId: args.archiveId,
+          query: args.query,
+          maxChars: args.maxChars,
+        })
+        if (!res.ok) {
+          return { ok: false, action: 'archive_read', error: res.error }
+        }
+        return {
+          ok: true,
+          action: 'archive_read',
+          archive: {
+            mode: res.mode,
+            ...(res.archiveId ? { archiveId: res.archiveId } : {}),
+            ...(res.query ? { query: res.query } : {}),
+            ...(Number.isFinite(res.matchedCount) ? { matchedCount: res.matchedCount } : {}),
+            truncated: Boolean(res.truncated),
+            text: res.text,
+          },
         }
       }
 
@@ -885,23 +1046,39 @@ export function apply(ctx, options = {}) {
       if (!manual) {
         const effConfigPath = resolveConfigPath(ctx, options)
         const cfg = loadConfig(effConfigPath)
-        if (!cfg.enabled || cfg.autoCompact === false) return
+        if (!cfg.enabled || (cfg.autoCompact === false && !cfg.coldArchiveEnabled)) return
       }
 
       inFlightSessions.add(normSid)
 
       Promise.resolve()
-        .then(() =>
-          runCompactionForSession(ctx, session, {
-            ...options,
-            inFlightSessions,
-            lockHeldByCaller: true,
-            llm: options.llm ?? llmRef.current,
-            ...(manual
-              ? { manualTrigger: true, ignoreThreshold: Boolean(manual.force) }
-              : { autoTrigger: true }),
-          })
-        )
+        .then(async () => {
+          const effConfigPath = resolveConfigPath(ctx, options)
+          const cfg = loadConfig(effConfigPath)
+          let compactExecuted = false
+          if (manual || cfg.autoCompact !== false) {
+            const compactRes = await runCompactionForSession(ctx, session, {
+              ...options,
+              inFlightSessions,
+              lockHeldByCaller: true,
+              llm: options.llm ?? llmRef.current,
+              ...(manual
+                ? { manualTrigger: true, ignoreThreshold: Boolean(manual.force) }
+                : { autoTrigger: true }),
+            })
+            compactExecuted = Boolean(compactRes?.executed)
+          }
+          if (!manual && cfg.coldArchiveEnabled === true) {
+            await runColdArchiveForSession(ctx, session, {
+              ...options,
+              inFlightSessions,
+              autoTrigger: true,
+              sameTurnAfterCompact: compactExecuted,
+              lockHeldByCaller: true,
+              llm: options.llm ?? llmRef.current,
+            })
+          }
+        })
         .catch((err) => {
           logWarn(ctx, `异步折叠执行异常（已捕获降级）：${err?.message ?? String(err)}`)
         })
