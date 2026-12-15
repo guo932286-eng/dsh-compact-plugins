@@ -11,6 +11,7 @@ import {
   createMemuFoldSession,
   createMemuLink,
   decideMemuGate,
+  describeMemuLinkage,
   getMemuSyncState,
   readLegacyMemuSync,
   resolveMemuDataDir,
@@ -475,4 +476,71 @@ test('折叠许可会话：长摘要期间临近过期自动续期，续期失�
   const status = await fold.finish()
   assert.equal(calls.commit.length, 1)
   assert.equal(status.outcome, 'committed')
+})
+
+test('externalFold.active 提前让路、reservation-expired 补调通知、service.internal 与单类型 describeMemuLinkage', async () => {
+  // 1) externalFold.active === true 时 auto/manual 在调用模型前提前让路，emergency 允许继续
+  const link = createMemuLink()
+  const heldSync = {
+    source: 'service',
+    known: true,
+    bound: true,
+    internal: false,
+    checkedThroughSeq: 100,
+    consolidating: { active: false, kind: null, leaseUntil: null },
+    externalFold: { active: true, leaseUntil: Date.now() + 60_000, throughSeq: 50 },
+  }
+  assert.equal(decideMemuGate(link, heldSync, { mode: 'auto' }).proceed, false)
+  assert.equal(decideMemuGate(link, heldSync, { mode: 'auto' }).reason, 'memu_external_fold_held')
+  assert.equal(decideMemuGate(link, heldSync, { mode: 'manual' }).proceed, false)
+  assert.equal(decideMemuGate(link, heldSync, { mode: 'manual' }).reason, 'memu_external_fold_held')
+  assert.equal(decideMemuGate(link, heldSync, { mode: 'emergency' }).proceed, true)
+
+  // 2) commit 返回 reservation-expired 且已有成功写入时，自动补调一次幂等 notifyExternalCompaction
+  const notifyCalls = []
+  const { service, calls } = fakeService()
+  service.commitExternalCompaction = (token, payload) => {
+    calls.commit.push({ token, payload })
+    return { ok: false, reasonCode: 'reservation-expired' }
+  }
+  service.notifyExternalCompaction = (sid, payload) => {
+    notifyCalls.push({ sid, payload })
+    return { releasedMessageIds: payload.foldedMessageIds, releasedMemoryIds: ['mem-expired'] }
+  }
+  const fold = createMemuFoldSession({
+    link: linkWith(service),
+    sessionId: SID,
+    events: buildEvents(),
+    gate: { coordinate: true },
+  })
+  assert.equal((await fold.beforeWrite()).ok, true)
+  fold.recordWrite({ sourceEventSeqs: [2, 3, 4] })
+  const st = await fold.finish()
+  assert.equal(calls.commit.length, 1)
+  assert.equal(notifyCalls.length, 1)
+  assert.deepEqual(notifyCalls[0].payload.foldedMessageIds, ['u-1', 'a-1'])
+  assert.equal(st.outcome, 'committed_via_notify')
+  assert.equal(st.releasedMemoryIds, 1)
+
+  // 3) 服务直接返回 internal / consolidationFork 时免读盘识别，且 describeMemuLinkage 省略 null 可选键
+  const { service: svcInternal } = fakeService({
+    state: {
+      bound: true,
+      internal: true,
+      checkedThroughSeq: null,
+      pendingThroughSeq: null,
+      externalFold: { active: true, leaseUntil: Date.now() + 30_000, throughSeq: null },
+    },
+  })
+  const internalLink = linkWith(svcInternal)
+  const sync = getMemuSyncState(internalLink, SID, { memuDataDir: '/nonexistent-dir-should-not-matter' })
+  assert.equal(sync.internal, true)
+  assert.equal(sync.externalFold.active, true)
+  const desc = describeMemuLinkage(internalLink, sync)
+  assert.equal(desc.channel, 'service')
+  assert.equal(desc.internal, true)
+  assert.equal(desc.externalFold, true)
+  assert.equal(Object.prototype.hasOwnProperty.call(desc, 'checkedThroughSeq'), false)
+  assert.equal(Object.prototype.hasOwnProperty.call(desc, 'pendingThroughSeq'), false)
+  assert.equal(Object.prototype.hasOwnProperty.call(desc, 'degraded'), false)
 })

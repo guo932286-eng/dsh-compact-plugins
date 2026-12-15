@@ -182,6 +182,7 @@ export function readLegacyMemuSync(sessionId, { dshHome = '', memuDataDir = '', 
     checkedThroughSeq: null,
     pendingThroughSeq: null,
     consolidating: { active: false, kind: null, leaseUntil: null },
+    externalFold: { active: false, leaseUntil: null, throughSeq: null },
     degraded: null,
   }
   const rootDir = resolveMemuDataDir({ dshHome, memuDataDir, env })
@@ -235,8 +236,16 @@ export function readLegacyMemuSync(sessionId, { dshHome = '', memuDataDir = '', 
 function normalizeServiceState(raw) {
   if (!isPlainObject(raw)) return null
   const consolidating = isPlainObject(raw.consolidating) ? raw.consolidating : {}
+  const externalFold = isPlainObject(raw.externalFold) ? raw.externalFold : {}
+  const serviceInternal =
+    typeof raw.internal === 'boolean'
+      ? raw.internal
+      : typeof raw.consolidationFork === 'boolean'
+        ? raw.consolidationFork
+        : null
   return {
     bound: raw.bound === true,
+    ...(serviceInternal !== null ? { internal: serviceInternal } : {}),
     libraryId: typeof raw.libraryId === 'string' ? raw.libraryId : null,
     checkedThroughSeq: isSeq(raw.checkedThroughSeq) ? raw.checkedThroughSeq : null,
     pendingThroughSeq: isSeq(raw.pendingThroughSeq) ? raw.pendingThroughSeq : null,
@@ -245,6 +254,11 @@ function normalizeServiceState(raw) {
       active: consolidating.active === true,
       kind: typeof consolidating.kind === 'string' ? consolidating.kind : null,
       leaseUntil: Number.isFinite(consolidating.leaseUntil) ? consolidating.leaseUntil : null,
+    },
+    externalFold: {
+      active: externalFold.active === true,
+      leaseUntil: Number.isFinite(externalFold.leaseUntil) ? externalFold.leaseUntil : null,
+      throughSeq: isSeq(externalFold.throughSeq) ? externalFold.throughSeq : null,
     },
   }
 }
@@ -257,22 +271,39 @@ export function getMemuSyncState(link, sessionId, options = {}) {
   const config = options.config ?? {}
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
   if (config.memuCoordination === 'off' || !sessionId) {
-    return { source: 'none', known: true, bound: false, internal: false, checkedThroughSeq: null, pendingThroughSeq: null, consolidating: { active: false, kind: null, leaseUntil: null } }
+    return {
+      source: 'none',
+      known: true,
+      bound: false,
+      internal: false,
+      checkedThroughSeq: null,
+      pendingThroughSeq: null,
+      consolidating: { active: false, kind: null, leaseUntil: null },
+      externalFold: { active: false, leaseUntil: null, throughSeq: null },
+    }
   }
-  // 服务 v1 不暴露 consolidationFork，内部子会话标记仍只读取自绑定文件。
-  const legacy = readLegacyMemuSync(sessionId, { dshHome: options.dshHome, memuDataDir: options.memuDataDir, nowMs, env: options.env })
+  const readLegacy = () =>
+    readLegacyMemuSync(sessionId, {
+      dshHome: options.dshHome,
+      memuDataDir: options.memuDataDir,
+      nowMs,
+      env: options.env,
+    })
   const service = link?.service ?? null
   if (service) {
     let raw
     try {
       raw = service.getSessionSyncState(String(sessionId))
     } catch (err) {
-      return { ...legacy, source: 'service', known: false, degraded: `service error: ${err?.message ?? String(err)}` }
+      return { ...readLegacy(), source: 'service', known: false, degraded: `service error: ${err?.message ?? String(err)}` }
     }
     const state = normalizeServiceState(raw)
-    if (!state) return { ...legacy, source: 'service', known: false, degraded: 'service returned no state' }
-    return { source: 'service', known: true, internal: legacy.internal, degraded: null, ...state }
+    if (!state) return { ...readLegacy(), source: 'service', known: false, degraded: 'service returned no state' }
+    // 服务已暴露 internal/consolidationFork 时零读盘；否则按需只读一次绑定文件识别内部整理子会话。
+    const internal = typeof state.internal === 'boolean' ? state.internal : readLegacy().internal
+    return { source: 'service', known: true, degraded: null, ...state, internal }
   }
+  const legacy = readLegacy()
   if (!legacy.installed) return { ...legacy, source: 'none' }
   return { ...legacy, source: 'legacy' }
 }
@@ -301,6 +332,12 @@ export function decideMemuGate(link, sync, { mode = 'auto', config = {}, session
     if (mode === 'auto') return { ...pass, proceed: false, reason: 'memu_consolidating' }
     if (mode === 'manual') return { ...pass, proceed: false, reason: 'memu_consolidating' }
     return { ...pass, coordinate, reason: 'memu_consolidating_emergency' }
+  }
+  if (sync.externalFold?.active) {
+    if (mode === 'auto' || mode === 'manual') {
+      return { ...pass, proceed: false, reason: 'memu_external_fold_held' }
+    }
+    return { ...pass, coordinate, reason: 'memu_external_fold_emergency' }
   }
   if (mode === 'auto' && config.memuRespectCursor !== false) {
     const cap = isSeq(sync.checkedThroughSeq) ? sync.checkedThroughSeq : -1
@@ -478,6 +515,18 @@ export function createMemuFoldSession({ link, sessionId, events = [], gate, mode
       status.releasedMessageIds = Array.isArray(res.releasedMessageIds) ? res.releasedMessageIds.length : 0
       status.releasedMemoryIds = Array.isArray(res.releasedMemoryIds) ? res.releasedMemoryIds.length : 0
       say(`已提交折叠通知：移除消息 ${payload.foldedMessageIds.length} 条，撤销注入 ${status.releasedMessageIds} 条，guide=${payload.preservedGuide} anchor=${payload.preservedAnchor}`)
+    } else if (res?.reasonCode === 'reservation-expired' && typeof service.notifyExternalCompaction === 'function') {
+      // 宿主替换已成功但租约刚好过期：按契约补调一次幂等 notifyExternalCompaction 完成精确去重撤销。
+      try {
+        const repaired = service.notifyExternalCompaction(String(sessionId), payload)
+        status.outcome = 'committed_via_notify'
+        status.releasedMessageIds = Array.isArray(repaired?.releasedMessageIds) ? repaired.releasedMessageIds.length : 0
+        status.releasedMemoryIds = Array.isArray(repaired?.releasedMemoryIds) ? repaired.releasedMemoryIds.length : 0
+        say(`折叠租约已过期，已通过 notifyExternalCompaction 补做精确撤销：移除消息 ${payload.foldedMessageIds.length} 条，撤销注入 ${status.releasedMessageIds} 条`)
+      } catch (err) {
+        status.outcome = 'commit_reservation-expired'
+        say(`折叠租约过期且补调 notifyExternalCompaction 失败：${err?.message ?? String(err)}`)
+      }
     } else {
       status.outcome = `commit_${res?.reasonCode ?? 'failed'}`
       say(`提交折叠通知未成功（${res?.reasonCode ?? 'unknown'}），去重记录保持原状`)
@@ -498,7 +547,7 @@ export function createMemuFoldSession({ link, sessionId, events = [], gate, mode
   }
 }
 
-/** 给 status 工具与面板展示的精简联动状态。 */
+/** 给 status 工具与面板展示的精简联动状态（严格满足 DSH 单类型 JSON Schema，无值可选键省略）。 */
 export function describeMemuLinkage(link, sync) {
   return {
     channel: link?.service ? 'service' : sync?.source === 'legacy' ? 'legacy' : 'none',
@@ -506,9 +555,10 @@ export function describeMemuLinkage(link, sync) {
     known: sync ? sync.known !== false : true,
     bound: Boolean(sync?.bound),
     internal: Boolean(sync?.internal),
-    checkedThroughSeq: sync?.checkedThroughSeq ?? null,
-    pendingThroughSeq: sync?.pendingThroughSeq ?? null,
+    ...(isSeq(sync?.checkedThroughSeq) ? { checkedThroughSeq: sync.checkedThroughSeq } : {}),
+    ...(isSeq(sync?.pendingThroughSeq) ? { pendingThroughSeq: sync.pendingThroughSeq } : {}),
     consolidating: Boolean(sync?.consolidating?.active),
-    degraded: sync?.degraded ?? null,
+    externalFold: Boolean(sync?.externalFold?.active),
+    ...(typeof sync?.degraded === 'string' && sync.degraded ? { degraded: sync.degraded } : {}),
   }
 }

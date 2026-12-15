@@ -678,10 +678,23 @@ test('6. 兼容 local-fish-compact 历史墓碑、去噪合并空壳、原话优
 })
 
 test('7. companion_compact_config 工具 Schema 无禁忌字段，绑定/排队 compact_now 与 apply 多面注册正常', async () => {
+  const assertSingleTypeStrings = (node, p = 'schema') => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      node.forEach((item, i) => assertSingleTypeStrings(item, `${p}[${i}]`))
+      return
+    }
+    if (Object.prototype.hasOwnProperty.call(node, 'type')) {
+      assert.equal(typeof node.type, 'string', `${p}.type 必须为单类型字符串（DSH 拒绝 type 数组）`)
+    }
+    for (const [k, v] of Object.entries(node)) assertSingleTypeStrings(v, `${p}.${k}`)
+  }
   for (const forbidden of ['anyOf', 'oneOf', 'minimum', 'maximum']) {
     assert.equal(containsKeyDeep(COMPANION_COMPACT_CONFIG_SCHEMA, forbidden), false)
     assert.equal(containsKeyDeep(COMPANION_COMPACT_OUTPUT_SCHEMA, forbidden), false)
   }
+  assertSingleTypeStrings(COMPANION_COMPACT_CONFIG_SCHEMA, 'configSchema')
+  assertSingleTypeStrings(COMPANION_COMPACT_OUTPUT_SCHEMA, 'outputSchema')
 
   const tmpDir = createTempDir()
   const dshHome = path.join(tmpDir, '.dsh')

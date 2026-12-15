@@ -260,11 +260,26 @@ test('3. 工具层 workfish_compact_config、只读 recall、Web API、二级合
   fs.mkdirSync(path.dirname(configPath), { recursive: true })
 
   // 确认配置隔离和 Schema 合规
+  const assertSingleTypeStrings = (node, p = 'schema') => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      node.forEach((item, i) => assertSingleTypeStrings(item, `${p}[${i}]`))
+      return
+    }
+    if (Object.prototype.hasOwnProperty.call(node, 'type')) {
+      assert.equal(typeof node.type, 'string', `${p}.type 必须为单类型字符串（DSH 拒绝 type 数组）`)
+    }
+    for (const [k, v] of Object.entries(node)) assertSingleTypeStrings(v, `${p}.${k}`)
+  }
   assert.equal(PLUGIN_NAME, 'dsh-workfish-compact')
   assert.equal(TOMBSTONE_SOURCE_KIND, 'plugin:dsh-workfish-compact')
   assert.deepEqual(COMPACT_PROFILES, ['hybrid', 'work', 'companion'])
   assert.equal(JSON.stringify(WORKFISH_COMPACT_CONFIG_SCHEMA).includes('anyOf'), false)
   assert.equal(JSON.stringify(WORKFISH_COMPACT_OUTPUT_SCHEMA).includes('anyOf'), false)
+  assert.equal(JSON.stringify(WORKFISH_COMPACT_CONFIG_SCHEMA).includes('oneOf'), false)
+  assert.equal(JSON.stringify(WORKFISH_COMPACT_OUTPUT_SCHEMA).includes('oneOf'), false)
+  assertSingleTypeStrings(WORKFISH_COMPACT_CONFIG_SCHEMA, 'configSchema')
+  assertSingleTypeStrings(WORKFISH_COMPACT_OUTPUT_SCHEMA, 'outputSchema')
 
   const sid = 'session-workfish-01'
   saveConfig(
