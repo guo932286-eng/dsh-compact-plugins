@@ -39,6 +39,14 @@ import {
   selectRunsForRange,
 } from './planner.mjs'
 import { streamZstdFileLinesSync } from './zstd.mjs'
+import {
+  applyCursorCap,
+  createMemuFoldSession,
+  decideMemuGate,
+  describeMemuLinkage,
+  getDefaultMemuLink,
+  getMemuSyncState,
+} from './memu-coordination.mjs'
 
 export { hasActiveHostCompaction }
 
@@ -576,6 +584,48 @@ async function appendTombstoneToSession(ctx, session, sessionId, rawTombstone, c
   }
 }
 
+/**
+ * 打开一次 MemU 协同闸门：读取同步状态、做让路/游标决策，并准备惰性折叠许可会话。
+ * 任何异常都按 fail-open 处理（视为未安装 MemU），绝不阻塞压缩或主对话。
+ */
+function openMemuGate({ sessionId, events, config, options, dshHome, mode, respectCursor = true, dbg }) {
+  const link = options.memuLink ?? getDefaultMemuLink()
+  try {
+    const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
+    const sync = getMemuSyncState(link, sessionId, {
+      config,
+      dshHome,
+      memuDataDir: options.memuDataDir,
+      nowMs,
+    })
+    const gate = decideMemuGate(link, sync, {
+      mode,
+      config: respectCursor ? config : { ...config, memuRespectCursor: false },
+      sessionKey: normalizeSid(sessionId),
+      nowMs,
+    })
+    if (sync.source !== 'none') {
+      dbg(
+        `MemU 协同: 通道=${sync.source} known=${sync.known} bound=${sync.bound} checked=${sync.checkedThroughSeq ?? '-'} pending=${sync.pendingThroughSeq ?? '-'} 整理中=${Boolean(sync.consolidating?.active)} 模式=${mode} 决策=${gate.reason}${gate.cursorCap !== null ? ` cap=${gate.cursorCap}` : ''}${sync.degraded ? ` degraded=${sync.degraded}` : ''}`
+      )
+    }
+    const fold = createMemuFoldSession({ link, sessionId, events, gate, mode, log: dbg })
+    return { link, sync, gate, fold }
+  } catch (err) {
+    dbg(`MemU 协同闸门异常（已按未安装处理）：${err?.message ?? String(err)}`)
+    return null
+  }
+}
+
+async function finishMemuFold(memu) {
+  if (!memu?.fold) return null
+  try {
+    return await memu.fold.finish()
+  } catch {
+    return null
+  }
+}
+
 export async function runCompactionForSession(ctx, session, options = {}) {
   const sessionId = resolveSessionId(session)
   const cwd = resolveSessionCwd(session)
@@ -583,6 +633,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
   const inFlight = getInFlightSet(options)
   const shouldLock = Boolean(normSid) && !options.dryRun && !options.lockHeldByCaller
 
+  let memu = null
   if (shouldLock) {
     if (inFlight.has(normSid)) {
       return { executed: false, reason: 'in_flight', tombstones: [] }
@@ -719,7 +770,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       return { executed: false, reason: plan.reason, plan, tombstones: [] }
     }
 
-    const selectedRuns = hasSelectionFilter
+    let selectedRuns = hasSelectionFilter
       ? selectRunsForRange(
           plan.runs,
           {
@@ -740,6 +791,53 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       }
     }
 
+    if (!options.dryRun) {
+      const emergencyChars = Math.floor(
+        (effectiveConfig.thresholdChars * (effectiveConfig.memuEmergencyPercent || 150)) / 100
+      )
+      const memuMode =
+        options.autoTrigger && !options.manualTrigger
+          ? Number(plan.activeChars) >= emergencyChars
+            ? 'emergency'
+            : 'auto'
+          : 'manual'
+      memu = openMemuGate({
+        sessionId,
+        events,
+        config: effectiveConfig,
+        options,
+        dshHome,
+        mode: memuMode,
+        dbg,
+      })
+      if (memu && !memu.gate.proceed) {
+        dbg(`MemU 协同让路：${memu.gate.reason}`)
+        return {
+          executed: false,
+          reason: memu.gate.reason,
+          plan,
+          tombstones: [],
+          memu: describeMemuLinkage(memu.link, memu.sync),
+        }
+      }
+      if (memu && memu.gate.cursorCap !== null) {
+        const capped = applyCursorCap(selectedRuns, memu.gate.cursorCap)
+        if (capped.length < selectedRuns.length) {
+          dbg(`MemU 游标限制：只折叠已整理到 seq ${memu.gate.cursorCap} 的 ${capped.length}/${selectedRuns.length} 段`)
+        }
+        selectedRuns = capped
+        if (selectedRuns.length === 0) {
+          return {
+            executed: false,
+            reason: 'memu_cursor_wait',
+            plan,
+            tombstones: [],
+            memu: describeMemuLinkage(memu.link, memu.sync),
+          }
+        }
+      }
+    }
+
     const llm = options.llm ?? ctx?.llm ?? null
     let effectiveSummarizer = null
     if (typeof options.summarizer === 'function') {
@@ -756,6 +854,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
     }
 
     const tombstones = []
+    let memuStop = null
     const maxContentRuns = hasSelectionFilter
       ? Number.isFinite(options.maxRunsLimit)
         ? options.maxRunsLimit
@@ -893,6 +992,14 @@ export async function runCompactionForSession(ctx, session, options = {}) {
         continue
       }
 
+      if (memu) {
+        const permit = await memu.fold.beforeWrite()
+        if (!permit.ok) {
+          memuStop = permit.reason
+          break
+        }
+      }
+
       let res
       try {
         res = await appendTombstoneToSession(ctx, session, sessionId, tombstone, options.appendEvent)
@@ -918,13 +1025,14 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       }
 
       tombstones.push(tombstone)
+      memu?.fold.recordWrite(tombstone)
       dbg(`第 ${i + 1} 段写入成功，摘要 ${summaryResult.text.length} 字`)
     }
 
     if (tombstones.length === 0) {
       return {
         executed: false,
-        reason: 'skipped_contended_or_changed',
+        reason: memuStop ?? 'skipped_contended_or_changed',
         plan,
         tombstones,
       }
@@ -932,11 +1040,13 @@ export async function runCompactionForSession(ctx, session, options = {}) {
 
     return {
       executed: true,
-      reason: runsToDo.length < selectedRuns.length ? 'compacted_partial' : 'compacted',
+      reason:
+        memuStop || runsToDo.length < selectedRuns.length ? 'compacted_partial' : 'compacted',
       plan,
       tombstones,
     }
   } finally {
+    await finishMemuFold(memu)
     if (shouldLock) {
       inFlight.delete(normSid)
     }
@@ -950,6 +1060,7 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
   const inFlight = getInFlightSet(options)
   const shouldLock = Boolean(normSid) && !options.dryRun && !options.lockHeldByCaller
 
+  let memu = null
   if (shouldLock) {
     if (inFlight.has(normSid)) {
       return { executed: false, reason: 'in_flight', archives: [], tombstones: [] }
@@ -1116,6 +1227,30 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
     const archives = []
     const tombstones = []
     let releasedChars = 0
+    let memuStop = null
+    memu = openMemuGate({
+      sessionId,
+      events,
+      config: effectiveConfig,
+      options,
+      dshHome,
+      mode: options.autoTrigger && !options.manualTrigger ? 'auto' : 'manual',
+      // 冷归档只搬运已有温摘要，原文早已折叠，不受整理游标限制
+      respectCursor: false,
+      dbg,
+    })
+    if (memu && !memu.gate.proceed) {
+      dbg(`冷归档 MemU 协同让路：${memu.gate.reason}`)
+      return {
+        executed: false,
+        reason: memu.gate.reason,
+        plan,
+        archiveRoot,
+        archives: [],
+        tombstones: [],
+        memu: describeMemuLinkage(memu.link, memu.sync),
+      }
+    }
 
     for (const batch of batchesToDo) {
       const imp = await buildColdArchiveImpressionDetailed(
@@ -1129,6 +1264,14 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
       if (!isRunStillOnSurface(session, batch, liveEvents)) {
         dbg(`冷归档跳过 seq ${batch.startSeq}-${batch.endSeq}：surface 已变更`)
         continue
+      }
+
+      if (memu) {
+        const permit = await memu.fold.beforeWrite()
+        if (!permit.ok) {
+          memuStop = permit.reason
+          break
+        }
       }
 
       const written = writeColdArchiveBatch({
@@ -1153,12 +1296,13 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
       }
       archives.push(written)
       tombstones.push(tombstone)
+      memu?.fold.recordWrite(tombstone)
       releasedChars += Math.max(0, batch.rawChars - String(tombstone.content?.[0]?.text || '').length)
     }
 
     return {
       executed: tombstones.length > 0,
-      reason: tombstones.length > 0 ? 'cold_archived' : 'skipped_contended_or_changed',
+      reason: tombstones.length > 0 ? 'cold_archived' : memuStop ?? 'skipped_contended_or_changed',
       plan,
       archiveRoot,
       releasedChars,
@@ -1166,6 +1310,7 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
       tombstones,
     }
   } finally {
+    await finishMemuFold(memu)
     if (shouldLock) {
       inFlight.delete(normSid)
     }
@@ -1179,6 +1324,7 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
   const inFlight = getInFlightSet(options)
   const shouldLock = Boolean(normSid) && !options.dryRun && !options.lockHeldByCaller
 
+  let memu = null
   if (shouldLock) {
     if (inFlight.has(normSid)) {
       return { executed: false, reason: 'in_flight', tombstones: [] }
@@ -1398,6 +1544,30 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
 
     const tombstones = []
     const claimedSeqs = new Set()
+    let memuStop = null
+    memu = openMemuGate({
+      sessionId,
+      events,
+      config: effectiveConfig,
+      options,
+      dshHome,
+      mode: 'manual',
+      dbg,
+    })
+    if (memu && !memu.gate.proceed) {
+      dbg(`尾巴清理 MemU 协同让路：${memu.gate.reason}`)
+      return {
+        executed: false,
+        mode,
+        reason: memu.gate.reason,
+        error:
+          memu.gate.reason === 'memu_consolidating'
+            ? 'dsh-memu-memory 正在整理这个会话，请稍后再试。'
+            : 'dsh-memu-memory 后台整理子会话不允许清理。',
+        plan: prunePlan,
+        tombstones: [],
+      }
+    }
     let releasedTextChars = 0
     let releasedReasoningChars = 0
     let prunedNodes = 0
@@ -1506,6 +1676,14 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
         }
       }
 
+      if (memu) {
+        const permit = await memu.fold.beforeWrite()
+        if (!permit.ok) {
+          memuStop = permit.reason
+          break
+        }
+      }
+
       let res
       try {
         res = await appendTombstoneToSession(ctx, session, sessionId, tombstone, options.appendEvent)
@@ -1531,6 +1709,7 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
       }
 
       tombstones.push(tombstone)
+      memu?.fold.recordWrite(tombstone)
       if (Array.isArray(tombstone?.sourceEventSeqs)) {
         for (const s of tombstone.sourceEventSeqs) {
           if (typeof s === 'number') claimedSeqs.add(s)
@@ -1549,7 +1728,7 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
       return {
         executed: false,
         mode,
-        reason: 'skipped_contended_or_changed',
+        reason: memuStop ?? 'skipped_contended_or_changed',
         plan: prunePlan,
         tombstones,
         prunedNodes: 0,
@@ -1561,7 +1740,8 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
     return {
       executed: true,
       mode,
-      reason: tombstones.length < prunePlan.segments.length ? 'pruned_partial' : 'pruned',
+      reason:
+        memuStop || tombstones.length < prunePlan.segments.length ? 'pruned_partial' : 'pruned',
       plan: prunePlan,
       tombstones,
       prunedNodes,
@@ -1569,6 +1749,7 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
       releasedReasoningChars,
     }
   } finally {
+    await finishMemuFold(memu)
     if (shouldLock) {
       inFlight.delete(normSid)
     }

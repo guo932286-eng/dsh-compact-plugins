@@ -1,0 +1,478 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import {
+  MEMU_COORDINATION_PROTOCOL,
+  applyCursorCap,
+  attachMemuService,
+  createMemuFoldSession,
+  createMemuLink,
+  decideMemuGate,
+  getMemuSyncState,
+  readLegacyMemuSync,
+  resolveMemuDataDir,
+} from '../lib/core/memu-coordination.mjs'
+import {
+  computeProtectedSurfaceIndices,
+  getActiveSurfaceEvents,
+  isMemuAnchorEvent,
+  isMemuGuideEvent,
+  planCompaction,
+  stripMetadataNoise,
+} from '../lib/core/planner.mjs'
+import { runCompactionForSession, runTailPruneForSession } from '../lib/index.js'
+
+const SID = 'session-memu-coord-1'
+
+function tmpDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'compact-memu-'))
+}
+
+function userMsg(seq, id, text) {
+  return {
+    seq,
+    type: 'user/message',
+    surfaceOp: 'append',
+    data: { id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } },
+  }
+}
+
+function assistantMsg(seq, id, text) {
+  return {
+    seq,
+    type: 'assistant/message',
+    surfaceOp: 'append',
+    data: { id, role: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } },
+  }
+}
+
+function memuMsg(seq, id, text) {
+  return {
+    seq,
+    type: 'user/message',
+    surfaceOp: 'append',
+    data: { id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'plugin:dsh-memu-memory', form: 'recall' } },
+  }
+}
+
+/** 8 轮对话；第 1 轮前有旧 guide，第 2 轮夹一条 MemU 召回，第 3 轮前有最新 guide 与 anchor。 */
+function buildEvents() {
+  const events = []
+  let seq = 0
+  const body = (n) => `第${n}轮聊到的生活细节：${'今天一起散步看晚霞'.repeat(60)}`
+  for (let t = 1; t <= 8; t += 1) {
+    events.push({ seq: seq++, type: 'turn/start', data: { turn: t } })
+    if (t === 1) events.push(memuMsg(seq++, 'memu-guide-old', '<memory-guide>旧规则</memory-guide>'))
+    if (t === 2) events.push(memuMsg(seq++, 'memu-recall-2', '<memory-context>他喜欢猫</memory-context>'))
+    if (t === 3) {
+      events.push(memuMsg(seq++, 'memu-guide-new', '<memory-guide>新规则</memory-guide>'))
+      events.push(memuMsg(seq++, 'memu-anchor', '===== memory anchor =====\n- 核心锚点'))
+    }
+    events.push(userMsg(seq++, `u-${t}`, body(t)))
+    events.push(assistantMsg(seq++, `a-${t}`, body(t)))
+    events.push({ seq: seq++, type: 'turn/end', data: { turn: t, reason: { kind: 'completed' } } })
+  }
+  return events
+}
+
+function writeConfig(dir, patch = {}) {
+  const configPath = path.join(dir, 'config.json')
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      enabled: true,
+      thresholdChars: 4000,
+      keepRecentTurns: 2,
+      memuEmergencyPercent: 500,
+      minBatchTurns: 0,
+      minBatchChars: 0,
+      useLlm: false,
+      maxRunsPerTurn: 4,
+      ...patch,
+    })
+  )
+  return configPath
+}
+
+function makeSession(events) {
+  const appended = []
+  return {
+    appended,
+    session: {
+      id: SID,
+      header: { id: SID },
+      log: events,
+      get surface() {
+        return { nodes: getActiveSurfaceEvents(events).map((e) => e.seq) }
+      },
+      appendEvent(ev) {
+        appended.push(ev)
+      },
+    },
+  }
+}
+
+function fakeService({ state = {}, begin = null, commitThrows = false, renew = null } = {}) {
+  const calls = { sync: 0, begin: [], renew: [], commit: [], abort: [] }
+  const service = {
+    protocol: MEMU_COORDINATION_PROTOCOL,
+    version: 1,
+    getSessionSyncState(sid) {
+      calls.sync += 1
+      return {
+        bound: true,
+        libraryId: 'lib_test',
+        checkedThroughSeq: 1000,
+        pendingThroughSeq: null,
+        checkedAt: null,
+        consolidating: { active: false, kind: null, leaseUntil: null },
+        ...state,
+      }
+    },
+    beginExternalCompaction(sid, opts) {
+      calls.begin.push({ sid, opts })
+      return begin ?? { ok: true, token: 'tok-1', leaseUntil: Date.now() + 120_000, checkedThroughSeq: 1000 }
+    },
+    renewExternalCompaction(token, opts) {
+      calls.renew.push({ token, opts })
+      return renew ?? { ok: true, leaseUntil: Date.now() + 120_000 }
+    },
+    commitExternalCompaction(token, payload) {
+      calls.commit.push({ token, payload })
+      if (commitThrows) throw new TypeError('preservedGuide and preservedAnchor must be explicit booleans')
+      return {
+        ok: true,
+        releasedMessageIds: payload.foldedMessageIds.filter((id) => id.startsWith('memu-')),
+        releasedMemoryIds: ['m-1'],
+        leaseReleased: true,
+      }
+    },
+    abortExternalCompaction(token) {
+      calls.abort.push(token)
+      return { ok: true }
+    },
+  }
+  return { service, calls }
+}
+
+function linkWith(service) {
+  const link = createMemuLink()
+  assert.equal(attachMemuService(link, service), true)
+  return link
+}
+
+async function runAuto(dir, events, link, extra = {}) {
+  const { session, appended } = makeSession(events)
+  const res = await runCompactionForSession({}, session, {
+    configPath: extra.configPath ?? writeConfig(dir, extra.config),
+    dshHome: dir,
+    forceTargetMatch: true,
+    autoTrigger: true,
+    memuLink: link,
+    ...extra.options,
+  })
+  return { res, appended }
+}
+
+test('MemU 服务挂载：协议与版本必须匹配，否则不挂载', () => {
+  const link = createMemuLink()
+  assert.equal(attachMemuService(link, { protocol: 'other', version: 1, getSessionSyncState() {} }), false)
+  assert.equal(link.service, null)
+  assert.equal(link.protocolMismatch, true)
+  assert.equal(attachMemuService(link, { protocol: MEMU_COORDINATION_PROTOCOL, version: 2, getSessionSyncState() {} }), false)
+  const { service } = fakeService()
+  assert.equal(attachMemuService(link, service), true)
+  assert.equal(link.protocolMismatch, false)
+})
+
+test('旧版只读兜底：未安装零侵入、损坏视为未知、内部子会话识别、游标不取较大值、租约判断', () => {
+  const dir = tmpDir()
+  try {
+    const memuDir = path.join(dir, 'memu')
+    // 未安装
+    const none = readLegacyMemuSync(SID, { memuDataDir: memuDir })
+    assert.equal(none.installed, false)
+    assert.equal(getMemuSyncState(createMemuLink(), SID, { memuDataDir: memuDir }).source, 'none')
+
+    fs.mkdirSync(memuDir, { recursive: true })
+    fs.writeFileSync(path.join(memuDir, 'state.json'), '{ broken')
+    const broken = readLegacyMemuSync(SID, { memuDataDir: memuDir })
+    assert.equal(broken.installed, true)
+    assert.equal(broken.known, false)
+
+    const now = 1_800_000_000_000
+    fs.writeFileSync(
+      path.join(memuDir, 'state.json'),
+      JSON.stringify({
+        sessions: {
+          [SID]: { libraryId: 'lib_a', lastSleepSeq: 900 },
+          'session-fork-1': { libraryId: 'lib_a', consolidationFork: true },
+        },
+      })
+    )
+    fs.writeFileSync(
+      path.join(memuDir, 'consolidation.json'),
+      JSON.stringify({
+        sessions: {
+          [SID]: {
+            checked: { fromSeq: 0, throughSeq: 40, status: 'completed' },
+            pending: { fromSeq: 41, throughSeq: 80 },
+            inflight: { jobId: 'j1', kind: 'consolidate', leaseUntil: now + 60_000 },
+          },
+        },
+      })
+    )
+    const sync = readLegacyMemuSync(SID, { memuDataDir: memuDir, nowMs: now })
+    assert.equal(sync.bound, true)
+    assert.equal(sync.checkedThroughSeq, 40, '账本有检查结果时不得被 lastSleepSeq=900 抬高')
+    assert.equal(sync.pendingThroughSeq, 80)
+    assert.equal(sync.consolidating.active, true)
+    assert.equal(readLegacyMemuSync(SID, { memuDataDir: memuDir, nowMs: now + 120_000 }).consolidating.active, false)
+    assert.equal(readLegacyMemuSync('session-fork-1', { memuDataDir: memuDir }).internal, true)
+
+    // 账本完全没有该会话时才回退兼容字段
+    fs.writeFileSync(path.join(memuDir, 'consolidation.json'), JSON.stringify({ sessions: {} }))
+    assert.equal(readLegacyMemuSync(SID, { memuDataDir: memuDir }).checkedThroughSeq, 900)
+
+    // 环境变量优先
+    assert.equal(resolveMemuDataDir({ dshHome: dir, env: { DSH_MEMU_MEMORY_HOME: memuDir } }), memuDir)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('协同决策：未知状态有限让路、整理中让路/手动拒绝/紧急放行、游标裁剪按原文末尾', () => {
+  const link = createMemuLink()
+  const unknown = { source: 'legacy', known: false, bound: false, internal: false }
+  const t0 = 1_000_000
+  assert.equal(decideMemuGate(link, unknown, { mode: 'auto', config: { memuUnknownMaxYieldMin: 20 }, sessionKey: 's', nowMs: t0 }).proceed, false)
+  assert.equal(decideMemuGate(link, unknown, { mode: 'auto', config: { memuUnknownMaxYieldMin: 20 }, sessionKey: 's', nowMs: t0 + 19 * 60_000 }).proceed, false)
+  assert.equal(decideMemuGate(link, unknown, { mode: 'auto', config: { memuUnknownMaxYieldMin: 20 }, sessionKey: 's', nowMs: t0 + 21 * 60_000 }).proceed, true)
+  assert.equal(decideMemuGate(link, unknown, { mode: 'manual', sessionKey: 'x', nowMs: t0 }).proceed, true)
+
+  const busy = { source: 'service', known: true, bound: true, internal: false, checkedThroughSeq: 10, consolidating: { active: true } }
+  assert.equal(decideMemuGate(link, busy, { mode: 'auto' }).reason, 'memu_consolidating')
+  assert.equal(decideMemuGate(link, busy, { mode: 'manual' }).proceed, false)
+  const emergency = decideMemuGate(link, busy, { mode: 'emergency' })
+  assert.equal(emergency.proceed, true)
+  assert.equal(emergency.coordinate, true)
+
+  const idle = { ...busy, consolidating: { active: false } }
+  assert.equal(decideMemuGate(link, idle, { mode: 'auto' }).cursorCap, 10)
+  assert.equal(decideMemuGate(link, idle, { mode: 'auto', config: { memuRespectCursor: false } }).cursorCap, null)
+  assert.equal(decideMemuGate(link, { ...idle, checkedThroughSeq: null }, { mode: 'auto' }).cursorCap, -1)
+  assert.equal(decideMemuGate(link, { ...idle, internal: true }, { mode: 'manual' }).reason, 'memu_internal_session')
+  assert.equal(decideMemuGate(link, { ...idle, source: 'legacy' }, { mode: 'auto' }).coordinate, false)
+
+  const runs = [
+    { startSeq: 1, endSeq: 8 },
+    { startSeq: 30, endSeq: 30, displayEndSeq: 9 },
+    { startSeq: 11, endSeq: 20 },
+  ]
+  assert.deepEqual(applyCursorCap(runs, 10).map((r) => r.startSeq), [1, 30])
+})
+
+test('规划保护：只原地保留最新 guide 与 anchor，旧 guide 可折叠；关闭开关后不保护；注入标签不进摘要', () => {
+  const events = buildEvents()
+  const guideOld = events.find((e) => e.data?.id === 'memu-guide-old')
+  const guideNew = events.find((e) => e.data?.id === 'memu-guide-new')
+  const anchor = events.find((e) => e.data?.id === 'memu-anchor')
+  assert.equal(isMemuGuideEvent(guideOld), true)
+  assert.equal(isMemuAnchorEvent(anchor), true)
+
+  const plan = planCompaction(events, { thresholdChars: 2000, keepRecentTurns: 2 }, {})
+  assert.equal(plan.shouldCompact, true)
+  const folded = new Set(plan.runs.flatMap((r) => r.sourceEventSeqs))
+  assert.equal(folded.has(guideNew.seq), false)
+  assert.equal(folded.has(anchor.seq), false)
+  assert.equal(folded.has(guideOld.seq), true)
+
+  const off = planCompaction(events, { thresholdChars: 2000, keepRecentTurns: 2, memuProtectNodes: false }, {})
+  const foldedOff = new Set(off.runs.flatMap((r) => r.sourceEventSeqs))
+  assert.equal(foldedOff.has(guideNew.seq), true)
+
+  const surface = getActiveSurfaceEvents(events)
+  const map = computeProtectedSurfaceIndices(surface, null, {})
+  const reasons = [...map.values()]
+  assert.ok(reasons.includes('latest_memu_guide'))
+  assert.ok(reasons.includes('latest_memu_anchor'))
+  assert.equal([...computeProtectedSurfaceIndices(surface, null, { memuProtectNodes: false }).values()].includes('latest_memu_guide'), false)
+
+  assert.equal(stripMetadataNoise('前文<memory-anchor>锚点</memory-anchor>后文').includes('锚点'), false)
+})
+
+test('官方通道：空闲已整理时取许可→写墓碑→一次提交被移除消息 ID（含 MemU 注入），guide/anchor 保留', async () => {
+  const dir = tmpDir()
+  try {
+    const { service, calls } = fakeService()
+    const { res, appended } = await runAuto(dir, buildEvents(), linkWith(service))
+    assert.equal(res.executed, true)
+    assert.ok(appended.length >= 1)
+    assert.equal(calls.begin.length, 1)
+    assert.equal(calls.begin[0].sid, SID, '传给 MemU 的是宿主原始会话 ID')
+    assert.equal(calls.commit.length, 1)
+    assert.equal(calls.abort.length, 0)
+    const payload = calls.commit[0].payload
+    assert.ok(payload.foldedMessageIds.includes('memu-recall-2'))
+    assert.ok(payload.foldedMessageIds.includes('u-1'))
+    assert.ok(!payload.foldedMessageIds.includes('memu-guide-new'))
+    assert.ok(!payload.foldedMessageIds.includes('memu-anchor'))
+    assert.ok(!payload.foldedMessageIds.some((id) => appended.some((t) => t.id === id)), '不得包含墓碑自身 ID')
+    assert.equal(payload.preservedGuide, true)
+    assert.equal(payload.preservedAnchor, true)
+    assert.ok(Number.isInteger(payload.foldedRange.startSeq))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('官方通道：游标未覆盖时只折已整理部分 / 完全未整理时等待；整理中自动让路且不申请许可', async () => {
+  const dir = tmpDir()
+  try {
+    const low = fakeService({ state: { checkedThroughSeq: 9 } })
+    const r1 = await runAuto(dir, buildEvents(), linkWith(low.service))
+    assert.equal(r1.res.executed, true)
+    for (const t of r1.appended) {
+      const end = Math.max(...t.sourceEventSeqs)
+      assert.ok(end <= 9, `折叠末尾 ${end} 超出游标`)
+    }
+
+    const none = fakeService({ state: { checkedThroughSeq: null } })
+    const r2 = await runAuto(dir, buildEvents(), linkWith(none.service))
+    assert.equal(r2.res.executed, false)
+    assert.equal(r2.res.reason, 'memu_cursor_wait')
+    assert.equal(none.calls.begin.length, 0)
+
+    const busy = fakeService({ state: { consolidating: { active: true, kind: 'consolidate', leaseUntil: Date.now() + 60_000 } } })
+    const r3 = await runAuto(dir, buildEvents(), linkWith(busy.service))
+    assert.equal(r3.res.reason, 'memu_consolidating')
+    assert.equal(r3.appended.length, 0)
+    assert.equal(busy.calls.begin.length, 0)
+
+    // 超紧急水位：穿透游标与整理让路；许可被拒时 fail-open 写入但不提交通知
+    const emergencyCfg = writeConfig(dir, { thresholdChars: 1000, memuEmergencyPercent: 100 })
+    const busy2 = fakeService({
+      state: { checkedThroughSeq: null, consolidating: { active: true, kind: 'consolidate', leaseUntil: Date.now() + 60_000 } },
+      begin: { ok: false, reasonCode: 'lease-held' },
+    })
+    const r4 = await runAuto(dir, buildEvents(), linkWith(busy2.service), { configPath: emergencyCfg })
+    assert.equal(r4.res.executed, true)
+    assert.equal(busy2.calls.begin.length, 1)
+    assert.equal(busy2.calls.commit.length, 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('官方通道：许可被拒则不写入；全部写入失败撤销许可；提交抛异常撤销许可；未绑定不申请许可', async () => {
+  const dir = tmpDir()
+  try {
+    const refused = fakeService({ begin: { ok: false, reasonCode: 'external-fold-held' } })
+    const r1 = await runAuto(dir, buildEvents(), linkWith(refused.service))
+    assert.equal(r1.res.executed, false)
+    assert.equal(r1.res.reason, 'memu_external_fold_held')
+    assert.equal(r1.appended.length, 0)
+
+    const failing = fakeService()
+    const { session } = makeSession(buildEvents())
+    session.appendEvent = () => {
+      throw new Error('surface changed')
+    }
+    const r2 = await runCompactionForSession({}, session, {
+      configPath: writeConfig(dir),
+      dshHome: dir,
+      forceTargetMatch: true,
+      autoTrigger: true,
+      memuLink: linkWith(failing.service),
+    })
+    assert.equal(r2.executed, false)
+    assert.equal(failing.calls.begin.length, 1)
+    assert.equal(failing.calls.commit.length, 0)
+    assert.deepEqual(failing.calls.abort, ['tok-1'])
+
+    const throwing = fakeService({ commitThrows: true })
+    const r3 = await runAuto(dir, buildEvents(), linkWith(throwing.service))
+    assert.equal(r3.res.executed, true)
+    assert.equal(throwing.calls.commit.length, 1)
+    assert.deepEqual(throwing.calls.abort, ['tok-1'])
+
+    const unbound = fakeService({ state: { bound: false, checkedThroughSeq: null } })
+    const r4 = await runAuto(dir, buildEvents(), linkWith(unbound.service))
+    assert.equal(r4.res.executed, true)
+    assert.equal(unbound.calls.begin.length, 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('内部整理子会话绝不压缩；memuCoordination=off 完全跳过；手动尾巴清理遇整理中拒绝', async () => {
+  const dir = tmpDir()
+  try {
+    const memuDir = path.join(dir, 'memu')
+    fs.mkdirSync(memuDir, { recursive: true })
+    fs.writeFileSync(path.join(memuDir, 'state.json'), JSON.stringify({ sessions: { [SID]: { libraryId: 'lib_a', consolidationFork: true } } }))
+    const { service, calls } = fakeService()
+    const r1 = await runAuto(dir, buildEvents(), linkWith(service), { options: { memuDataDir: memuDir } })
+    assert.equal(r1.res.reason, 'memu_internal_session')
+    assert.equal(r1.appended.length, 0)
+
+    const r2 = await runAuto(dir, buildEvents(), linkWith(service), {
+      config: { memuCoordination: 'off' },
+      options: { memuDataDir: memuDir },
+    })
+    assert.equal(r2.res.executed, true)
+    assert.equal(calls.sync, 1, 'off 时不再查询 MemU')
+    assert.equal(calls.begin.length, 0)
+
+    const busy = fakeService({ state: { consolidating: { active: true, kind: 'consolidate', leaseUntil: Date.now() + 60_000 } } })
+    const events = buildEvents()
+    const { session, appended } = makeSession(events)
+    const target = events.find((e) => e.data?.id === 'u-2')
+    const pruneRes = await runTailPruneForSession({}, session, {
+      configPath: writeConfig(dir),
+      dshHome: dir,
+      forceTargetMatch: true,
+      manualTrigger: true,
+      seqs: [target.seq],
+      memuLink: linkWith(busy.service),
+    })
+    assert.equal(pruneRes.executed, false)
+    assert.equal(pruneRes.reason, 'memu_consolidating')
+    assert.equal(appended.length, 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('折叠许可会话：长摘要期间临近过期自动续期，续期失败停止后续写入', async () => {
+  const { service, calls } = fakeService({ begin: { ok: true, token: 'tok-2', leaseUntil: 1000 + 10_000 } })
+  let now = 1000
+  const link = linkWith(service)
+  const fold = createMemuFoldSession({
+    link,
+    sessionId: SID,
+    events: buildEvents(),
+    gate: { coordinate: true },
+    nowFn: () => now,
+  })
+  service.renewExternalCompaction = (token, opts) => {
+    calls.renew.push({ token, opts })
+    return { ok: true, leaseUntil: now + 10_000 }
+  }
+  assert.equal((await fold.beforeWrite()).ok, true)
+  fold.recordWrite({ sourceEventSeqs: [2, 3] })
+  now = 1000 + 5_000
+  assert.equal((await fold.beforeWrite()).ok, true)
+  assert.equal(calls.renew.length, 1)
+  service.renewExternalCompaction = () => ({ ok: false, reasonCode: 'reservation-inactive' })
+  now += 200_000
+  const second = await fold.beforeWrite()
+  assert.equal(second.ok, false)
+  assert.equal(second.reason, 'memu_lease_lost')
+  const status = await fold.finish()
+  assert.equal(calls.commit.length, 1)
+  assert.equal(status.outcome, 'committed')
+})

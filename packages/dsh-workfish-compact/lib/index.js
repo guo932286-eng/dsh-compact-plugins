@@ -49,6 +49,14 @@ import {
 } from './core/runtime.mjs'
 import { runSelfCheck } from './core/self-check.mjs'
 import {
+  MEMU_COORDINATION_SERVICE,
+  attachMemuService,
+  describeMemuLinkage,
+  detachMemuService,
+  getDefaultMemuLink,
+  getMemuSyncState,
+} from './core/memu-coordination.mjs'
+import {
   decompressZstdBufferDetailed,
   decompressZstdBufferResilient,
   scanCompleteZstdFrames,
@@ -234,6 +242,27 @@ export const WORKFISH_COMPACT_CONFIG_SCHEMA = Object.freeze({
       type: 'integer',
       description: '冷归档后留在对话里的短印象字数上限（默认 500，范围 120 到 2000）。',
     },
+    memuCoordination: {
+      type: 'string',
+      enum: ['auto', 'off'],
+      description: '与 dsh-memu-memory 的协同（默认 auto：有 memuCoordination 服务走官方协议，旧版只读兜底，未安装零开销；off 完全关闭）。',
+    },
+    memuRespectCursor: {
+      type: 'boolean',
+      description: '非紧急自动压缩只折叠 MemU 已整理入库的部分（默认 true；超紧急水位或手动压缩可穿透）。',
+    },
+    memuProtectNodes: {
+      type: 'boolean',
+      description: '原地保留 MemU 最新一条 <memory-guide> 与 Memory Anchor（默认 true）。',
+    },
+    memuEmergencyPercent: {
+      type: 'integer',
+      description: '超紧急水位（thresholdChars 的百分比，默认 150，范围 100 到 500）：超过后自动压缩可穿透 MemU 游标与整理让路。',
+    },
+    memuUnknownMaxYieldMin: {
+      type: 'integer',
+      description: 'MemU 状态无法确认时自动压缩最多让路的分钟数（默认 20，范围 1 到 240，仅作防死锁保护）。',
+    },
     archiveId: {
       type: 'string',
       description: '仅 archive_read 使用：要翻读的冷归档 ID（如 arc-20261214-seq10-6579-ab12）。',
@@ -283,6 +312,21 @@ export const WORKFISH_COMPACT_OUTPUT_SCHEMA = Object.freeze({
     matched: { type: 'boolean' },
     matchReason: { type: 'string' },
     autoDetectedCount: { type: 'integer' },
+    memuLinkage: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        channel: { type: 'string' },
+        protocolMismatch: { type: 'boolean' },
+        known: { type: 'boolean' },
+        bound: { type: 'boolean' },
+        internal: { type: 'boolean' },
+        checkedThroughSeq: { type: ['integer', 'null'] },
+        pendingThroughSeq: { type: ['integer', 'null'] },
+        consolidating: { type: 'boolean' },
+        degraded: { type: ['string', 'null'] },
+      },
+    },
     queuedSessionId: { type: 'string' },
     force: { type: 'boolean' },
     recall: {
@@ -363,6 +407,11 @@ export const WORKFISH_COMPACT_OUTPUT_SCHEMA = Object.freeze({
         coldArchiveBatchSize: { type: 'integer' },
         coldArchiveMaxImpressionChars: { type: 'integer' },
         coldArchiveDir: { type: 'string' },
+        memuCoordination: { type: 'string' },
+        memuRespectCursor: { type: 'boolean' },
+        memuProtectNodes: { type: 'boolean' },
+        memuEmergencyPercent: { type: 'integer' },
+        memuUnknownMaxYieldMin: { type: 'integer' },
         ignoreSourceKinds: { type: 'array', items: { type: 'string' } },
         debug: { type: 'boolean' },
       },
@@ -431,6 +480,7 @@ export function createConfigToolDefinition({
   dshHome = undefined,
   pendingManualCompactions = new Map(),
   getEvents = null,
+  memuLink = null,
 } = {}) {
   const getPaths = () => {
     const effectiveDshHome = resolveDshHome(ctx, dshHome)
@@ -487,6 +537,17 @@ export function createConfigToolDefinition({
           matched: Boolean(match?.matched),
           matchReason: match?.reason ?? '',
           autoDetectedCount: discovery.bySessionId.size,
+          memuLinkage: (() => {
+            const link = memuLink ?? getDefaultMemuLink()
+            try {
+              const sync = callerSid
+                ? getMemuSyncState(link, callerSid, { config, dshHome: effDshHome })
+                : null
+              return describeMemuLinkage(link, sync)
+            } catch {
+              return describeMemuLinkage(link, null)
+            }
+          })(),
         }
       }
 
@@ -701,6 +762,13 @@ export function createConfigToolDefinition({
         }
         if (args.coldArchiveMaxImpressionChars !== undefined) {
           patch.coldArchiveMaxImpressionChars = args.coldArchiveMaxImpressionChars
+        }
+        if (args.memuCoordination !== undefined) patch.memuCoordination = args.memuCoordination
+        if (args.memuRespectCursor !== undefined) patch.memuRespectCursor = args.memuRespectCursor
+        if (args.memuProtectNodes !== undefined) patch.memuProtectNodes = args.memuProtectNodes
+        if (args.memuEmergencyPercent !== undefined) patch.memuEmergencyPercent = args.memuEmergencyPercent
+        if (args.memuUnknownMaxYieldMin !== undefined) {
+          patch.memuUnknownMaxYieldMin = args.memuUnknownMaxYieldMin
         }
         if (args.debug !== undefined) patch.debug = args.debug
 
@@ -968,6 +1036,7 @@ export function apply(ctx, options = {}) {
       dshHome: options.dshHome,
       pendingManualCompactions,
       getEvents: options.getEvents,
+      memuLink: options.memuLink ?? null,
     })
 
     ctx.inject(['tools'], (injectedCtx) => {
@@ -984,6 +1053,29 @@ export function apply(ctx, options = {}) {
         injectedCtx.tools.add(toolDef)
       } else {
         logWarn(injectedCtx, '未检测到 tools.register 接口，跳过注册 workfish_compact_config 工具。')
+      }
+    })
+
+    // dsh-memu-memory 协同服务（可选）：装了带 memuCoordination 的 MemU 时自动走官方协议
+    ctx.inject([MEMU_COORDINATION_SERVICE], (injectedCtx) => {
+      const link = options.memuLink ?? getDefaultMemuLink()
+      let service = null
+      try {
+        service =
+          injectedCtx?.[MEMU_COORDINATION_SERVICE] ??
+          (typeof injectedCtx?.get === 'function' ? injectedCtx.get(MEMU_COORDINATION_SERVICE) : null)
+      } catch {
+        service = null
+      }
+      if (!attachMemuService(link, service)) {
+        logWarn(injectedCtx, 'dsh-memu-memory 协同服务协议版本不匹配，继续使用只读兜底。')
+        return
+      }
+      const clear = () => detachMemuService(link, service)
+      if (typeof injectedCtx?.effect === 'function') {
+        injectedCtx.effect(() => clear)
+      } else if (typeof injectedCtx?.on === 'function') {
+        injectedCtx.on('dispose', clear)
       }
     })
 

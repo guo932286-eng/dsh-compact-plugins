@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-16（v1.1.0）
+
+- **双插件统一升级至 `dsh-companion-compact@0.3.0` / `dsh-workfish-compact@0.3.0`（与 `dsh-memu-memory` 协同，对接 MemU 官方 `memuCoordination` 协议 v1）**：
+  - **双轨探测**：通过 `ctx.inject(['memuCoordination'])` 获取官方服务，并校验 `protocol === 'dsh.memu-coordination' && version === 1`；不匹配时不挂载。旧版 MemU 自动降级为只读兜底（只读 `state.json` / `consolidation.json`）。未安装 MemU 时零开销。
+  - **防撞车**：MemU 正在整理（`consolidating.active`）时，自动压缩让路（`memu_consolidating`），手动压缩和尾巴清理直接拒绝。正式写入前惰性申请外部折叠许可，写入之间自动续期；写完后一次提交（`commitExternalCompaction`）；一条没写成、提交异常或续期失败时调用 `abortExternalCompaction` 释放许可。
+  - **只折叠已整理的部分**：非紧急自动压缩按 `checkedThroughSeq` 限制裁剪点，比较原文区间末尾，旧摘要合拢时用它覆盖的原始区间。一点都没整理时本轮等待（`memu_cursor_wait`）。超过超紧急水位（`memuEmergencyPercent`，默认 150%）或手动压缩时可以穿透游标。
+  - **精确撤销去重**：提交通知只携带本轮实际被替换掉的 surface 事件 `data.id`，包括 MemU 注入消息，不包括墓碑自身 ID。`preservedGuide` / `preservedAnchor` 根据最新节点是否被本次替换移除显式传入，不触发整份 guide / 锚点重投，前缀缓存不受影响。
+  - **节点保护与脱噪**：规划阶段（自动压缩、网页预览、尾巴清理统一）原地保留最新一条 `<memory-guide>` 与 Memory Anchor，较旧的重复节点照常折叠。MemU 1.5.x 全套注入标签块不进短期摘要。
+  - **内部子会话**：带 `consolidationFork: true` 的 MemU 整理 fork / worker 会话在任何模式下都不压缩。
+  - **旧版兜底边界**：只用账本里核验过的整理结果，只有账本完全没有检查记录时才回退 `lastSleepSeq`，两者绝不取较大值。读失败或结构不符视为“状态未知”，自动压缩最多让路 `memuUnknownMaxYieldMin` 分钟（默认 20，仅用于防死锁）。兜底通道不做任何撤销，也不读取 `index/*.json`。
+  - **新增配置项**（已接入工具 Schema、输出 Schema、`set` 白名单和 Web API）：`memuCoordination`（`auto` / `off`）、`memuRespectCursor`、`memuProtectNodes`、`memuEmergencyPercent`、`memuUnknownMaxYieldMin`。`status` 新增 `memuLinkage` 联动状态。
+  - **测试覆盖**：双包各新增 9 项协同测试（`dsh-companion-compact` 37/37、`dsh-workfish-compact` 28/28 全部通过），并与 `dsh-memu-memory` 真实的 `memuCoordination` 实现跨插件联调通过。协议细节见 [docs/MEMU-COORDINATION.md](./docs/MEMU-COORDINATION.md)。
+
 ## 2026-12-14（v1.0.14）
 
 - **双插件统一升级至 `dsh-companion-compact@0.2.7` / `dsh-workfish-compact@0.2.7`（新增「📦 冷归档减重」三级分层记忆：外存独立文件夹 + 对话留极短印象 + 只读回翻）**：

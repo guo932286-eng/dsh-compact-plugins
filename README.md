@@ -9,8 +9,8 @@
 
 | 插件 | 版本 | 适合人群 | 核心取舍 |
 | :--- | :--- | :--- | :--- |
-| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.2.7` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，并均衡保留角色关键判断与回应 |
-| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.2.7` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
+| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.3.0` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，并均衡保留角色关键判断与回应 |
+| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.3.0` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
 
 > **使用提示**：两款插件配置目录、路由、工具名与面板完全独立；但请**不要在同一条会话上同时开启两套自动压缩**（可在网页工作台按会话绑定/排除各自负责的窗口）。
 
@@ -35,6 +35,10 @@
   - 支持直接检视 `keepRecentTurns` 保护区内的最近活跃轮次，纯本地零成本自动标出 🔴 `仅思考/空正文`、🟠 `疑似思考/正文复读`、🟡 `工具报错/大载荷`；
   - 支持**双模式排毒**：**「彻底移除（0 Token 蒸发）」**（v0.2.3 起优先把清理段并入紧挨着的真人原话——原样副本、来源不变、模型侧零额外消息；无可并入对象时才写空 `user/message` 占位并与相邻旧占位合并；人类聊天记录原件 100% 保留）与**「强压选中尾巴」**（绕过 `keepRecentTurns` 强制压缩选中片段为精炼备忘）；
   - 内置系统提示/最新上下文硬锁定、`tool-call` / `tool/result` 原子配对连选、未闭合轮次保护与不向 AI 暴露删除工具等四重防误删护栏，同时将 `reasoning` 思考链从字符阈值统计中剥离，避免空正文长思考虚抬字数误压早期正常对话。
+- **🧠 与 dsh-memu-memory 协同（v0.3.0 新增 · 官方协议优先 + 旧版只读兜底）**：
+  - 安装了带 `memuCoordination` 服务的 MemU 时，自动走官方协议 v1：整理中自动让路；非紧急自动压缩只折叠 MemU 已整理入库的部分；折叠前申请许可，写完后精确撤销被折掉的那几条注入去重，不触发整份 guide / 锚点重投，前缀缓存不受影响；
+  - 旧版 MemU 自动降级为只读兜底：读取失败视为“状态未知”，不当作空闲；不做撤销，也不写 MemU 目录。未安装 MemU 时零开销；
+  - 原地保留最新 `<memory-guide>` 与 Memory Anchor，MemU 注入标签不进短期摘要，后台整理子会话绝不压缩。详见 [docs/MEMU-COORDINATION.md](./docs/MEMU-COORDINATION.md)。
 - **📦 冷归档减重（v0.2.7 新增 · 自动/手动外存独立文件夹 + 对话留短印象）**：
   - 超长会话累积大量旧摘要时，可在网页工作台「📦 冷归档减重」预览并手动将老摘要外存为独立 Markdown 文件（`<状态目录>/cold-archives/<sessionId>/arc-*.md`，也可按需开启自动减重，默认触发水位 `150,000` 字），对话中只留极短「远期记忆印象」（≤500 字，防套娃）；人可在工作台或文件夹直接翻阅，AI 可通过只读 `archive_list` / `archive_read` 按需回查本会话冷归档。
 - **自动批量积攒冷却门禁（v0.2.5 新增，护 KV Cache 防卡顿）**：
@@ -62,9 +66,9 @@
 下载后执行安装（二选一）：
 
 ```bash
-dsh plugin --profile web add ./dsh-companion-compact-0.2.7.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.3.0.tgz
 # 或
-dsh plugin --profile web add ./dsh-workfish-compact-0.2.7.tgz
+dsh plugin --profile web add ./dsh-workfish-compact-0.3.0.tgz
 ```
 
 ### 方式二：从 npm 安装（发布 npm 后支持，国内走 npmmirror 免梯子）

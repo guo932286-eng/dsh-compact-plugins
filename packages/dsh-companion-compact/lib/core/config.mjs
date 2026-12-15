@@ -46,6 +46,11 @@ export const DEFAULT_CONFIG = Object.freeze({
   coldArchiveBatchSize: 20,
   coldArchiveMaxImpressionChars: 500,
   coldArchiveDir: '',
+  memuCoordination: 'auto',
+  memuRespectCursor: true,
+  memuProtectNodes: true,
+  memuEmergencyPercent: 150,
+  memuUnknownMaxYieldMin: 20,
   ignoreSourceKinds: [],
   debug: false,
 })
@@ -323,6 +328,13 @@ export function normalizeConfig(raw = {}) {
       typeof src.coldArchiveDir === 'string' && src.coldArchiveDir.trim()
         ? normalizeDirPath(src.coldArchiveDir).slice(0, 260)
         : DEFAULT_CONFIG.coldArchiveDir,
+    memuCoordination: src.memuCoordination === 'off' ? 'off' : 'auto',
+    memuRespectCursor:
+      typeof src.memuRespectCursor === 'boolean' ? src.memuRespectCursor : DEFAULT_CONFIG.memuRespectCursor,
+    memuProtectNodes:
+      typeof src.memuProtectNodes === 'boolean' ? src.memuProtectNodes : DEFAULT_CONFIG.memuProtectNodes,
+    memuEmergencyPercent: toFiniteInt(src.memuEmergencyPercent, DEFAULT_CONFIG.memuEmergencyPercent, 100, 500),
+    memuUnknownMaxYieldMin: toFiniteInt(src.memuUnknownMaxYieldMin, DEFAULT_CONFIG.memuUnknownMaxYieldMin, 1, 240),
     ignoreSourceKinds: normalizeIgnoreSourceKinds(src.ignoreSourceKinds),
     debug: typeof src.debug === 'boolean' ? src.debug : DEFAULT_CONFIG.debug,
   }

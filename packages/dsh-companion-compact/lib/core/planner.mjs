@@ -484,6 +484,10 @@ export function hasTombstoneNoise(rawText, userName = '') {
   return scrubTombstoneNoiseText(text, userName) !== text
 }
 
+/** dsh-memu-memory 1.5.x 注入标签块，成对出现时整块剥离。 */
+const MEMU_INJECTED_BLOCK_RE =
+  /<(memory-(?:context|anchor|freshness|texture|due|anniversary|lexicon|cue|media|guide))(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi
+
 /**
  * 剥离宿主拼进消息正文的元数据噪音行（如 Time sampled / Browser time zone / <system-reminder>），
  * 保留其后的真实对话正文。
@@ -493,6 +497,8 @@ export function stripMetadataNoise(raw) {
   if (!text.trim()) return ''
 
   text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '\n')
+  // dsh-memu-memory 注入块（<memory-context> / <memory-guide> / <memory-anchor> 等）不进短期摘要
+  text = text.replace(MEMU_INJECTED_BLOCK_RE, '\n')
   if (/^\s*<system-reminder>/i.test(text)) {
     return ''
   }
@@ -644,6 +650,36 @@ export function isMachineNoiseUserEvent(event) {
   const src = sourceOf(event)
   if (src?.bridge === true) return false
   return Boolean(MACHINE_NOISE_USER_KINDS.has(src?.kind) || isMachineForm(src?.form))
+}
+
+const MEMU_SOURCE_KIND = 'plugin:dsh-memu-memory'
+
+/** MemU 最新 <memory-guide> 节点（只保护 surface 上最后一条）。 */
+export function isMemuGuideEvent(event) {
+  if (!event || event.type !== 'user/message') return false
+  if (sourceOf(event)?.kind !== MEMU_SOURCE_KIND) return false
+  return /^\s*<memory-guide(?:\s|>)/i.test(extractEventText(event))
+}
+
+/** MemU Memory Anchor 节点（只保护 surface 上最后一条）。 */
+export function isMemuAnchorEvent(event) {
+  if (!event || event.type !== 'user/message') return false
+  if (sourceOf(event)?.kind !== MEMU_SOURCE_KIND) return false
+  const text = extractEventText(event)
+  return /(?:^|\n)\s*={3,}\s*memory anchor\s*={3,}/i.test(text) || /<memory-anchor(?:\s|>)/i.test(text)
+}
+
+function findLatestMemuIndices(activeSurface = [], config = {}) {
+  let guideIdx = -1
+  let anchorIdx = -1
+  if (config?.memuProtectNodes === false) return { guideIdx, anchorIdx }
+  for (let i = activeSurface.length - 1; i >= 0; i -= 1) {
+    const ev = activeSurface[i]
+    if (guideIdx === -1 && isMemuGuideEvent(ev)) guideIdx = i
+    if (anchorIdx === -1 && isMemuAnchorEvent(ev)) anchorIdx = i
+    if (guideIdx !== -1 && anchorIdx !== -1) break
+  }
+  return { guideIdx, anchorIdx }
 }
 
 /**
@@ -1207,6 +1243,8 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
     if (latestSkillCatalogIdx === -1 && isSkillCatalogEvent(ev)) latestSkillCatalogIdx = i
   }
 
+  const latestMemu = findLatestMemuIndices(activeSurface, config)
+
   let cutoffSurfaceIdx = activeSurface.length
   const isCutoffAnchor = (e) =>
     !isAnyTombstone(e) &&
@@ -1292,7 +1330,9 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
       isToolUpdateDeveloperEvent(event) ||
       (isRuntimeContextEvent(event) && idx === latestRuntimeCtxIdx) ||
       (isAgentInstructionsEvent(event) && idx === latestAgentInstrIdx) ||
-      (isSkillCatalogEvent(event) && idx === latestSkillCatalogIdx)
+      (isSkillCatalogEvent(event) && idx === latestSkillCatalogIdx) ||
+      idx === latestMemu.guideIdx ||
+      idx === latestMemu.anchorIdx
     const isExistingTombstone = isAnyTombstone(event)
 
     if (isProtected || isExistingTombstone || idx >= cutoffSurfaceIdx) {
@@ -3033,7 +3073,8 @@ const LOCK_REASON_LABELS = Object.freeze({
   paired_with_protected: '与受保护节点配对锁定',
 })
 
-export function computeProtectedSurfaceIndices(activeSurface = [], openTurnStartSeq = null) {
+export function computeProtectedSurfaceIndices(activeSurface = [], openTurnStartSeq = null, config = {}) {
+  const latestMemu = findLatestMemuIndices(activeSurface, config)
   let latestRuntimeCtxIdx = -1
   let latestAgentInstrIdx = -1
   let latestSkillCatalogIdx = -1
@@ -3058,6 +3099,10 @@ export function computeProtectedSurfaceIndices(activeSurface = [], openTurnStart
       protectedMap.set(idx, 'latest_agent_instructions')
     } else if (isSkillCatalogEvent(ev) && idx === latestSkillCatalogIdx) {
       protectedMap.set(idx, 'latest_skill_catalog')
+    } else if (idx === latestMemu.guideIdx) {
+      protectedMap.set(idx, 'latest_memu_guide')
+    } else if (idx === latestMemu.anchorIdx) {
+      protectedMap.set(idx, 'latest_memu_anchor')
     } else if (
       openTurnStartSeq !== null &&
       typeof ev.seq === 'number' &&
@@ -3330,7 +3375,7 @@ export function inspectTailSurface(events = [], rawConfig = {}, tailOptions = {}
 
   const openTurnStartSeq = findOpenTurnStartSeq(sorted)
   const cutoffSeq = computeCutoffSeq(sorted, effectiveConfig.keepRecentTurns)
-  const protectedMap = computeProtectedSurfaceIndices(activeSurface, openTurnStartSeq)
+  const protectedMap = computeProtectedSurfaceIndices(activeSurface, openTurnStartSeq, effectiveConfig)
   const { groupBySurfaceIdx } = buildSurfaceToolPairGroups(activeSurface, protectedMap)
   const turnSpans = buildTurnSpans(sorted)
   const totalTurns = turnSpans.length
@@ -3974,7 +4019,7 @@ export function planTailPrune(events = [], rawSeqs = [], rawConfig = {}, pruneOp
 
   const activeSurface = getActiveSurfaceEvents(sorted)
   const idxBySeq = new Map(activeSurface.map((e, i) => [e.seq, i]))
-  const protectedMap = computeProtectedSurfaceIndices(activeSurface, openTurnStartSeq)
+  const protectedMap = computeProtectedSurfaceIndices(activeSurface, openTurnStartSeq, config)
   const { groupBySurfaceIdx } = buildSurfaceToolPairGroups(activeSurface, protectedMap)
 
   const presentIndices = []

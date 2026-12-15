@@ -273,6 +273,15 @@ function buildConfigPatch(body = {}) {
     patch.coldArchiveMaxImpressionChars = coldArchiveMaxImpressionChars
   }
   if (typeof body.coldArchiveDir === 'string') patch.coldArchiveDir = body.coldArchiveDir
+  if (body.memuCoordination === 'auto' || body.memuCoordination === 'off') {
+    patch.memuCoordination = body.memuCoordination
+  }
+  if (typeof body.memuRespectCursor === 'boolean') patch.memuRespectCursor = body.memuRespectCursor
+  if (typeof body.memuProtectNodes === 'boolean') patch.memuProtectNodes = body.memuProtectNodes
+  const memuEmergencyPercent = toOptNumber(body.memuEmergencyPercent)
+  if (memuEmergencyPercent !== undefined) patch.memuEmergencyPercent = memuEmergencyPercent
+  const memuUnknownMaxYieldMin = toOptNumber(body.memuUnknownMaxYieldMin)
+  if (memuUnknownMaxYieldMin !== undefined) patch.memuUnknownMaxYieldMin = memuUnknownMaxYieldMin
 
   if (typeof body.assistantName === 'string') patch.assistantName = body.assistantName
   if (typeof body.userName === 'string') patch.userName = body.userName

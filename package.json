@@ -1,7 +1,7 @@
 {
   "name": "dsh-compact-plugins",
   "private": true,
-  "version": "1.0.14",
+  "version": "1.1.0",
   "type": "module",
   "description": "DSH 0.2.x / 0.3.x 长对话非破坏性记忆压缩插件套件（纯陪伴通用版 dsh-companion-compact + 工具鱼双轨通用版 dsh-workfish-compact）",
   "license": "MIT",
@@ -18,7 +18,7 @@
     "packages/*"
   ],
   "scripts": {
-    "test": "node --test packages/dsh-companion-compact/test/compact.test.mjs && node --test packages/dsh-workfish-compact/test/compact.test.mjs",
+    "test": "node --test packages/dsh-companion-compact/test/compact.test.mjs packages/dsh-companion-compact/test/memu-coordination.test.mjs && node --test packages/dsh-workfish-compact/test/compact.test.mjs packages/dsh-workfish-compact/test/memu-coordination.test.mjs",
     "pack:all": "node scripts/pack-all.mjs"
   },
   "engines": {
