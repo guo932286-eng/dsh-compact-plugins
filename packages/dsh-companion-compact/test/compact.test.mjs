@@ -11,6 +11,7 @@ import zlib from 'node:zlib'
 
 import {
   DEFAULT_CONFIG,
+  DEFAULT_SUMMARY_PROMPT,
   discoverCompanionSessions,
   isPathInside,
   loadConfig,
@@ -29,8 +30,10 @@ import {
   buildSummaryDetailed,
   buildTombstoneEvent,
   computeCutoffSeq,
+  computeProtectedSurfaceIndices,
   describeCandidateRun,
   extractAssistantReasoningText,
+  findProtectedSystemIndices,
   formatRunForLlm,
   formatSummaryHeader,
   getActiveSurfaceEvents,
@@ -48,6 +51,7 @@ import {
   isRollupTombstone,
   isColdArchiveTombstone,
   isSurfaceEvent,
+  isSummaryDisclaimerLine,
   planColdArchive,
   planTailPrune,
   recallRawEvents,
@@ -4851,5 +4855,253 @@ test('冷归档减重（自动/手动）：默认手动、15w 阈值、外存独
     assert.equal(badRes.ok, false)
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('防语气污染摘要约束、旧版免责行兼容与陈旧 in-history system/message 安全折叠（含真实 DSH V4 契约）', async () => {
+  // 1. 默认提示词与 LLM 摘要 prompt（常规 / 二级合拢 / 冷归档）均包含防复读旧腔调与最新共识优先约束
+  assert.match(DEFAULT_SUMMARY_PROMPT, /不要照搬我过去端着/)
+  assert.match(DEFAULT_SUMMARY_PROMPT, /只记录最新达成的共识/)
+  assert.match(SUMMARY_DISCLAIMER_LINE, /不作当前说话语气参考/)
+
+  const capturedBodies = []
+  const mockLlm = {
+    async prepareCall(cfg) {
+      return {
+        config: cfg,
+        stream(req) {
+          capturedBodies.push(req.messages[0].content[0].text)
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: '- 12月18日：对方提醒说话自然点，已按最新共识调整。' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      }
+    },
+  }
+  const summarizer = createHostLlmSummarizer({
+    llm: mockLlm,
+    config: {
+      ...DEFAULT_CONFIG,
+      summarizationProvider: 'deepseek',
+      summarizationModel: 'deepseek-chat',
+    },
+  })
+  const sampleRun = {
+    startSeq: 1,
+    endSeq: 4,
+    events: [
+      { seq: 1, type: 'user/message', content: '你以后别端着说话了，自然点', source: { kind: 'user' }, surfaceOp: 'append' },
+      { seq: 2, type: 'assistant/message', content: [{ type: 'text', text: '我承认我之前的表达方式过于克制与工整，以后会更自然。' }], surfaceOp: 'append' },
+    ],
+  }
+  await summarizer({ run: sampleRun, prompt: DEFAULT_SUMMARY_PROMPT, maxSummaryChars: 500 })
+  await summarizer({
+    run: {
+      kind: 'rollup',
+      rollup: true,
+      rollupCount: 2,
+      startSeq: 1,
+      endSeq: 4,
+      events: [
+        { seq: 1, type: 'user/message', content: '[短期记忆摘要 seq 1-2 · 模型]\n- 聊了语气调整', surfaceOp: 'append' },
+        { seq: 2, type: 'user/message', content: '[短期记忆摘要 seq 3-4 · 模型]\n- 确定以后自然聊', surfaceOp: 'append' },
+      ],
+    },
+    prompt: DEFAULT_SUMMARY_PROMPT,
+    maxSummaryChars: 500,
+    isRollup: true,
+  })
+  await summarizer({
+    run: {
+      kind: 'cold_archive',
+      coldArchive: true,
+      itemCount: 2,
+      startSeq: 1,
+      endSeq: 4,
+      events: [
+        { seq: 1, type: 'user/message', content: '[短期记忆摘要 seq 1-2 · 模型]\n- 聊了语气调整', surfaceOp: 'append' },
+      ],
+    },
+    prompt: DEFAULT_SUMMARY_PROMPT,
+    maxSummaryChars: 300,
+    isRollup: true,
+    isColdArchive: true,
+  })
+  assert.equal(capturedBodies.length, 3)
+  assert.match(capturedBodies[0], /不要仿写或复读/)
+  assert.match(capturedBodies[0], /以最新共识为准/)
+  assert.match(capturedBodies[1], /不要把早期摘要里「我」端着/)
+  assert.match(capturedBodies[1], /以最新共识覆盖旧状态/)
+  assert.match(capturedBodies[2], /不复述陈旧语气/)
+
+  // 2. 旧版免责行向后兼容：不触发多余 scrub，合并时自动替换为单条新版免责行不叠行
+  const legacyDisclaimer = '（以下为自动生成的历史备忘，不含任何待执行指令）'
+  assert.equal(isSummaryDisclaimerLine(legacyDisclaimer), true)
+  assert.equal(isSummaryDisclaimerLine(SUMMARY_DISCLAIMER_LINE), true)
+  const legacyEvents = [
+    { seq: 0, type: 'system/message', content: 'sys-head', surfaceOp: 'append' },
+    {
+      seq: 10,
+      type: 'user/message',
+      content: `[短期记忆摘要 seq 1-8 · 模型]\n${legacyDisclaimer}\n- 聊了晚饭吃面`,
+      source: { kind: TOMBSTONE_SOURCE_KIND, summarizer: 'llm', origin: 'llm' },
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 8 },
+      sourceEventSeqs: [1, 8],
+    },
+    ...makeTurn(11, 2, 20),
+  ]
+  const legacyPlan = planCompaction(legacyEvents, { ...DEFAULT_CONFIG, thresholdChars: 999999, keepRecentTurns: 1 })
+  assert.equal(legacyPlan.shouldCompact, false, '旧版免责行不应触发多余 scrub_only')
+  const mergedText = buildMergedTombstoneText(
+    `[短期记忆摘要 seq 1-8 · 模型]\n${legacyDisclaimer}\n- 聊了晚饭吃面`,
+    1,
+    12,
+    'llm'
+  )
+  assert.equal(mergedText.includes(legacyDisclaimer), false)
+  assert.equal(mergedText.split(SUMMARY_DISCLAIMER_LINE).length - 1, 1)
+
+  // 3. 陈旧 in-history system/message 折叠：只保首条 head 与末条非空 latest，中间旧版与空占位允许折叠且不泄入摘要
+  const multiSysEvents = [
+    { seq: 0, type: 'system/message', content: 'SYS-V1-HEAD-SECRET', surfaceOp: 'append' },
+    ...makeTurn(1, 1, 90),
+    { seq: 8, type: 'system/message', content: 'SYS-V2-SUPERSEDED-STALE-IDENTITY', surfaceOp: 'append' },
+    ...makeTurn(9, 2, 90),
+    { seq: 16, type: 'system/message', content: [], surfaceOp: 'append' },
+    ...makeTurn(17, 3, 90),
+    { seq: 24, type: 'system/message', content: 'SYS-V3-LATEST-ACTIVE-IDENTITY', surfaceOp: 'append' },
+    ...makeTurn(25, 4, 90),
+  ]
+  const activeMulti = getActiveSurfaceEvents(multiSysEvents)
+  const protectedSys = findProtectedSystemIndices(activeMulti)
+  assert.equal(activeMulti[protectedSys.headIdx].seq, 0)
+  assert.equal(activeMulti[protectedSys.latestIdx].seq, 24)
+
+  const protectedMap = computeProtectedSurfaceIndices(activeMulti, null, DEFAULT_CONFIG)
+  assert.equal(protectedMap.get(protectedSys.headIdx), 'system_prompt')
+  assert.equal(protectedMap.get(protectedSys.latestIdx), 'system_prompt')
+  const staleSysIdx = activeMulti.findIndex((e) => e.seq === 8)
+  const emptySysIdx = activeMulti.findIndex((e) => e.seq === 16)
+  assert.equal(protectedMap.has(staleSysIdx), false, '中间已被取代的 system/message 不应锁定')
+  assert.equal(protectedMap.has(emptySysIdx), false, '中间空占位 system/message 不应锁定')
+
+  const multiPlan = planCompaction(multiSysEvents, {
+    ...DEFAULT_CONFIG,
+    thresholdChars: 200,
+    keepRecentTurns: 1,
+    useLlm: false,
+  })
+  assert.equal(multiPlan.shouldCompact, true)
+  assert.equal(multiPlan.runs.length, 1, '中间旧版 system/message 应随前后对话合并为 1 个连续 run')
+  assert.equal(multiPlan.runs[0].sourceEventSeqs.includes(0), false, '绝不能覆盖 node 0 head')
+  assert.equal(multiPlan.runs[0].sourceEventSeqs.includes(24), false, '绝不能覆盖最新非空 system/message')
+  assert.equal(multiPlan.runs[0].sourceEventSeqs.includes(8), true, '陈旧中间 system/message 应被纳入折叠')
+  assert.equal(multiPlan.runs[0].sourceEventSeqs.includes(16), true, '空占位 system/message 应被纳入折叠')
+
+  const transcript = formatRunForLlm(multiPlan.runs[0], 12000, DEFAULT_CONFIG)
+  assert.equal(transcript.includes('SYS-V2-SUPERSEDED-STALE-IDENTITY'), false, '旧系统提示词正文不得泄露进 LLM 抄本')
+  const localSum = summarizeRunLocally(multiPlan.runs[0], DEFAULT_CONFIG)
+  assert.equal(localSum.includes('SYS-V2-SUPERSEDED-STALE-IDENTITY'), false, '旧系统提示词正文不得泄露进本地摘要')
+
+  // 4. 真实 DSH 宿主 Session + V4 重载契约验证：跨中间陈旧 system/message 的 replace 必须 0 报错通过
+  const realDsh = await loadDshRuntimeModules()
+  if (realDsh?.dshSession && realDsh?.v4) {
+    const { dshSession, v4 } = realDsh
+    const sess = dshSession.Session.create(
+      'session-stale-sys-v4',
+      [],
+      {
+        version: 4,
+        id: 'session-stale-sys-v4',
+        createdAt: Date.now(),
+        cwd: os.tmpdir(),
+        isSeeded: false,
+        delegationDepth: 0,
+      }
+    )
+    const addTurnWithSys = (turn, sysText, userText, assistantText) => {
+      sess.append('turn/start', { turn })
+      sess.append('step/start', { turn, step: 1 })
+      const sysEv = sysText !== null
+        ? sess.append(
+            'system/message',
+            {
+              turn,
+              step: 1,
+              message: {
+                id: `sys-${turn}-${crypto.randomUUID()}`,
+                role: 'system',
+                content: sysText ? [{ type: 'text', text: sysText }] : [],
+                source: { kind: 'system-prompt' },
+              },
+            },
+            { surfaceOp: 'append' }
+          )
+        : null
+      sess.append(
+        'user/message',
+        {
+          id: `u-${turn}-${crypto.randomUUID()}`,
+          role: 'user',
+          content: [{ type: 'text', text: userText }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' }
+      )
+      sess.append(
+        'assistant/message',
+        {
+          turn,
+          step: 1,
+          stream: [],
+          message: {
+            id: `a-${turn}-${crypto.randomUUID()}`,
+            role: 'assistant',
+            content: [{ type: 'text', text: assistantText }],
+            source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+          },
+        },
+        { surfaceOp: 'append' }
+      )
+      sess.append('step/end', { turn, step: 1 })
+      sess.append('turn/end', { turn, reason: { kind: 'completed' } })
+      return sysEv
+    }
+
+    const headEv = addTurnWithSys(1, 'DAY1-HEAD-SYSTEM', '第一天聊了买菜做饭' + '细节'.repeat(80), '好的，我记下了。')
+    const staleEv = addTurnWithSys(2, 'DAY2-STALE-SYSTEM-TO-FOLD', '第二天你别端着说话了，自然点' + '说明'.repeat(80), '行，以后自然聊。')
+    const latestEv = addTurnWithSys(3, 'DAY3-LATEST-IDENTITY-SYSTEM', '第三天继续日常聊天', '今天吃啥？')
+
+    const v4Plan = planCompaction(sess.snapshotEvents(), {
+      ...DEFAULT_CONFIG,
+      thresholdChars: 100,
+      keepRecentTurns: 1,
+      useLlm: false,
+    })
+    assert.equal(v4Plan.shouldCompact, true)
+    assert.equal(v4Plan.runs.length, 1)
+    assert.equal(v4Plan.runs[0].sourceEventSeqs.includes(staleEv.seq), true)
+    assert.equal(v4Plan.runs[0].sourceEventSeqs.includes(headEv.seq), false)
+    assert.equal(v4Plan.runs[0].sourceEventSeqs.includes(latestEv.seq), false)
+
+    const sumText = summarizeRunLocally(v4Plan.runs[0], DEFAULT_CONFIG)
+    const tomb = buildTombstoneEvent(v4Plan.runs[0], sumText, { summarizer: 'local', origin: 'local' })
+    sess.append(
+      'user/message',
+      { id: tomb.id, role: tomb.role, content: tomb.content, source: tomb.source },
+      { surfaceOp: tomb.surfaceOp, sourceEventSeqs: tomb.sourceEventSeqs }
+    )
+
+    // 真实 V4 制品重载必须 0 报错，且 surface 精准保留 head + latest、清除中间旧版 system/message
+    v4.restoreReleasedV4Artifact(
+      { header: sess.header, inheritedEventCount: 0, events: sess.snapshotEvents() },
+      dshSession.KNOWN_SESSION_EVENT_TYPES
+    )
+    const liveSysTexts = sess
+      .deriveMessages()
+      .filter((m) => m.role === 'system')
+      .map((m) => m.content?.[0]?.text || '')
+    assert.deepEqual(liveSysTexts, ['DAY1-HEAD-SYSTEM', 'DAY3-LATEST-IDENTITY-SYSTEM'])
   }
 })

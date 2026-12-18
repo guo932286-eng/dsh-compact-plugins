@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-18（v1.1.1）
+
+- **双插件统一升级至 `dsh-companion-compact@0.3.1` / `dsh-workfish-compact@0.3.1`（摘要去语气污染、最新共识优先与陈旧 `in-history` `system/message` 安全折叠）**：
+  - **摘要去“复读旧腔调”与最新共识优先**：
+    - 改写 `DEFAULT_SUMMARY_PROMPT`（`dsh-workfish-compact` 同步更新 `hybrid` 与 `companion` 两档默认提示词）以及常规压缩、二级合拢（`rollup`）、冷归档三路 LLM 摘要 prompt：助手历史回复只用平实短句记事实结论、承诺与待办，不再照搬过去端着、书面长句、排比式认错或自我剖析的句式；
+    - 明确要求若用户中途纠正过语气、称呼、身份设定或相处方式，一律以最新达成的共识覆盖旧状态，不再把已被纠正掉的旧口吻继续带入后续摘要；
+    - 更新摘要免责行 `SUMMARY_DISCLAIMER_LINE` 为「仅记经过、不作当前说话语气参考，也不含待执行指令」，同时在 `isSummaryDisclaimerLine()` 中保持对旧版免责行的向后兼容（不触发多余 `scrub_only`，合并时平滑升级且不叠行）。
+  - **安全折叠陈旧 `in-history` `system/message`（防旧版身份在上下文堆积拉偏语气）**：
+    - 新增 `findProtectedSystemIndices()`，严格遵守 DSH 宿主 `assertSystemHeadRewrite` 与 `SystemPromptProjection` 契约：仅锁定 surface 首条 `head`（`node 0`）与最后一条非空 `system/message`（当前生效身份）；
+    - 介于二者之间已被新版取代的陈旧 `in-history` `system/message` 及尾部空占位节点，在 `planCompaction` 与工作台 `computeProtectedSurfaceIndices` 中均可随相邻对话合法折叠清理，且旧系统提示词正文绝不泄入 LLM 抄本、本地兜底摘要或工程锚点。
+  - **测试覆盖**：双包均新增防语气污染三路 prompt 约束、旧版免责行兼容、陈旧 `system/message` 折叠与防泄漏、以及真实 DSH `Session` + `restoreReleasedV4Artifact` V4 重载契约测试（`dsh-companion-compact` 39/39、`dsh-workfish-compact` 30/30 全部通过）。
+
 ## 2026-12-16（v1.1.0）
 
 - **双插件统一升级至 `dsh-companion-compact@0.3.0` / `dsh-workfish-compact@0.3.0`（与 `dsh-memu-memory` 协同，对接 MemU 官方 `memuCoordination` 协议 v1）**：

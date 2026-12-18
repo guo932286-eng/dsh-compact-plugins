@@ -233,7 +233,11 @@ export function isBridgedUserEvent(event) {
 }
 
 export const SUMMARY_HEADER_RE = /^\[(短期记忆摘要|阶段记忆总览)\s+seq\s+(\d+)-(\d+)/
-export const SUMMARY_DISCLAIMER_LINE = '（以下为自动生成的历史备忘，不含任何待执行指令）'
+export const SUMMARY_DISCLAIMER_LINE =
+  '（以下为自动生成的历史事实备忘，仅记经过、不作当前说话语气参考，也不含待执行指令）'
+const LEGACY_SUMMARY_DISCLAIMER_LINES = Object.freeze(
+  new Set(['（以下为自动生成的历史备忘，不含任何待执行指令）'])
+)
 export const HOST_COMPACTION_STALE_MS = 10 * 60 * 1000
 
 /**
@@ -271,7 +275,8 @@ export function isSummaryHeaderLine(line) {
 }
 
 export function isSummaryDisclaimerLine(line) {
-  return String(line ?? '').trim() === SUMMARY_DISCLAIMER_LINE
+  const trimmed = String(line ?? '').trim()
+  return trimmed === SUMMARY_DISCLAIMER_LINE || LEGACY_SUMMARY_DISCLAIMER_LINES.has(trimmed)
 }
 
 export function isSummaryMetaLine(line) {
@@ -327,6 +332,7 @@ const EMPTY_SHELL_BODY_LINE_RES = [
   /^[-•]?\s*本段主要为中间过程记录[。.]?$/,
   /^[-•]?\s*[（(]?已折叠\s*\d+\s*条工具调用(?:返回)?[）)]?[。.]?$/,
   /^[-•]?\s*[（(]?本段原仅含系统时间戳\/提示词，已清理[）)]?[。.]?$/,
+  /^[-•]?\s*[（(]?已清理旧版系统提示词[）)]?[。.]?$/,
 ]
 
 export function isEmptyShellTombstoneText(rawText, userName = '') {
@@ -674,6 +680,28 @@ export function isMemuAnchorEvent(event) {
   if (sourceOf(event)?.kind !== MEMU_SOURCE_KIND) return false
   const text = extractEventText(event)
   return /(?:^|\n)\s*={3,}\s*memory anchor\s*={3,}/i.test(text) || /<memory-anchor(?:\s|>)/i.test(text)
+}
+
+/**
+ * 定位必须保护的系统提示词节点（兼顾 DSH 宿主 assertSystemHeadRewrite 与 SystemPromptProjection）：
+ * - headIdx：surface 上首条 system/message（宿主禁止用非 system/message 覆盖 node 0）；
+ * - latestIdx：surface 上最后一条非空 system/message（决定当前生效的系统提示词/身份改动，必须保留）。
+ * 介于二者之间的陈旧/已被新版取代的 in-history system/message（以及尾部已被宿主置空的占位节点）
+ * 允许在压缩区间内安全折叠，避免旧版身份堆积在上下文里拉偏语气。
+ */
+export function findProtectedSystemIndices(activeSurface = []) {
+  let headIdx = -1
+  let latestIdx = -1
+  for (let i = 0; i < activeSurface.length; i += 1) {
+    const ev = activeSurface[i]
+    if (ev?.type !== 'system/message') continue
+    if (headIdx === -1) headIdx = i
+    if (extractEventText(ev).trim().length > 0) {
+      latestIdx = i
+    }
+  }
+  if (latestIdx === -1) latestIdx = headIdx
+  return { headIdx, latestIdx }
 }
 
 function findLatestMemuIndices(activeSurface = [], config = {}) {
@@ -1228,6 +1256,8 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
     }
   }
 
+  const protectedSystem = findProtectedSystemIndices(activeSurface)
+
   let latestRuntimeCtxIdx = -1
   let latestAgentInstrIdx = -1
   let latestSkillCatalogIdx = -1
@@ -1290,7 +1320,10 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
     const displayEndSeq = Math.max(...runRanges.map((r) => r[1]))
     const rawChars = runEvents.reduce((sum, e) => sum + getEventCharLength(e), 0)
     const isNoiseOnly = runEvents.every(
-      (e) => isMachineNoiseUserEvent(e) || isWakeUserEvent(e, config.ignoreSourceKinds)
+      (e) =>
+        e.type === 'system/message' ||
+        isMachineNoiseUserEvent(e) ||
+        isWakeUserEvent(e, config.ignoreSourceKinds)
     )
     const isProcessOnly = isNoiseOnly || !hasDialogueContent(runEvents, config)
     const adjacentToOwnTomb =
@@ -1321,7 +1354,8 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
   for (let idx = 0; idx < activeSurface.length; idx += 1) {
     const event = activeSurface[idx]
     const isProtected =
-      event.type === 'system/message' ||
+      (event.type === 'system/message' &&
+        (idx === protectedSystem.headIdx || idx === protectedSystem.latestIdx)) ||
       isToolUpdateDeveloperEvent(event) ||
       (isRuntimeContextEvent(event) && idx === latestRuntimeCtxIdx) ||
       (isAgentInstructionsEvent(event) && idx === latestAgentInstrIdx) ||
@@ -2844,7 +2878,9 @@ export function summarizeRunLocally(run, rawConfig = {}) {
   }
 
   if (parts.length === 2) {
-    parts.push('- 本段主要为中间过程记录。')
+    const onlySupersededSystem =
+      events.length > 0 && events.every((e) => e?.type === 'system/message')
+    parts.push(onlySupersededSystem ? '- （已清理旧版系统提示词）' : '- 本段主要为中间过程记录。')
   }
   if (toolResultCount > 0) {
     tryAppend(`- （已折叠 ${toolResultCount} 条工具调用）`)
@@ -3603,6 +3639,7 @@ const LOCK_REASON_LABELS = Object.freeze({
 })
 
 export function computeProtectedSurfaceIndices(activeSurface = [], openTurnStartSeq = null, config = {}) {
+  const protectedSystem = findProtectedSystemIndices(activeSurface)
   const latestMemu = findLatestMemuIndices(activeSurface, config)
   let latestRuntimeCtxIdx = -1
   let latestAgentInstrIdx = -1
@@ -3618,7 +3655,10 @@ export function computeProtectedSurfaceIndices(activeSurface = [], openTurnStart
   for (let idx = 0; idx < activeSurface.length; idx += 1) {
     const ev = activeSurface[idx]
     if (!ev) continue
-    if (ev.type === 'system/message') {
+    if (
+      ev.type === 'system/message' &&
+      (idx === protectedSystem.headIdx || idx === protectedSystem.latestIdx)
+    ) {
       protectedMap.set(idx, 'system_prompt')
     } else if (isToolUpdateDeveloperEvent(ev)) {
       protectedMap.set(idx, 'tool_registry')
