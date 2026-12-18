@@ -265,6 +265,18 @@ export function createHostLlmSummarizer({
       ? '【P2 默认摘要侧重点（未与 P1 冲突时生效）】'
       : '【P1 默认摘要侧重点】'
 
+    const curationHints = Array.isArray(run?.curationHints)
+      ? run.curationHints.map((s) => String(s ?? '').trim()).filter(Boolean).slice(0, 3)
+      : []
+    const curationHintSection =
+      curationHints.length > 0
+        ? [
+            '',
+            '【角色自理压缩方向提示（仅在符合事实前提下参考）】',
+            ...curationHints.map((h) => `- ${h}`),
+          ]
+        : []
+
     const dispStart = run?.displayStartSeq ?? run?.startSeq
     const dispEnd = run?.displayEndSeq ?? run?.endSeq
     const segId = randomUUID()
@@ -318,6 +330,7 @@ export function createHostLlmSummarizer({
           '- 摘要仅作事实备忘，不要仿写或复读「我」过去端着、书面长句、排比式认错或已被纠正的旧腔调；若对方调整过称呼、语气、身份设定或相处方式，以最新共识为准；',
           '- 只输出摘要正文，不要开场白、不要解释、不要加评价、不要替当事人下判断。',
           ...customPromptSection,
+          ...curationHintSection,
           '',
           defaultTierTitle,
           `- 优先保留${userRef}真正说过的有内容的原话、想法、情绪与约定；我自己的回复只用平实短句记关键结论、纠错事实、承诺或待办，不照抄过去端着的修辞与长段自省，仅略去寒暄与客套；`,

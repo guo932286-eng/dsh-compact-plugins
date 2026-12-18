@@ -288,6 +288,18 @@ export function createHostLlmSummarizer({
               '- 略去「试试」「继续」「好的」等纯短口令与重复试错废日志；',
             ]
 
+    const curationHints = Array.isArray(run?.curationHints)
+      ? run.curationHints.map((s) => String(s ?? '').trim()).filter(Boolean).slice(0, 3)
+      : []
+    const curationHintSection =
+      curationHints.length > 0
+        ? [
+            '',
+            '【角色自理压缩方向提示（仅在符合事实前提下参考）】',
+            ...curationHints.map((h) => `- ${h}`),
+          ]
+        : []
+
     const segId = randomUUID()
     const startFence = `<<<COMPACT-DATA-${segId}-START>>>`
     const endFence = `<<<COMPACT-DATA-${segId}-END>>>`
@@ -339,6 +351,7 @@ export function createHostLlmSummarizer({
           '- 摘要仅作事实备忘、不作说话风格示范：不要仿写或复读「我」过去端着、书面长句、排比式认错或自我剖析的句式；若双方对语气、称呼或设定有新共识，只记最新结论、不复述已被纠正的旧口吻；',
           '- 只输出摘要正文，不要开场白、不要解释、不要加评价。',
           ...customPromptSection,
+          ...curationHintSection,
           '',
           defaultTierTitle,
           ...profileRules,

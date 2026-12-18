@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-18（v1.2.0）
+
+- **双插件统一升级至 `dsh-companion-compact@0.4.0` / `dsh-workfish-compact@0.4.0`（18% 上下文占比水位 + 15 轮宽限精准压回 + 角色自主记忆自理与定时反思自动 B→A 双轨）**：
+  - **上下文占比基准水位（默认 `18%` + `15` 轮宽限 → 精准压回 `~18%`）**：
+    - 新增配置项 `thresholdContextPercent`（默认 **`18`**，范围 `0–90`，`0` 为关闭并回退纯字符阈值）与 `contextPercentGraceTurns`（默认 **`15`**，范围 `0–100`，常用 `15–20`）；
+    - 自动读取 DSH `tokenMeter.contextPressure()`、`request/context.contextWindow` 与 `assistant/message` 真实输入 Token（兼容 `uncachedInputTokens + cacheReadTokens + cacheWriteTokens` 及冷 `.zstd` 瘦身读档）；
+    - 上下文达到 `18%` 后开始计轮，再聊满 `15` 轮触发压缩，并按真实 `tokensPerChar` 只裁剪最老前部片段将上下文精准压回 `~18%`（在安全用户轮次边界切分且严守工具配对平衡，绝不一次性过压）。无真实窗口采样时自动无感退回传统 `thresholdChars` 模式。
+  - **即时纠正 + 定时反思兜底：角色自主记忆自理工具（双包统一落地）**：
+    - 工具新增 6 个自理动作：`curate_list`（查看书签/旧摘要目录/开头身份漂移）、`pin` / `unpin`（按 `seq` 钉住/松开想保留的原话，自动压缩原生绕开，受 `curateMaxPins` 与 `curateMaxPinPercent` 硬上限及 `ttlTurns` 过期保护）、`rewrite_summary`（用自然平实口吻重写**已有旧摘要墓碑**，严禁改写真人原话，落盘标 `origin: "self-edited"` 与 `自理精修` 标签）、`mark_foldable`（标记翻篇段并附 `summaryHint` 指导压缩）、`sync_identity_head`（申请在下轮 `agent/pre-step` 返回 `startsRequestSeries: true`，由宿主 `SystemPromptProjection` 原位覆写 `node 0` 为最新身份）。
+    - **自动 B → A 双轨定时反思整理**：支持 `curateMode: "auto" | "wake" | "background"`（默认 `auto`）。能用方案 B（`agent.followup` 投递 `plugin:...-curate` 折叠条、与 `dsh-fish` `turns.js` 零污染兼容、回合结束无真人插话自动折叠整理过程）时优先用 B；检测到无活跃 `followup`、工具收窄未放行（如 `dsh-fish` `restrict.js`）、接入外部聊天桥（防半夜外推）、未知第三方养鱼插件、或 B 投递失败/连续零调用熔断时，自动无缝降级为方案 A（纯后台静默单轮整理）。
+    - **安全护栏与网页工作台**：权限档位支持 `off` / `pin_only` / `auto` / `draft`（草稿待主人确认）；新增 `GET /session/curation`、`POST /session/curation/run`、`POST /session/curation/approve`、`POST /session/curation/undo`（支持一键撤销摘要重写恢复原文本）与网页设置控件；全程遵守 `inFlightSessions` 与 `memuCoordination` 防撞车锁，底稿 `.zstd` 永不删除；定时调度器同时覆盖 `ctx.agents.list()` 与活跃事件缓存，避免重启后漏扫。
+  - **宿主契约与健壮性加固**：
+    - **按节名保护分节 `system/message`**：升级 `findProtectedSystemIndices()` 与 `extractSystemSectionKeys()`，除首条 `head` 外，对分节 `system/message`（如 `fish:identity` / `fish:beliefs` / `fish:rules` 等）按节名分别保留每一节当前生效节点，仅折叠被同节新版取代的陈旧节点，避免压缩误折身份/信念段；同步加固 `detectIdentityHeadDrift` 与 `sync_identity_head` 不误碰具名分节。
+    - **`agent/pre-step` waterfall 契约与无空消息落盘**：`agent/pre-step` 严格遵守 DSH `(payload, next)` waterfall 签名（始终 `await next()` 并返回 `decision`，遇 `reject`/`aborted` 原样透传且不消费武装标记）；自理写入与方案 B 分段折叠一律写入极短非空标记，杜绝空 `content: []` 用户消息触发模型 API 拒收。
+    - **单步 `usage` 异常跌落抗抖**：当 `activeChars >= 10000` 且最新单步 `usage` 异常偏小（`< activeChars * 0.25`）时，自动取上次压缩之后近期合理峰值，避免偶发单步偏小采样将水位拉低误判。
+  - **测试覆盖**：双包均新增 `test/curation-and-watermark.test.mjs`（覆盖 1M 上下文 18%+15 轮精准压回、单步 usage 抗抖、即时自理全动作、防篡改真人原话、草稿审批、一键撤销、自动 B→A 5 项探测与降级、真人插话不折叠与无空消息保护、`agent/pre-step` waterfall 契约、分节 `system/message` 按节名保护，以及真实 DSH 宿主 V4 重载契约测试；`dsh-companion-compact` 45/45、`dsh-workfish-compact` 36/36 全部通过）。
+
 ## 2026-12-18（v1.1.1）
 
 - **双插件统一升级至 `dsh-companion-compact@0.3.1` / `dsh-workfish-compact@0.3.1`（摘要去语气污染、最新共识优先与陈旧 `in-history` `system/message` 安全折叠）**：

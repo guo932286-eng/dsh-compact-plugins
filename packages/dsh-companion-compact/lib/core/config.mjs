@@ -12,6 +12,8 @@ export const DEFAULT_SUMMARY_PROMPT = [
 
 export const MAX_SUMMARY_PROMPT_CHARS = 2000
 export const TARGET_MODES = Object.freeze(['auto', 'manual', 'all'])
+export const CURATE_POLICIES = Object.freeze(['off', 'pin_only', 'auto', 'draft'])
+export const CURATE_MODES = Object.freeze(['auto', 'wake', 'background'])
 
 export const DEFAULT_CONFIG = Object.freeze({
   enabled: true,
@@ -22,6 +24,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   excludeSessionIds: [],
   workdirs: [],
   thresholdChars: 60000,
+  thresholdContextPercent: 18,
+  contextPercentGraceTurns: 15,
   keepRecentTurns: 8,
   maxSummaryChars: 4000,
   replyMaxChars: 300,
@@ -52,6 +56,16 @@ export const DEFAULT_CONFIG = Object.freeze({
   memuProtectNodes: true,
   memuEmergencyPercent: 150,
   memuUnknownMaxYieldMin: 20,
+  curatePolicy: 'auto',
+  curateMode: 'auto',
+  curateScheduleEnabled: false,
+  curateWindowStart: '03:00',
+  curateWindowEnd: '05:00',
+  curateIdleMinutes: 30,
+  curateCooldownHours: 24,
+  curateMaxPins: 6,
+  curateMaxPinPercent: 20,
+  curateMaxRewritesPerPass: 3,
   ignoreSourceKinds: [],
   debug: false,
 })
@@ -226,9 +240,34 @@ export function resolveDefaultColdArchiveRoot(ctx = null, options = {}) {
   return path.join(resolveStateDir(ctx, options), 'cold-archives')
 }
 
+export function resolveCurationDir(ctx = null, options = {}) {
+  if (typeof options?.curationDir === 'string' && options.curationDir.trim()) {
+    return normalizeDirPath(options.curationDir) || options.curationDir.trim()
+  }
+  return path.join(resolveStateDir(ctx, options), 'curations')
+}
+
+function normalizeClockHm(value, fallback) {
+  const s = String(value ?? '').trim()
+  const m = s.match(/^(\d{1,2}):(\d{2})$/)
+  if (!m) return fallback
+  const h = Number(m[1])
+  const min = Number(m[2])
+  if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+    return fallback
+  }
+  return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`
+}
+
 export function normalizeConfig(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {}
   const targetMode = TARGET_MODES.includes(src.targetMode) ? src.targetMode : DEFAULT_CONFIG.targetMode
+  const curatePolicy = CURATE_POLICIES.includes(src.curatePolicy)
+    ? src.curatePolicy
+    : DEFAULT_CONFIG.curatePolicy
+  const curateMode = CURATE_MODES.includes(src.curateMode)
+    ? src.curateMode
+    : DEFAULT_CONFIG.curateMode
   return {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_CONFIG.enabled,
     autoCompact:
@@ -242,6 +281,18 @@ export function normalizeConfig(raw = {}) {
     excludeSessionIds: normalizeSidList(src.excludeSessionIds),
     workdirs: normalizeWorkdirList(src.workdirs),
     thresholdChars: toFiniteInt(src.thresholdChars, DEFAULT_CONFIG.thresholdChars, 100),
+    thresholdContextPercent: toFiniteInt(
+      src.thresholdContextPercent,
+      DEFAULT_CONFIG.thresholdContextPercent,
+      0,
+      90
+    ),
+    contextPercentGraceTurns: toFiniteInt(
+      src.contextPercentGraceTurns,
+      DEFAULT_CONFIG.contextPercentGraceTurns,
+      0,
+      100
+    ),
     keepRecentTurns: toFiniteInt(src.keepRecentTurns, DEFAULT_CONFIG.keepRecentTurns, 0),
     maxSummaryChars: toFiniteInt(src.maxSummaryChars, DEFAULT_CONFIG.maxSummaryChars, 100),
     replyMaxChars: toFiniteInt(src.replyMaxChars, DEFAULT_CONFIG.replyMaxChars, 40, 2000),
@@ -336,6 +387,34 @@ export function normalizeConfig(raw = {}) {
       typeof src.memuProtectNodes === 'boolean' ? src.memuProtectNodes : DEFAULT_CONFIG.memuProtectNodes,
     memuEmergencyPercent: toFiniteInt(src.memuEmergencyPercent, DEFAULT_CONFIG.memuEmergencyPercent, 100, 500),
     memuUnknownMaxYieldMin: toFiniteInt(src.memuUnknownMaxYieldMin, DEFAULT_CONFIG.memuUnknownMaxYieldMin, 1, 240),
+    curatePolicy,
+    curateMode,
+    curateScheduleEnabled:
+      typeof src.curateScheduleEnabled === 'boolean'
+        ? src.curateScheduleEnabled
+        : DEFAULT_CONFIG.curateScheduleEnabled,
+    curateWindowStart: normalizeClockHm(src.curateWindowStart, DEFAULT_CONFIG.curateWindowStart),
+    curateWindowEnd: normalizeClockHm(src.curateWindowEnd, DEFAULT_CONFIG.curateWindowEnd),
+    curateIdleMinutes: toFiniteInt(src.curateIdleMinutes, DEFAULT_CONFIG.curateIdleMinutes, 5, 720),
+    curateCooldownHours: toFiniteInt(
+      src.curateCooldownHours,
+      DEFAULT_CONFIG.curateCooldownHours,
+      1,
+      168
+    ),
+    curateMaxPins: toFiniteInt(src.curateMaxPins, DEFAULT_CONFIG.curateMaxPins, 0, 20),
+    curateMaxPinPercent: toFiniteInt(
+      src.curateMaxPinPercent,
+      DEFAULT_CONFIG.curateMaxPinPercent,
+      0,
+      50
+    ),
+    curateMaxRewritesPerPass: toFiniteInt(
+      src.curateMaxRewritesPerPass,
+      DEFAULT_CONFIG.curateMaxRewritesPerPass,
+      1,
+      10
+    ),
     ignoreSourceKinds: normalizeIgnoreSourceKinds(src.ignoreSourceKinds),
     debug: typeof src.debug === 'boolean' ? src.debug : DEFAULT_CONFIG.debug,
   }

@@ -276,6 +276,18 @@
             includeToolDigest: cfg.includeToolDigest !== false,
             appendMissingAnchors: cfg.appendMissingAnchors !== false,
             thresholdChars: String(cfg.thresholdChars ?? 70000),
+            thresholdContextPercent: String(cfg.thresholdContextPercent ?? 18),
+            contextPercentGraceTurns: String(cfg.contextPercentGraceTurns ?? 15),
+            curatePolicy: cfg.curatePolicy ?? 'auto',
+            curateMode: cfg.curateMode ?? 'auto',
+            curateScheduleEnabled: cfg.curateScheduleEnabled === true,
+            curateWindowStart: cfg.curateWindowStart ?? '03:00',
+            curateWindowEnd: cfg.curateWindowEnd ?? '05:00',
+            curateIdleMinutes: String(cfg.curateIdleMinutes ?? 30),
+            curateCooldownHours: String(cfg.curateCooldownHours ?? 24),
+            curateMaxPins: String(cfg.curateMaxPins ?? 6),
+            curateMaxPinPercent: String(cfg.curateMaxPinPercent ?? 20),
+            curateMaxRewritesPerPass: String(cfg.curateMaxRewritesPerPass ?? 3),
             keepRecentTurns: String(cfg.keepRecentTurns ?? 8),
             maxSummaryChars: String(cfg.maxSummaryChars ?? 4000),
             replyMaxChars: String(cfg.replyMaxChars ?? 300),
@@ -3329,8 +3341,30 @@
                   ),
                 ]),
                 h('div', { className: 'dcc-grid', key: 'g1' }, [
+                  h('div', { className: 'dcc-field', key: 'tcp' }, [
+                    h('label', null, '上下文占比基准（% · 默认 18，达到后计轮并压回该占比，0=纯字符模式）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      min: 0,
+                      max: 90,
+                      value: draft.thresholdContextPercent,
+                      onChange: (e) => setDraft({ ...draft, thresholdContextPercent: e.target.value }),
+                    }),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'cgt' }, [
+                    h('label', null, '达到基准后再聊几轮触发（默认 15，常用 15–20）'),
+                    h('input', {
+                      className: 'dcc-input',
+                      type: 'number',
+                      min: 0,
+                      max: 100,
+                      value: draft.contextPercentGraceTurns,
+                      onChange: (e) => setDraft({ ...draft, contextPercentGraceTurns: e.target.value }),
+                    }),
+                  ]),
                   h('div', { className: 'dcc-field', key: 'tc' }, [
-                    h('label', null, '触发阈值（字符数）'),
+                    h('label', null, '兜底触发阈值（字符数 · 占比关闭或无真实窗口采样时生效）'),
                     h('input', {
                       className: 'dcc-input',
                       type: 'number',
@@ -3591,6 +3625,18 @@
                   h(
                     'button',
                     {
+                      key: 'csched',
+                      type: 'button',
+                      className: 'dcc-btn',
+                      onClick: () =>
+                        setDraft({ ...draft, curateScheduleEnabled: !draft.curateScheduleEnabled }),
+                    },
+                    '定时反思自理兜底：' +
+                      (draft.curateScheduleEnabled ? '开（空闲+时间窗内触发）' : '关（仅即时自主调用/手动）')
+                  ),
+                  h(
+                    'button',
+                    {
                       key: 'dbg',
                       type: 'button',
                       className: 'dcc-btn',
@@ -3598,6 +3644,83 @@
                     },
                     '调试日志：' + (draft.debug ? '开' : '关')
                   ),
+                ]),
+                h('div', { className: 'dcc-grid', key: 'curate-grid', style: { marginTop: '8px' } }, [
+                  h('div', { className: 'dcc-field', key: 'cp' }, [
+                    h('label', null, '角色记忆自理权限（即时纠正 + 定时反思）'),
+                    h(
+                      'select',
+                      {
+                        className: 'dcc-input',
+                        value: draft.curatePolicy,
+                        onChange: (e) => setDraft({ ...draft, curatePolicy: e.target.value }),
+                      },
+                      [
+                        h('option', { value: 'auto', key: 'auto' }, 'auto（允许钉住/重写旧摘要/标翻篇/同步开头，可撤销）'),
+                        h('option', { value: 'pin_only', key: 'pin_only' }, 'pin_only（仅允许钉住原话）'),
+                        h('option', { value: 'draft', key: 'draft' }, 'draft（仅存草稿待主人确认）'),
+                        h('option', { value: 'off', key: 'off' }, 'off（关闭）'),
+                      ]
+                    ),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'cm' }, [
+                    h('label', null, '定时反思执行模式（自动 B→A 降级）'),
+                    h(
+                      'select',
+                      {
+                        className: 'dcc-input',
+                        value: draft.curateMode,
+                        onChange: (e) => setDraft({ ...draft, curateMode: e.target.value }),
+                      },
+                      [
+                        h('option', { value: 'auto', key: 'auto' }, 'auto（推荐：能用方案 B 主会话唤醒就用 B，否则自动切方案 A）'),
+                        h('option', { value: 'wake', key: 'wake' }, 'wake（强制方案 B：主会话静默唤醒 + 自动折叠）'),
+                        h('option', { value: 'background', key: 'background' }, 'background（强制方案 A：纯后台静默单轮）'),
+                      ]
+                    ),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'cws' }, [
+                    h('label', null, '定时反思窗口开始 / 结束（HH:MM）'),
+                    h('div', { className: 'dcc-row', style: { gap: '6px' } }, [
+                      h('input', {
+                        key: 'ws',
+                        className: 'dcc-input',
+                        type: 'text',
+                        value: draft.curateWindowStart,
+                        onChange: (e) => setDraft({ ...draft, curateWindowStart: e.target.value }),
+                      }),
+                      h('input', {
+                        key: 'we',
+                        className: 'dcc-input',
+                        type: 'text',
+                        value: draft.curateWindowEnd,
+                        onChange: (e) => setDraft({ ...draft, curateWindowEnd: e.target.value }),
+                      }),
+                    ]),
+                  ]),
+                  h('div', { className: 'dcc-field', key: 'cmp' }, [
+                    h('label', null, '最多钉住段数 / 占比上限（% · 默认 6 / 20）'),
+                    h('div', { className: 'dcc-row', style: { gap: '6px' } }, [
+                      h('input', {
+                        key: 'pins',
+                        className: 'dcc-input',
+                        type: 'number',
+                        min: 0,
+                        max: 20,
+                        value: draft.curateMaxPins,
+                        onChange: (e) => setDraft({ ...draft, curateMaxPins: e.target.value }),
+                      }),
+                      h('input', {
+                        key: 'pct',
+                        className: 'dcc-input',
+                        type: 'number',
+                        min: 0,
+                        max: 50,
+                        value: draft.curateMaxPinPercent,
+                        onChange: (e) => setDraft({ ...draft, curateMaxPinPercent: e.target.value }),
+                      }),
+                    ]),
+                  ]),
                 ]),
                 h(
                   'div',
@@ -3637,6 +3760,18 @@
                             includeToolDigest: draft.includeToolDigest,
                             appendMissingAnchors: draft.appendMissingAnchors,
                             thresholdChars: Number(draft.thresholdChars),
+                            thresholdContextPercent: Number(draft.thresholdContextPercent),
+                            contextPercentGraceTurns: Number(draft.contextPercentGraceTurns),
+                            curatePolicy: draft.curatePolicy,
+                            curateMode: draft.curateMode,
+                            curateScheduleEnabled: draft.curateScheduleEnabled,
+                            curateWindowStart: draft.curateWindowStart,
+                            curateWindowEnd: draft.curateWindowEnd,
+                            curateIdleMinutes: Number(draft.curateIdleMinutes),
+                            curateCooldownHours: Number(draft.curateCooldownHours),
+                            curateMaxPins: Number(draft.curateMaxPins),
+                            curateMaxPinPercent: Number(draft.curateMaxPinPercent),
+                            curateMaxRewritesPerPass: Number(draft.curateMaxRewritesPerPass),
                             keepRecentTurns: Number(draft.keepRecentTurns),
                             maxSummaryChars: Number(draft.maxSummaryChars),
                             replyMaxChars: Number(draft.replyMaxChars),

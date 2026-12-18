@@ -8,10 +8,22 @@ import {
   normalizeConfig,
   normalizeSid,
   resolveConfigPath,
+  resolveCurationDir,
   resolveDebugLogPath,
   resolveDefaultColdArchiveRoot,
   resolveDshHome,
 } from './config.mjs'
+import {
+  applyPendingCurationsForSession,
+  buildCurationCatalog,
+  buildWakeCurationMessage,
+  foldCurationWakeTurn,
+  getActivePinnedSeqs,
+  loadCurationState,
+  probeCurationExecutionMode,
+  runBackgroundCurationPass,
+  saveCurationState,
+} from './curation.mjs'
 import {
   removeColdArchiveBatch,
   resolveColdArchiveRoot,
@@ -69,6 +81,7 @@ const RELEVANT_EVENT_TYPES = Object.freeze(
     'compaction/start',
     'compaction/end',
     'request/header',
+    'request/context',
     'model/selection',
     'session/title',
   ])
@@ -190,6 +203,22 @@ function slimParsedSessionEvent(parsed, maxSeqExclusive) {
   }
   if (parsed.type === 'assistant/message' && parsed.data && typeof parsed.data === 'object') {
     delete parsed.data.stream
+    if (parsed.data.usage && typeof parsed.data.usage === 'object') {
+      const u = parsed.data.usage
+      const dshSum =
+        (Number.isFinite(u.uncachedInputTokens) ? Math.max(0, u.uncachedInputTokens) : 0) +
+        (Number.isFinite(u.cacheReadTokens) ? Math.max(0, u.cacheReadTokens) : 0) +
+        (Number.isFinite(u.cacheWriteTokens) ? Math.max(0, u.cacheWriteTokens) : 0)
+      const inp =
+        dshSum > 0
+          ? Math.round(dshSum)
+          : Number.isFinite(u.inputTokens) && u.inputTokens > 0
+            ? Math.round(u.inputTokens)
+            : Number.isFinite(u.promptTokens) && u.promptTokens > 0
+              ? Math.round(u.promptTokens)
+              : 0
+      if (inp > 0) parsed._usageInputTokens = inp
+    }
     delete parsed.data.usage
     delete parsed.data.providerMetadata
     const content = parsed.data?.message?.content
@@ -757,14 +786,34 @@ export async function runCompactionForSession(ctx, session, options = {}) {
     const enforceBatchGate =
       Boolean(options.autoTrigger || options.enforceBatchGate) && !ignoreBatchGate
 
+    const curationDir = resolveCurationDir(ctx, { ...options, dshHome })
+    const curationState = loadCurationState(curationDir, sessionId)
+    const pinnedSeqs = getActivePinnedSeqs(curationState, events)
+    const activeFoldHints = (curationState.foldHints || []).filter(
+      (h) => h && h.status !== 'draft' && h.summaryHint
+    )
+    let contextPressure = null
+    try {
+      const meter = ctx?.tokenMeter ?? (typeof ctx?.get === 'function' ? ctx.get('tokenMeter') : null)
+      if (typeof meter?.contextPressure === 'function' && session) {
+        contextPressure = meter.contextPressure(session)
+      }
+    } catch {
+      contextPressure = null
+    }
+
     const plan = planCompaction(events, effectiveConfig, {
       ignoreThreshold: Boolean(options.ignoreThreshold),
       enforceBatchGate,
       ignoreBatchGate,
+      ignoreGraceTurns: Boolean(options.ignoreGraceTurns || options.manualTrigger || hasSelectionFilter),
       ignoreDisabled: Boolean(options.forceRun),
+      pinnedSeqs,
+      foldHints: activeFoldHints,
+      contextPressure,
     })
     dbg(
-      `计划: shouldCompact=${plan.shouldCompact} reason=${plan.reason} activeChars=${plan.activeChars ?? '-'} runs=${plan.runs?.length ?? 0} match=${matchReason}${plan.batchGate ? ` batch=${plan.batchGate.turnsSinceLastCompact}/${plan.batchGate.minBatchTurns}轮,${plan.batchGate.pendingChars}/${plan.batchGate.minBatchChars}字` : ''}`
+      `计划: shouldCompact=${plan.shouldCompact} reason=${plan.reason} activeChars=${plan.activeChars ?? '-'} runs=${plan.runs?.length ?? 0} match=${matchReason}${plan.contextWatermark?.mode === 'context_percent' ? ` ctx=${plan.contextWatermark.currentPercent}%/${plan.contextWatermark.thresholdContextPercent}% (${plan.contextWatermark.turnsSinceCrossed}/${plan.contextWatermark.graceTurns}轮)` : ''}${plan.batchGate ? ` batch=${plan.batchGate.turnsSinceLastCompact}/${plan.batchGate.minBatchTurns}轮,${plan.batchGate.pendingChars}/${plan.batchGate.minBatchChars}字` : ''}`
     )
     if (!plan.shouldCompact) {
       return { executed: false, reason: plan.reason, plan, tombstones: [] }
@@ -861,7 +910,9 @@ export async function runCompactionForSession(ctx, session, options = {}) {
         : 20
       : Number.isFinite(options.maxRunsPerTurn)
         ? options.maxRunsPerTurn
-        : effectiveConfig.maxRunsPerTurn
+        : plan.contextWatermark?.mode === 'context_percent'
+          ? Math.max(effectiveConfig.maxRunsPerTurn, selectedRuns.length)
+          : effectiveConfig.maxRunsPerTurn
     const maxNoiseRuns = hasSelectionFilter
       ? Math.max(MAX_NOISE_RUNS_PER_TURN, maxContentRuns)
       : MAX_NOISE_RUNS_PER_TURN
@@ -1747,6 +1798,296 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
       prunedNodes,
       releasedTextChars,
       releasedReasoningChars,
+    }
+  } finally {
+    await finishMemuFold(memu)
+    if (shouldLock) {
+      inFlight.delete(normSid)
+    }
+  }
+}
+
+function defaultCurationToolName() {
+  return PLUGIN_NAME === 'dsh-workfish-compact'
+    ? 'workfish_compact_config'
+    : 'companion_compact_config'
+}
+
+/**
+ * 在 turn/end 落盘鱼本轮提交的自理清单（rewrite_summary / sync_identity_head），
+ * 若本轮属于方案 B 定时整理唤醒轮，则一并安全折叠整理过程。
+ */
+export async function commitPendingCurationsOnTurnEnd(ctx, session, options = {}) {
+  const sessionId = resolveSessionId(session)
+  const normSid = normalizeSid(sessionId)
+  if (!normSid) return { executed: false, reason: 'missing_session_id' }
+
+  const dshHome = resolveDshHome(ctx, options.dshHome)
+  const configPath = resolveConfigPath(ctx, { configPath: options.configPath, dshHome })
+  const config = loadConfig(configPath)
+  const curationDir = resolveCurationDir(ctx, { ...options, dshHome })
+  const dbg = createLogger(resolveDebugLogPath(ctx, config, { ...options, configPath, dshHome }))
+
+  const events = await resolveSessionEvents(
+    ctx,
+    session,
+    sessionId,
+    options.getEvents,
+    dshHome,
+    options
+  )
+  if (!Array.isArray(events) || events.length === 0) {
+    return { executed: false, reason: 'no_events' }
+  }
+
+  let memu = null
+  try {
+    memu = openMemuGate({
+      sessionId,
+      events,
+      config,
+      options,
+      dshHome,
+      mode: 'manual',
+      respectCursor: false,
+      dbg,
+    })
+    if (memu && !memu.gate.proceed) {
+      return { executed: false, reason: memu.gate.reason }
+    }
+    const appendTomb = (tomb) =>
+      appendTombstoneToSession(ctx, session, sessionId, tomb, options.appendEvent)
+
+    const applied = await applyPendingCurationsForSession({
+      ctx,
+      session,
+      sessionId,
+      events,
+      config,
+      curationDir,
+      appendTombstone: appendTomb,
+      memu,
+      log: dbg,
+    })
+
+    let foldRes = null
+    if (options.wakeMeta) {
+      const latestEvents =
+        typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : events
+      const parts = []
+      if (applied.rewritesApplied > 0) parts.push(`重写 ${applied.rewritesApplied} 条旧摘要`)
+      if (applied.identityHeadArmed) parts.push('已预约刷新开头身份')
+      foldRes = await foldCurationWakeTurn({
+        events: latestEvents,
+        wakeMeta: options.wakeMeta,
+        summaryNote: parts.join('、'),
+        appendTombstone: appendTomb,
+        memu,
+      })
+
+      const curState = loadCurationState(curationDir, sessionId)
+      const maxSeq = latestEvents.reduce(
+        (m, e) => (typeof e?.seq === 'number' && e.seq > m ? e.seq : m),
+        0
+      )
+      curState.lastCurateAt = Date.now()
+      curState.lastCurateSeq = maxSeq
+      const hadActivity =
+        applied.executed ||
+        (curState.audit || []).some((a) => (a.at || 0) >= (options.wakeMeta.startedAt || 0))
+      curState.consecutiveWakeNoops = hadActivity ? 0 : (curState.consecutiveWakeNoops || 0) + 1
+      saveCurationState(curationDir, sessionId, curState)
+    }
+
+    return {
+      executed: Boolean(applied.executed || foldRes?.folded),
+      applied,
+      fold: foldRes,
+    }
+  } finally {
+    await finishMemuFold(memu)
+  }
+}
+
+/**
+ * 执行一次自我反思整理（支持 auto B→A 自动探测、强制 B 方案唤醒、强制 A 方案后台静默，含 B 失败自动降级 A）。
+ */
+export async function runCurationCycleForSession(ctx, session, options = {}) {
+  const sessionId = resolveSessionId(session) || String(options.sessionId ?? '').trim()
+  const cwd = resolveSessionCwd(session)
+  const normSid = normalizeSid(sessionId)
+  if (!normSid) return { executed: false, reason: 'missing_session_id' }
+
+  const inFlight = getInFlightSet(options)
+  const shouldLock = !options.lockHeldByCaller
+  if (shouldLock) {
+    if (inFlight.has(normSid)) return { executed: false, reason: 'in_flight' }
+    inFlight.add(normSid)
+  }
+
+  let memu = null
+  try {
+    const dshHome = resolveDshHome(ctx, options.dshHome)
+    const configPath = resolveConfigPath(ctx, { configPath: options.configPath, dshHome })
+    const rawConfig = loadConfig(configPath)
+    const effectiveConfig = normalizeConfig({
+      ...rawConfig,
+      ...(options.mode ? { curateMode: options.mode } : {}),
+    })
+    const curationDir = resolveCurationDir(ctx, { ...options, dshHome })
+    const dbg = createLogger(
+      resolveDebugLogPath(ctx, effectiveConfig, { ...options, configPath, dshHome })
+    )
+
+    if (effectiveConfig.curatePolicy === 'off' && !options.forceRun) {
+      return { executed: false, reason: 'curate_policy_off' }
+    }
+
+    const events = await resolveSessionEvents(
+      ctx,
+      session,
+      sessionId,
+      options.getEvents,
+      dshHome,
+      options
+    )
+    if (!Array.isArray(events) || events.length === 0) {
+      return { executed: false, reason: 'no_events' }
+    }
+    if (hasActiveHostCompaction(events)) {
+      return { executed: false, reason: 'host_compaction_active' }
+    }
+
+    const match = matchTargetSession({ sessionId, cwd }, effectiveConfig, {
+      ctx,
+      dshHome,
+      fishHomeDir: options.fishHomeDir,
+      perchHomeDir: options.perchHomeDir,
+      homeJsonPath: options.homeJsonPath,
+      lockJsonPath: options.lockJsonPath,
+    })
+
+    const state = loadCurationState(curationDir, sessionId)
+    const toolName = options.toolName || defaultCurationToolName()
+    const probe = await probeCurationExecutionMode({
+      ctx,
+      sessionId,
+      events,
+      config: effectiveConfig,
+      state,
+      toolName,
+      matchReason: match.reason,
+    })
+
+    state.lastProbe = {
+      mode: probe.mode,
+      reason: probe.reason,
+      hint: probe.hint,
+      checkedAt: probe.checkedAt,
+    }
+    saveCurationState(curationDir, sessionId, state)
+
+    // 尝试方案 B（主会话静默唤醒 + 自动折叠）
+    if (probe.mode === 'wake' && probe.agent && typeof probe.agent.followup === 'function') {
+      const catalog = buildCurationCatalog(events, state, effectiveConfig)
+      const wakeMsg = buildWakeCurationMessage({
+        catalog,
+        config: effectiveConfig,
+        toolName,
+      })
+      const startSeqBefore = events.reduce(
+        (m, e) => (typeof e?.seq === 'number' && e.seq > m ? e.seq : m),
+        -1
+      )
+      const wakeMeta = {
+        wakeId: wakeMsg.source.wakeId,
+        wakeMsgId: wakeMsg.id,
+        startedAt: Date.now(),
+        startSeqBefore,
+      }
+      if (options.activeWakeTurns instanceof Map) {
+        options.activeWakeTurns.set(normSid, wakeMeta)
+      }
+      try {
+        await probe.agent.followup(wakeMsg)
+        dbg(`方案 B 静默自理唤醒已投递：session=${normSid} wakeId=${wakeMeta.wakeId}`)
+        return {
+          executed: true,
+          mode: 'wake',
+          reason: probe.reason,
+          probe: state.lastProbe,
+          wakeMeta,
+        }
+      } catch (err) {
+        if (options.activeWakeTurns instanceof Map) {
+          options.activeWakeTurns.delete(normSid)
+        }
+        dbg(`方案 B 投递失败（${err?.message ?? err}），自动降级方案 A`)
+        state.lastProbe = {
+          mode: 'background',
+          reason: 'wake_followup_failed_fallback',
+          hint: `方案 B 投递失败（${err?.message ?? err}），已自动降级为方案 A。`,
+          checkedAt: Date.now(),
+        }
+        saveCurationState(curationDir, sessionId, state)
+      }
+    }
+
+    // 方案 A（纯后台静默单轮 + 立即安全落盘）
+    const llm = options.llm ?? ctx?.llm ?? null
+    const bgRes = await runBackgroundCurationPass({
+      llm,
+      session,
+      sessionId,
+      events,
+      config: effectiveConfig,
+      curationDir,
+      log: dbg,
+    })
+    if (!bgRes.executed) {
+      return {
+        executed: false,
+        mode: 'background',
+        reason: bgRes.reason,
+        probe: state.lastProbe,
+      }
+    }
+
+    let commitRes = { executed: false, rewritesApplied: 0, identityHeadArmed: false }
+    if (session) {
+      memu = openMemuGate({
+        sessionId,
+        events,
+        config: effectiveConfig,
+        options,
+        dshHome,
+        mode: 'manual',
+        respectCursor: false,
+        dbg,
+      })
+      if (!memu || memu.gate.proceed) {
+        commitRes = await applyPendingCurationsForSession({
+          ctx,
+          session,
+          sessionId,
+          events,
+          config: effectiveConfig,
+          curationDir,
+          appendTombstone: (tomb) =>
+            appendTombstoneToSession(ctx, session, sessionId, tomb, options.appendEvent),
+          memu,
+          log: dbg,
+        })
+      }
+    }
+
+    return {
+      executed: true,
+      mode: 'background',
+      reason: state.lastProbe?.reason || 'background_done',
+      probe: state.lastProbe,
+      applied: bgRes.applied,
+      committed: commitRes,
     }
   } finally {
     await finishMemuFold(memu)

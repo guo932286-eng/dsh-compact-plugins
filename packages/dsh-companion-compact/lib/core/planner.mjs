@@ -15,6 +15,7 @@ export const SURFACE_TYPES = Object.freeze(
 )
 
 export const TOMBSTONE_SOURCE_KIND = 'plugin:dsh-companion-compact'
+export const CURATE_WAKE_SOURCE_KIND = 'plugin:dsh-companion-compact-curate'
 export const TOMBSTONE_SOURCE_KINDS = Object.freeze(
   new Set([
     'plugin:dsh-companion-compact',
@@ -59,7 +60,7 @@ const METADATA_NOISE_LINE_RE =
   /^\s*(?:Time sampled while preparing\b|Browser time zone for this request\b|Elapsed since the preceding\b|Current runtime context\b|Today's date\b|Current time zone\b)/i
 
 const BUILTIN_WAKE_KIND_RE =
-  /^(?:fish-wake|dafeiyu-|plugin:dsh-dafeiyu-life|plugin:dafeiyu-|plugin:dsh-fish|bili-duty|whale-wake|bili-whale|fishbowl-town|bili-humanism-|dsh-world-life\b|fish-soul\/proactive$|agy-bridge\b|local-agy-bridge\b|plugin:local-agy-bridge\b|cross-session\b|bridge-wake\b|cron\b|schedule\b|timer\b|heartbeat\b|auto-wake)/i
+  /^(?:fish-wake|dafeiyu-|plugin:dsh-dafeiyu-life|plugin:dafeiyu-|plugin:dsh-fish|plugin:dsh-companion-compact-curate|plugin:dsh-workfish-compact-curate|bili-duty|whale-wake|bili-whale|fishbowl-town|bili-humanism-|dsh-world-life\b|fish-soul\/proactive$|agy-bridge\b|local-agy-bridge\b|plugin:local-agy-bridge\b|cross-session\b|bridge-wake\b|cron\b|schedule\b|timer\b|heartbeat\b|auto-wake)/i
 const WAKE_SUFFIX_RE = /[-_:]wake$/i
 // mino-bili-whale / dsh-bili-whale scheduled wakes (explicitly excluding bili-whale-dm-* & whale-private:* owner chats)
 const BILI_WHALE_WAKE_RPC_RE =
@@ -238,17 +239,23 @@ const LEGACY_SUMMARY_DISCLAIMER_LINES = Object.freeze(
 )
 export const HOST_COMPACTION_STALE_MS = 10 * 60 * 1000
 
+export function isSelfEditedTombstone(event) {
+  if (!event || !isOwnTombstone(event)) return false
+  const src = sourceOf(event)
+  return src?.origin === 'self-edited' || src?.selfEdited === true
+}
+
 /**
  * 生成带明确来源标记的摘要头行（支持一级短期记忆摘要与二级阶段记忆总览）。
  */
 export function formatSummaryHeader(startSeq, endSeq, origin = 'local', options = {}) {
-  const tag = origin === 'llm' ? '模型' : '本地兜底'
+  const tag = origin === 'self-edited' ? '自理精修' : origin === 'llm' ? '模型' : '本地兜底'
   const label = options?.rollup ? '阶段记忆总览' : '短期记忆摘要'
   return `[${label} seq ${startSeq}-${endSeq} · ${tag}]`
 }
 
 export function hasSummarySourceTag(rawText) {
-  return /^\[(?:短期记忆摘要|阶段记忆总览)\s+seq\s+\d+-\d+\s*·\s*(?:模型|本地兜底)\]/.test(
+  return /^\[(?:短期记忆摘要|阶段记忆总览)\s+seq\s+\d+-\d+\s*·\s*(?:模型|本地兜底|自理精修)\]/.test(
     String(rawText ?? '').trim()
   )
 }
@@ -349,6 +356,13 @@ export function isEmptyShellTombstoneText(rawText, userName = '') {
 export function resolveTombstoneOrigin(event, rawText = '') {
   const src = sourceOf(event)
   const txt = String(rawText || extractEventText(event)).trim()
+  if (
+    src?.origin === 'self-edited' ||
+    src?.selfEdited === true ||
+    /^\[(?:短期记忆摘要|阶段记忆总览)[^\]]*·\s*自理精修\]/.test(txt)
+  ) {
+    return 'self-edited'
+  }
   if (
     src?.origin === 'llm' ||
     src?.summarizer === 'llm' ||
@@ -682,19 +696,201 @@ export function isMemuAnchorEvent(event) {
  * 介于二者之间的陈旧/已被新版取代的 in-history system/message（以及尾部已被宿主置空的占位节点）
  * 允许在压缩区间内安全折叠，避免旧版身份堆积在上下文里拉偏语气。
  */
+const GENERIC_SYSTEM_SECTION_KINDS = Object.freeze(
+  new Set([
+    'system',
+    'system-prompt',
+    'system_prompt',
+    'system-message',
+    'system_message',
+    'system-section',
+    'system_section',
+    'prompt-section',
+    'prompt_section',
+    'section',
+    'prompt',
+    'harness',
+  ])
+)
+
+function normalizeSystemSectionToken(raw) {
+  if (typeof raw !== 'string') return ''
+  const s = raw.trim()
+  if (!s || s.length > 120) return ''
+  return s
+}
+
+/**
+ * 从 system/message 事件中提取其所属的节名列表（按节名保护用）：
+ * - 兼容 DSH 分节 system/message（如 fish:identity / fish:beliefs / fish:rules / fish:notebook / fish:wake 等）
+ *   通过 section / sectionName / sectionId / sections / name / source / metadata 或文本首行节标记声明的节名；
+ * - 若未声明任何节名（如标准 DSH 0.2.2 整段 SystemPromptProjection 投影），返回空数组 []。
+ */
+export function extractSystemSectionKeys(event) {
+  if (!event || event.type !== 'system/message') return []
+  const data = event.data && typeof event.data === 'object' ? event.data : {}
+  const msg = data.message && typeof data.message === 'object' ? data.message : {}
+  const msgSrc = msg.source && typeof msg.source === 'object' ? msg.source : {}
+  const dataSrc = data.source && typeof data.source === 'object' ? data.source : {}
+  const evSrc = event.source && typeof event.source === 'object' ? event.source : {}
+  const dataMeta = data.metadata && typeof data.metadata === 'object' ? data.metadata : {}
+  const msgMeta = msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {}
+
+  const keys = []
+  const addKey = (val) => {
+    const s = normalizeSystemSectionToken(val)
+    if (s && !keys.includes(s)) keys.push(s)
+  }
+  const addSectionsArray = (arr) => {
+    if (!Array.isArray(arr)) return
+    for (const item of arr) {
+      if (typeof item === 'string') {
+        addKey(item)
+      } else if (item && typeof item === 'object') {
+        addKey(item.name ?? item.section ?? item.sectionName ?? item.id)
+      }
+    }
+  }
+
+  addSectionsArray(data.sections)
+  addSectionsArray(msg.sections)
+  addSectionsArray(msgSrc.sections)
+  addSectionsArray(dataSrc.sections)
+  addSectionsArray(evSrc.sections)
+  addSectionsArray(event.sections)
+
+  const directCandidates = [
+    data.section,
+    data.sectionName,
+    data.sectionId,
+    msg.section,
+    msg.sectionName,
+    msg.sectionId,
+    msgSrc.section,
+    msgSrc.sectionName,
+    msgSrc.sectionId,
+    msgSrc.name,
+    dataSrc.section,
+    dataSrc.sectionName,
+    dataSrc.sectionId,
+    dataSrc.name,
+    evSrc.section,
+    evSrc.sectionName,
+    evSrc.sectionId,
+    evSrc.name,
+    dataMeta.section,
+    dataMeta.sectionName,
+    msgMeta.section,
+    msgMeta.sectionName,
+    event.section,
+    event.sectionName,
+    event.sectionId,
+    data.name,
+    msg.name,
+    event.name,
+  ]
+  for (const c of directCandidates) addKey(c)
+
+  if (keys.length === 0) {
+    for (const src of [msgSrc, dataSrc, evSrc]) {
+      const kind = normalizeSystemSectionToken(src.kind)
+      if (kind && !GENERIC_SYSTEM_SECTION_KINDS.has(kind.toLowerCase())) {
+        addKey(kind)
+      }
+    }
+  }
+
+  if (keys.length > 0) return keys
+
+  const text = extractEventText(event).trimStart()
+  if (text) {
+    const firstLine = text.split('\n', 1)[0].trim()
+    const htmlMatch = firstLine.match(/^<!--\s*(?:dsh-)?section\s*[:=]\s*([a-zA-Z0-9_.:/-]+)\s*-->$/i)
+    if (htmlMatch) {
+      addKey(htmlMatch[1])
+      return keys
+    }
+    const xmlMatch = firstLine.match(/^<section\b[^>]*\b(?:name|id)=["']([a-zA-Z0-9_.:/-]+)["'][^>]*>/i)
+    if (xmlMatch) {
+      addKey(xmlMatch[1])
+      return keys
+    }
+    const bracketSectionMatch = firstLine.match(/^\[section\s*[:=]\s*([a-zA-Z0-9_.:/-]+)\]$/i)
+    if (bracketSectionMatch) {
+      addKey(bracketSectionMatch[1])
+      return keys
+    }
+    const nsBracketMatch = firstLine.match(/^\[([a-zA-Z0-9_-]+:[a-zA-Z0-9_.:/-]+)\]$/)
+    if (nsBracketMatch) {
+      addKey(nsBracketMatch[1])
+      return keys
+    }
+  }
+
+  return keys
+}
+
+/**
+ * 定位必须保护的系统提示词节点（兼顾整段投影与分节 system/message 投影）：
+ * - headIdx：surface 上首条 system/message（宿主 assertSystemHeadRewrite 禁止用非 system/message 覆盖）；
+ * - 按节名保护每一节当前生效（最后一条非空）的 system/message（如 fish:identity / fish:beliefs / fish:rules 等）；
+ * - 对未声明节名的整段投影，保留最后一条非空节点（若同一 turn:step 连发多条无名 system/message，则整组保留）。
+ * 已被同节新版取代的陈旧 in-history system/message 以及尾部已被宿主置空的占位节点允许安全折叠。
+ */
 export function findProtectedSystemIndices(activeSurface = []) {
   let headIdx = -1
-  let latestIdx = -1
+  let latestDefaultIdx = -1
+  let latestAnyIdx = -1
+  const latestBySection = new Map()
+  let lastUnnamedStepKey = null
+  let lastUnnamedStepIndices = []
+
   for (let i = 0; i < activeSurface.length; i += 1) {
     const ev = activeSurface[i]
     if (ev?.type !== 'system/message') continue
     if (headIdx === -1) headIdx = i
-    if (extractEventText(ev).trim().length > 0) {
-      latestIdx = i
+
+    if (extractEventText(ev).trim().length === 0) continue
+
+    latestAnyIdx = i
+    const sectionKeys = extractSystemSectionKeys(ev)
+    if (sectionKeys.length > 0) {
+      for (const key of sectionKeys) {
+        latestBySection.set(key, i)
+      }
+    } else {
+      latestDefaultIdx = i
+      const turn = ev?.data?.turn
+      const step = ev?.data?.step
+      if (typeof turn === 'number' && typeof step === 'number') {
+        const stepKey = `${turn}:${step}`
+        if (stepKey === lastUnnamedStepKey) {
+          lastUnnamedStepIndices.push(i)
+        } else {
+          lastUnnamedStepKey = stepKey
+          lastUnnamedStepIndices = [i]
+        }
+      } else {
+        lastUnnamedStepKey = null
+        lastUnnamedStepIndices = []
+      }
     }
   }
-  if (latestIdx === -1) latestIdx = headIdx
-  return { headIdx, latestIdx }
+
+  const protectedIndices = new Set()
+  if (headIdx !== -1) protectedIndices.add(headIdx)
+  if (latestDefaultIdx !== -1) protectedIndices.add(latestDefaultIdx)
+  for (const idx of lastUnnamedStepIndices) protectedIndices.add(idx)
+  for (const idx of latestBySection.values()) protectedIndices.add(idx)
+
+  const latestIdx = latestAnyIdx !== -1 ? latestAnyIdx : headIdx
+  return {
+    headIdx,
+    latestIdx,
+    latestDefaultIdx,
+    protectedIndices,
+    latestBySection,
+  }
 }
 
 function findLatestMemuIndices(activeSurface = [], config = {}) {
@@ -1035,6 +1231,316 @@ export function computeTurnsSinceLastCompact(sortedEvents = []) {
   }
 }
 
+/**
+ * 从 assistant/message 的 usage 中提取该步实际输入（提示词）Token 数。
+ * 兼容 DSH 宿主（uncachedInputTokens + cacheReadTokens + cacheWriteTokens）与通用适配器字段。
+ */
+export function extractUsageInputTokens(event) {
+  const u = event?.data?.usage ?? event?.usage
+  if (u && typeof u === 'object') {
+    const uncached = Number.isFinite(u.uncachedInputTokens) ? Math.max(0, u.uncachedInputTokens) : 0
+    const cacheRead = Number.isFinite(u.cacheReadTokens) ? Math.max(0, u.cacheReadTokens) : 0
+    const cacheWrite = Number.isFinite(u.cacheWriteTokens) ? Math.max(0, u.cacheWriteTokens) : 0
+    const dshSum = uncached + cacheRead + cacheWrite
+    if (dshSum > 0) return Math.round(dshSum)
+    if (Number.isFinite(u.inputTokens) && u.inputTokens > 0) return Math.round(u.inputTokens)
+    if (Number.isFinite(u.promptTokens) && u.promptTokens > 0) return Math.round(u.promptTokens)
+    if (Number.isFinite(u.input_tokens) && u.input_tokens > 0) return Math.round(u.input_tokens)
+    if (Number.isFinite(u.prompt_tokens) && u.prompt_tokens > 0) return Math.round(u.prompt_tokens)
+  }
+  if (Number.isFinite(event?._usageInputTokens) && event._usageInputTokens > 0) {
+    return Math.round(event._usageInputTokens)
+  }
+  return 0
+}
+
+/**
+ * 读取会话最近一次 request/context 声明的模型上下文窗口上限（Token）。
+ */
+export function extractContextWindow(sortedEvents = []) {
+  for (let i = sortedEvents.length - 1; i >= 0; i -= 1) {
+    const ev = sortedEvents[i]
+    if (ev?.type !== 'request/context') continue
+    const cw = ev?.data?.contextWindow ?? ev?.contextWindow
+    if (Number.isFinite(cw) && cw > 0) return Math.round(cw)
+  }
+  return 0
+}
+
+/**
+ * 评估基于真实上下文窗口百分比的水位状态：
+ * - 当 thresholdContextPercent > 0 且存在真实 contextWindow 与输入 Token 采样时启用；
+ * - 达到 thresholdContextPercent（默认 18%）后开始计轮，再聊 contextPercentGraceTurns（默认 15）轮触发压缩；
+ * - 触发后计算超出的 Token 量，只压最老一段将上下文压回 thresholdContextPercent（~18%）。
+ * 若缺少真实窗口/Token 采样或 thresholdContextPercent === 0，自动回退传统 thresholdChars 模式。
+ */
+export function evaluateContextWatermark(
+  sortedEvents = [],
+  activeChars = 0,
+  rawConfig = {},
+  lastOwnCompactSeq = -1,
+  livePressure = null
+) {
+  const config = normalizeConfig(rawConfig)
+  const thresholdPercent = config.thresholdContextPercent ?? 0
+  const graceTurns = config.contextPercentGraceTurns ?? 15
+
+  const liveWindow =
+    Number.isFinite(livePressure?.contextWindow) && livePressure.contextWindow > 0
+      ? Math.round(livePressure.contextWindow)
+      : 0
+  const contextWindow = liveWindow || extractContextWindow(sortedEvents)
+
+  const minPlausibleTokens = activeChars >= 10000 ? Math.floor(activeChars * 0.25) : 0
+  let latestInputTokens = 0
+  let recentPlausibleTokens = 0
+  let inspectedSamples = 0
+  for (let i = sortedEvents.length - 1; i >= 0; i -= 1) {
+    const ev = sortedEvents[i]
+    if (ev?.type !== 'assistant/message') continue
+    if (lastOwnCompactSeq >= 0 && ev.seq <= lastOwnCompactSeq) break
+    const t = extractUsageInputTokens(ev)
+    if (t <= 0) continue
+    if (latestInputTokens === 0) latestInputTokens = t
+    if (t >= minPlausibleTokens && t > recentPlausibleTokens) {
+      recentPlausibleTokens = t
+    }
+    inspectedSamples += 1
+    if (inspectedSamples >= 4 && recentPlausibleTokens > 0) break
+  }
+  if (latestInputTokens === 0) {
+    for (let i = sortedEvents.length - 1; i >= 0; i -= 1) {
+      const ev = sortedEvents[i]
+      if (ev?.type !== 'assistant/message') continue
+      const t = extractUsageInputTokens(ev)
+      if (t > 0) {
+        latestInputTokens = t
+        break
+      }
+    }
+  }
+  const robustLatestTokens =
+    minPlausibleTokens > 0 &&
+    latestInputTokens > 0 &&
+    latestInputTokens < minPlausibleTokens &&
+    recentPlausibleTokens >= minPlausibleTokens
+      ? recentPlausibleTokens
+      : latestInputTokens
+
+  const liveTokens =
+    Number.isFinite(livePressure?.projectedTokens) && livePressure.projectedTokens > 0
+      ? Math.round(livePressure.projectedTokens)
+      : Number.isFinite(livePressure?.pressureTokens) && livePressure.pressureTokens > 0
+        ? Math.round(livePressure.pressureTokens)
+        : 0
+  const effectiveInputTokens =
+    liveTokens > 0 &&
+    (minPlausibleTokens === 0 ||
+      liveTokens >= minPlausibleTokens ||
+      robustLatestTokens < minPlausibleTokens)
+      ? liveTokens
+      : robustLatestTokens || liveTokens
+
+  if (thresholdPercent <= 0 || contextWindow <= 0 || effectiveInputTokens <= 0) {
+    return {
+      mode: 'chars',
+      contextWindow,
+      inputTokens: effectiveInputTokens,
+      currentPercent: contextWindow > 0 && effectiveInputTokens > 0
+        ? Number(((effectiveInputTokens / contextWindow) * 100).toFixed(2))
+        : 0,
+      thresholdContextPercent: thresholdPercent,
+      graceTurns,
+    }
+  }
+
+  const targetTokens = Math.max(1, Math.floor((contextWindow * thresholdPercent) / 100))
+  const currentPercent = Number(((effectiveInputTokens / contextWindow) * 100).toFixed(2))
+  const emergencyPercent = Math.min(92, Math.max(thresholdPercent + 35, 70))
+
+  // 统计上次本插件压缩之后每一已完成轮次的最高 inputTokens，找到首次达到/超过 18% 的那一轮
+  const hasTurnMarkers = sortedEvents.some(
+    (e) => e.type === 'turn/end' || e.type === 'turn/start'
+  )
+  const turnsAfterCompact = []
+  if (hasTurnMarkers) {
+    let curMaxTokens = 0
+    let curTurnEndSeq = -1
+    let seenActivity = false
+    for (const ev of sortedEvents) {
+      if (ev.seq <= lastOwnCompactSeq) continue
+      if (ev.type === 'turn/start') {
+        curMaxTokens = 0
+        seenActivity = true
+      } else if (ev.type === 'assistant/message') {
+        const t = extractUsageInputTokens(ev)
+        if (t > curMaxTokens) curMaxTokens = t
+        seenActivity = true
+      } else if (ev.type === 'turn/end') {
+        if (seenActivity || curMaxTokens > 0) {
+          curTurnEndSeq = ev.seq
+          turnsAfterCompact.push({ endSeq: curTurnEndSeq, maxTokens: curMaxTokens })
+        }
+        curMaxTokens = 0
+        seenActivity = false
+      }
+    }
+  } else {
+    for (const ev of sortedEvents) {
+      if (ev.seq <= lastOwnCompactSeq) continue
+      if (ev.type === 'assistant/message') {
+        turnsAfterCompact.push({ endSeq: ev.seq, maxTokens: extractUsageInputTokens(ev) })
+      }
+    }
+  }
+
+  let crossedTurnIdx = -1
+  for (let i = 0; i < turnsAfterCompact.length; i += 1) {
+    if (turnsAfterCompact[i].maxTokens >= targetTokens) {
+      crossedTurnIdx = i
+      break
+    }
+  }
+  if (crossedTurnIdx === -1 && effectiveInputTokens >= targetTokens && turnsAfterCompact.length > 0) {
+    crossedTurnIdx = turnsAfterCompact.length - 1
+  }
+  const turnsSinceCrossed =
+    crossedTurnIdx >= 0 ? Math.max(0, turnsAfterCompact.length - 1 - crossedTurnIdx) : 0
+  const crossedTurnSeq = crossedTurnIdx >= 0 ? turnsAfterCompact[crossedTurnIdx].endSeq : -1
+
+  const excessTokens = Math.max(0, effectiveInputTokens - targetTokens)
+  const tokensPerChar = Math.min(
+    1.5,
+    Math.max(0.25, activeChars > 0 ? effectiveInputTokens / activeChars : 0.7)
+  )
+  // 留出少量余量覆盖新摘要墓碑自身占位
+  const targetCharsToShed =
+    excessTokens > 0 ? Math.ceil(excessTokens / tokensPerChar) + 1200 : 0
+
+  let ready = false
+  let reason = 'below_context_percent'
+  if (currentPercent >= emergencyPercent) {
+    ready = true
+    reason = 'context_percent_emergency'
+  } else if (currentPercent >= thresholdPercent) {
+    if (turnsSinceCrossed >= graceTurns) {
+      ready = true
+      reason = 'context_percent_ready'
+    } else {
+      ready = false
+      reason = 'context_percent_grace_wait'
+    }
+  }
+
+  return {
+    mode: 'context_percent',
+    contextWindow,
+    inputTokens: effectiveInputTokens,
+    currentPercent,
+    thresholdContextPercent: thresholdPercent,
+    targetTokens,
+    graceTurns,
+    turnsSinceCrossed,
+    crossedTurnSeq,
+    emergencyPercent,
+    excessTokens,
+    tokensPerChar: Number(tokensPerChar.toFixed(3)),
+    targetCharsToShed,
+    ready,
+    reason,
+  }
+}
+
+function estimateNetShedChars(rawChars, maxSummaryChars) {
+  const estSummary = Math.min(maxSummaryChars, Math.max(240, Math.round(rawChars * 0.18)))
+  return Math.max(0, rawChars - estSummary)
+}
+
+/**
+ * 将候选摘要 runs 按目标扣减字数裁剪（把上下文压回目标百分比水位，如 18%），
+ * 若单段 run 过大，在安全的用户轮次边界上只切前段，绝不破坏工具调用配对。
+ */
+export function trimRunsToTargetChars(runs = [], targetCharsToShed = 0, rawConfig = {}, hasStructuredToolCalls = false) {
+  if (!Array.isArray(runs) || runs.length === 0 || !Number.isFinite(targetCharsToShed) || targetCharsToShed <= 0) {
+    return runs
+  }
+  const config = normalizeConfig(rawConfig)
+  const selected = []
+  let shedSoFar = 0
+
+  for (const run of runs) {
+    if (shedSoFar >= targetCharsToShed && selected.length > 0) break
+
+    if (run.kind !== 'summarize' || !Array.isArray(run.events) || run.events.length <= 2) {
+      selected.push(run)
+      shedSoFar += estimateNetShedChars(run.rawChars || 0, config.maxSummaryChars)
+      continue
+    }
+
+    const fullShed = estimateNetShedChars(run.rawChars || 0, config.maxSummaryChars)
+    const remainingNeeded = targetCharsToShed - shedSoFar
+
+    // 若整段压完也不会大幅过压（不超过所需扣减的 1.35 倍），直接整段采用
+    if (fullShed <= Math.max(remainingNeeded * 1.35, remainingNeeded + 4000)) {
+      selected.push(run)
+      shedSoFar += fullShed
+      continue
+    }
+
+    // 单段过大：在前部找到最接近 remainingNeeded 的安全切点（下一个 user/message 前且工具配对平衡）
+    let accChars = 0
+    let cutLen = 0
+    for (let i = 0; i < run.events.length; i += 1) {
+      const ev = run.events[i]
+      accChars += getEventCharLength(ev)
+      const nextEv = run.events[i + 1]
+      const isTurnBoundary =
+        !nextEv ||
+        (nextEv.type === 'user/message' &&
+          !isMachineNoiseUserEvent(nextEv) &&
+          !isWakeUserEvent(nextEv, config.ignoreSourceKinds))
+      if (isTurnBoundary && estimateNetShedChars(accChars, config.maxSummaryChars) >= remainingNeeded) {
+        const candidateSlice = hasStructuredToolCalls
+          ? trimBalancedRunEvents(run.events.slice(0, i + 1))
+          : run.events.slice(0, i + 1)
+        if (candidateSlice.length > 0 && candidateSlice[0] === run.events[0]) {
+          cutLen = candidateSlice.length
+          break
+        }
+      }
+    }
+
+    if (cutLen > 0 && cutLen < run.events.length) {
+      const subEvents = run.events.slice(0, cutLen)
+      const subNodes = subEvents.map((e) => e.seq)
+      const subRanges = subEvents.map((ev) => positionalSeqRange(ev))
+      const displayStartSeq = Math.min(...subRanges.map((r) => r[0]))
+      const displayEndSeq = Math.max(...subRanges.map((r) => r[1]))
+      const rawChars = subEvents.reduce((sum, e) => sum + getEventCharLength(e), 0)
+      selected.push({
+        ...run,
+        startSeq: subEvents[0].seq,
+        endSeq: subEvents[subEvents.length - 1].seq,
+        ...(displayStartSeq !== subEvents[0].seq || displayEndSeq !== subEvents[subEvents.length - 1].seq
+          ? { displayStartSeq, displayEndSeq }
+          : {}),
+        surfaceEndIdx: run.surfaceStartIdx + subEvents.length - 1,
+        surfaceNodes: subNodes,
+        sourceEventSeqs: [...subNodes].sort((a, b) => a - b),
+        rawChars,
+        events: subEvents,
+      })
+      shedSoFar += estimateNetShedChars(rawChars, config.maxSummaryChars)
+      break
+    }
+
+    selected.push(run)
+    shedSoFar += fullShed
+  }
+
+  return selected.length > 0 ? selected : runs.slice(0, 1)
+}
+
 export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
   indexDropCarrierOrigins(events)
   const config = normalizeConfig(rawConfig)
@@ -1099,7 +1605,8 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
         .trim()
     const needsUpdate =
       items.length > 1 ||
-      stripDisclaimer(targetText) !== stripDisclaimer(extractEventText(anchor.ev).trim())
+      (!isSelfEditedTombstone(anchor.ev) &&
+        stripDisclaimer(targetText) !== stripDisclaimer(extractEventText(anchor.ev).trim()))
 
     const group = {
       anchor,
@@ -1188,16 +1695,53 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
   })
 
   const maintenanceRuns = tombGroups.filter((g) => g.needsUpdate).map(toMaintenanceRun)
+  const compactTurnState = computeTurnsSinceLastCompact(sorted)
+  const contextWatermark = evaluateContextWatermark(
+    sorted,
+    activeChars,
+    config,
+    compactTurnState.lastOwnCompactSeq,
+    planOptions?.contextPressure ?? null
+  )
+  const isContextPercentMode = contextWatermark.mode === 'context_percent'
+
   const applyBatchGate =
+    !isContextPercentMode &&
     Boolean(planOptions?.enforceBatchGate) &&
     !planOptions?.ignoreThreshold &&
     !planOptions?.ignoreBatchGate &&
     (config.minBatchChars > 0 || config.minBatchTurns > 0)
   const batchState = applyBatchGate
-    ? computeTurnsSinceLastCompact(sorted)
+    ? compactTurnState
     : { hasPriorCompact: false, lastOwnCompactSeq: -1, turnsSinceLastCompact: Infinity }
 
-  if (activeChars < config.thresholdChars && !planOptions?.ignoreThreshold) {
+  if (isContextPercentMode && !planOptions?.ignoreThreshold) {
+    if (!contextWatermark.ready && !planOptions?.ignoreGraceTurns) {
+      return {
+        shouldCompact: false,
+        reason: contextWatermark.reason,
+        activeChars,
+        thresholdChars: config.thresholdChars,
+        contextWatermark,
+        cutoffSeq: -Infinity,
+        runs: [],
+      }
+    }
+    if (
+      planOptions?.ignoreGraceTurns &&
+      contextWatermark.currentPercent < contextWatermark.thresholdContextPercent
+    ) {
+      return {
+        shouldCompact: false,
+        reason: 'below_context_percent',
+        activeChars,
+        thresholdChars: config.thresholdChars,
+        contextWatermark,
+        cutoffSeq: -Infinity,
+        runs: [],
+      }
+    }
+  } else if (!isContextPercentMode && activeChars < config.thresholdChars && !planOptions?.ignoreThreshold) {
     if (maintenanceRuns.length > 0) {
       if (
         applyBatchGate &&
@@ -1210,6 +1754,7 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
           reason: 'batch_cooldown',
           activeChars,
           thresholdChars: config.thresholdChars,
+          contextWatermark,
           cutoffSeq: -Infinity,
           runs: [],
           batchGate: {
@@ -1225,6 +1770,7 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
         reason: 'scrub_only',
         activeChars,
         thresholdChars: config.thresholdChars,
+        contextWatermark,
         cutoffSeq: -Infinity,
         runs: maintenanceRuns,
       }
@@ -1234,6 +1780,7 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
       reason: 'below_threshold',
       activeChars,
       thresholdChars: config.thresholdChars,
+      contextWatermark,
       cutoffSeq: -Infinity,
       runs: [],
     }
@@ -1247,6 +1794,7 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
         reason: 'scrub_only',
         activeChars,
         thresholdChars: config.thresholdChars,
+        contextWatermark,
         cutoffSeq,
         runs: maintenanceRuns,
       }
@@ -1256,12 +1804,21 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
       reason: 'insufficient_turns',
       activeChars,
       thresholdChars: config.thresholdChars,
+      contextWatermark,
       cutoffSeq,
       runs: [],
     }
   }
 
   const protectedSystem = findProtectedSystemIndices(activeSurface)
+  const pinnedSeqSet = new Set(
+    planOptions?.pinnedSeqs instanceof Set
+      ? planOptions.pinnedSeqs
+      : Array.isArray(planOptions?.pinnedSeqs)
+        ? planOptions.pinnedSeqs
+        : []
+  )
+  const foldHints = Array.isArray(planOptions?.foldHints) ? planOptions.foldHints : []
 
   let latestRuntimeCtxIdx = -1
   let latestAgentInstrIdx = -1
@@ -1358,9 +1915,19 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
 
   for (let idx = 0; idx < activeSurface.length; idx += 1) {
     const event = activeSurface[idx]
+    const isPinned =
+      pinnedSeqSet.size > 0 &&
+      (pinnedSeqSet.has(event.seq) ||
+        (() => {
+          const [pLo, pHi] = positionalSeqRange(event)
+          for (const s of pinnedSeqSet) {
+            if (s >= pLo && s <= pHi) return true
+          }
+          return false
+        })())
     const isProtected =
-      (event.type === 'system/message' &&
-        (idx === protectedSystem.headIdx || idx === protectedSystem.latestIdx)) ||
+      isPinned ||
+      (event.type === 'system/message' && protectedSystem.protectedIndices.has(idx)) ||
       isToolUpdateDeveloperEvent(event) ||
       (isRuntimeContextEvent(event) && idx === latestRuntimeCtxIdx) ||
       (isAgentInstructionsEvent(event) && idx === latestAgentInstrIdx) ||
@@ -1522,7 +2089,38 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
     }
   }
 
-  const finalRuns = [...unclaimedMaintenanceRuns, ...runs, ...rollupRuns]
+  // 将鱼提交的 mark_foldable 方向提示挂载到重叠的待压缩 run 上
+  if (foldHints.length > 0) {
+    for (const run of runs) {
+      const rLo = run.displayStartSeq ?? run.startSeq
+      const rHi = run.displayEndSeq ?? run.endSeq
+      const matched = foldHints
+        .filter((h) => h && h.summaryHint && h.startSeq <= rHi && h.endSeq >= rLo)
+        .map((h) => String(h.summaryHint).trim())
+        .filter(Boolean)
+      if (matched.length > 0) {
+        run.curationHints = [...new Set(matched)].slice(0, 3)
+      }
+    }
+  }
+
+  // 在真实上下文百分比模式下，按目标水位（压缩回 thresholdContextPercent，如 18%）裁剪待压缩 runs
+  let selectedContentRuns = runs
+  if (
+    isContextPercentMode &&
+    !planOptions?.ignoreThreshold &&
+    contextWatermark.targetCharsToShed > 0 &&
+    runs.length > 0
+  ) {
+    selectedContentRuns = trimRunsToTargetChars(
+      runs,
+      contextWatermark.targetCharsToShed,
+      config,
+      hasStructuredToolCalls
+    )
+  }
+
+  const finalRuns = [...unclaimedMaintenanceRuns, ...selectedContentRuns, ...rollupRuns]
 
   if (finalRuns.length > 0 && applyBatchGate && batchState.hasPriorCompact) {
     const pendingChars = [...runs, ...rollupRuns].reduce(
@@ -1585,9 +2183,10 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
 
   return {
     shouldCompact: finalRuns.length > 0,
-    reason: finalRuns.length > 0 ? 'ready' : 'no_collapsible_runs',
+    reason: finalRuns.length > 0 ? (isContextPercentMode ? 'context_percent_ready' : 'ready') : 'no_collapsible_runs',
     activeChars,
     thresholdChars: config.thresholdChars,
+    contextWatermark,
     cutoffSeq,
     runs: finalRuns,
   }
@@ -3105,13 +3704,26 @@ const LOCK_REASON_LABELS = Object.freeze({
   latest_runtime_context: '最新运行时上下文锁定',
   latest_agent_instructions: '最新规则指令锁定',
   latest_skill_catalog: '最新技能目录锁定',
+  fish_pin: '📌 鱼已钉住保留原话',
   open_turn: '进行中轮次锁定',
   paired_with_protected: '与受保护节点配对锁定',
 })
 
-export function computeProtectedSurfaceIndices(activeSurface = [], openTurnStartSeq = null, config = {}) {
+export function computeProtectedSurfaceIndices(
+  activeSurface = [],
+  openTurnStartSeq = null,
+  config = {},
+  extraOptions = {}
+) {
   const protectedSystem = findProtectedSystemIndices(activeSurface)
   const latestMemu = findLatestMemuIndices(activeSurface, config)
+  const pinnedSeqSet = new Set(
+    extraOptions?.pinnedSeqs instanceof Set
+      ? extraOptions.pinnedSeqs
+      : Array.isArray(extraOptions?.pinnedSeqs)
+        ? extraOptions.pinnedSeqs
+        : []
+  )
   let latestRuntimeCtxIdx = -1
   let latestAgentInstrIdx = -1
   let latestSkillCatalogIdx = -1
@@ -3126,10 +3738,7 @@ export function computeProtectedSurfaceIndices(activeSurface = [], openTurnStart
   for (let idx = 0; idx < activeSurface.length; idx += 1) {
     const ev = activeSurface[idx]
     if (!ev) continue
-    if (
-      ev.type === 'system/message' &&
-      (idx === protectedSystem.headIdx || idx === protectedSystem.latestIdx)
-    ) {
+    if (ev.type === 'system/message' && protectedSystem.protectedIndices.has(idx)) {
       protectedMap.set(idx, 'system_prompt')
     } else if (isToolUpdateDeveloperEvent(ev)) {
       protectedMap.set(idx, 'tool_registry')
@@ -3143,6 +3752,18 @@ export function computeProtectedSurfaceIndices(activeSurface = [], openTurnStart
       protectedMap.set(idx, 'latest_memu_guide')
     } else if (idx === latestMemu.anchorIdx) {
       protectedMap.set(idx, 'latest_memu_anchor')
+    } else if (
+      pinnedSeqSet.size > 0 &&
+      (pinnedSeqSet.has(ev.seq) ||
+        (() => {
+          const [pLo, pHi] = positionalSeqRange(ev)
+          for (const s of pinnedSeqSet) {
+            if (s >= pLo && s <= pHi) return true
+          }
+          return false
+        })())
+    ) {
+      protectedMap.set(idx, 'fish_pin')
     } else if (
       openTurnStartSeq !== null &&
       typeof ev.seq === 'number' &&

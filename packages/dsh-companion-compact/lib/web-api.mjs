@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
+  CURATE_MODES,
+  CURATE_POLICIES,
   DEFAULT_SUMMARY_PROMPT,
   TARGET_MODES,
   bindSessionInConfig,
@@ -13,6 +15,7 @@ import {
   normalizeDirPath,
   normalizeSid,
   resolveConfigPath,
+  resolveCurationDir,
   resolveDefaultColdArchiveRoot,
   resolveDshHome,
   resolveStateDir,
@@ -20,6 +23,13 @@ import {
   saveConfig,
   unbindSessionInConfig,
 } from './core/config.mjs'
+import {
+  buildCurationCatalog,
+  decideDraftCuration,
+  loadCurationState,
+  probeCurationExecutionMode,
+  undoCurationAction,
+} from './core/curation.mjs'
 import {
   listColdArchives,
   readColdArchive,
@@ -33,11 +43,13 @@ import {
   redactSensitiveText,
 } from './core/planner.mjs'
 import {
+  commitPendingCurationsOnTurnEnd,
   getInFlightSet,
   readSessionFileEvents,
   resolveSessionEvents,
   runColdArchiveForSession,
   runCompactionForSession,
+  runCurationCycleForSession,
   runTailPruneForSession,
 } from './core/runtime.mjs'
 import { runSelfCheck } from './core/self-check.mjs'
@@ -220,6 +232,33 @@ function buildConfigPatch(body = {}) {
   }
   const threshold = toOptNumber(body.thresholdChars)
   if (threshold !== undefined) patch.thresholdChars = threshold
+  const thresholdContextPercent = toOptNumber(body.thresholdContextPercent)
+  if (thresholdContextPercent !== undefined) {
+    patch.thresholdContextPercent = thresholdContextPercent
+  }
+  const contextPercentGraceTurns = toOptNumber(body.contextPercentGraceTurns)
+  if (contextPercentGraceTurns !== undefined) {
+    patch.contextPercentGraceTurns = contextPercentGraceTurns
+  }
+  if (CURATE_POLICIES.includes(body.curatePolicy)) patch.curatePolicy = body.curatePolicy
+  if (CURATE_MODES.includes(body.curateMode)) patch.curateMode = body.curateMode
+  if (typeof body.curateScheduleEnabled === 'boolean') {
+    patch.curateScheduleEnabled = body.curateScheduleEnabled
+  }
+  if (typeof body.curateWindowStart === 'string') patch.curateWindowStart = body.curateWindowStart
+  if (typeof body.curateWindowEnd === 'string') patch.curateWindowEnd = body.curateWindowEnd
+  const curateIdleMinutes = toOptNumber(body.curateIdleMinutes)
+  if (curateIdleMinutes !== undefined) patch.curateIdleMinutes = curateIdleMinutes
+  const curateCooldownHours = toOptNumber(body.curateCooldownHours)
+  if (curateCooldownHours !== undefined) patch.curateCooldownHours = curateCooldownHours
+  const curateMaxPins = toOptNumber(body.curateMaxPins)
+  if (curateMaxPins !== undefined) patch.curateMaxPins = curateMaxPins
+  const curateMaxPinPercent = toOptNumber(body.curateMaxPinPercent)
+  if (curateMaxPinPercent !== undefined) patch.curateMaxPinPercent = curateMaxPinPercent
+  const curateMaxRewritesPerPass = toOptNumber(body.curateMaxRewritesPerPass)
+  if (curateMaxRewritesPerPass !== undefined) {
+    patch.curateMaxRewritesPerPass = curateMaxRewritesPerPass
+  }
   const keepRecentTurns = toOptNumber(body.keepRecentTurns)
   if (keepRecentTurns !== undefined) patch.keepRecentTurns = keepRecentTurns
   const maxSummaryChars = toOptNumber(body.maxSummaryChars)
@@ -1365,6 +1404,129 @@ const ROUTES = [
         inspection,
         status,
       }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/session\/curation$/,
+    async run({ ctx, url, options }) {
+      const rawSid = String(url.searchParams.get('sessionId') ?? '').trim()
+      const sid = normalizeSid(rawSid)
+      if (!sid) {
+        return errResult(400, 'missing-session-id', '缺少有效的 sessionId')
+      }
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
+      const config = loadConfig(resolveConfigPath(ctx, options))
+      const curationDir = resolveCurationDir(ctx, { ...options, dshHome })
+      const { live, events } = await loadReadOnlySessionSnapshot(ctx, rawSid, options)
+      const state = loadCurationState(curationDir, rawSid)
+      const match = matchTargetSession(
+        { sessionId: rawSid, cwd: live?.header?.cwd ?? live?.cwd ?? '' },
+        config,
+        { ctx, dshHome }
+      )
+      const probe = await probeCurationExecutionMode({
+        ctx,
+        sessionId: rawSid,
+        events,
+        config,
+        state,
+        toolName: 'companion_compact_config',
+        matchReason: match.reason,
+      })
+      const catalog = buildCurationCatalog(events, state, config)
+      return {
+        sessionId: rawSid,
+        policy: config.curatePolicy,
+        configuredMode: config.curateMode,
+        scheduleEnabled: config.curateScheduleEnabled,
+        probe: {
+          mode: probe.mode,
+          reason: probe.reason,
+          hint: probe.hint,
+          checkedAt: probe.checkedAt,
+        },
+        ...catalog,
+      }
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/session\/curation\/run$/,
+    async run({ ctx, body, options }) {
+      const rawSid = String(body?.sessionId ?? '').trim()
+      const sid = normalizeSid(rawSid)
+      if (!sid) {
+        return errResult(400, 'missing-session-id', '缺少有效的 sessionId')
+      }
+      const mode = CURATE_MODES.includes(body?.mode) ? body.mode : undefined
+      const live = await findLiveSession(ctx, rawSid)
+      const targetSession = live || { id: rawSid, header: { id: rawSid } }
+      const res = await runCurationCycleForSession(ctx, targetSession, {
+        ...options,
+        sessionId: rawSid,
+        mode,
+        forceRun: true,
+        llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
+      })
+      return res
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/session\/curation\/approve$/,
+    async run({ ctx, body, options }) {
+      const rawSid = String(body?.sessionId ?? '').trim()
+      const sid = normalizeSid(rawSid)
+      const id = String(body?.id ?? '').trim()
+      const decision = body?.decision === 'reject' ? 'reject' : 'approve'
+      if (!sid || !id) {
+        return errResult(400, 'invalid-params', '缺少 sessionId 或 id')
+      }
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
+      const curationDir = resolveCurationDir(ctx, { ...options, dshHome })
+      const res = decideDraftCuration(curationDir, rawSid, { id, decision })
+      if (!res.ok) return errResult(404, 'draft-not-found', res.error || '未找到对应草稿')
+      let committed = null
+      if (decision === 'approve') {
+        const live = await findLiveSession(ctx, rawSid)
+        if (live) {
+          committed = await commitPendingCurationsOnTurnEnd(ctx, live, {
+            ...options,
+            llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
+          })
+        }
+      }
+      return { ...res, committed }
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/session\/curation\/undo$/,
+    async run({ ctx, body, options }) {
+      const rawSid = String(body?.sessionId ?? '').trim()
+      const sid = normalizeSid(rawSid)
+      if (!sid) {
+        return errResult(400, 'missing-session-id', '缺少有效的 sessionId')
+      }
+      const dshHome = resolveDshHome(ctx, options?.dshHome)
+      const config = loadConfig(resolveConfigPath(ctx, options))
+      const curationDir = resolveCurationDir(ctx, { ...options, dshHome })
+      const { live, events } = await loadReadOnlySessionSnapshot(ctx, rawSid, options)
+      const res = undoCurationAction(curationDir, rawSid, events, config, {
+        auditId: body?.auditId,
+        pinId: body?.pinId,
+        hintId: body?.hintId,
+      })
+      if (!res.ok) return errResult(400, 'undo-failed', res.error || '撤销失败')
+      let committed = null
+      if (body?.auditId && live) {
+        committed = await commitPendingCurationsOnTurnEnd(ctx, live, {
+          ...options,
+          llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
+        })
+      }
+      return { ...res, committed }
     },
   },
   {

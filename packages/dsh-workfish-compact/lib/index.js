@@ -10,12 +10,24 @@ import {
   normalizeDirPath,
   normalizeSid,
   resolveConfigPath,
+  resolveCurationDir,
   resolveDefaultColdArchiveRoot,
   resolveDshHome,
   resolveSummaryConfigPriority,
   saveConfig,
   unbindSessionInConfig,
 } from './core/config.mjs'
+import {
+  addFoldHint,
+  buildCurationCatalog,
+  consumeArmedIdentityHeadSync,
+  loadCurationState,
+  pinRange,
+  queueRewriteSummary,
+  requestSyncIdentityHead,
+  shouldRunScheduledCuration,
+  unpinRange,
+} from './core/curation.mjs'
 import {
   listColdArchives,
   readColdArchive,
@@ -24,6 +36,7 @@ import {
 import { createNativePanel } from './core/native-panel.mjs'
 import {
   buildDropTombstoneEvent,
+  evaluateContextWatermark,
   extractAssistantReasoningText,
   inspectTailSurface,
   isColdArchiveTombstone,
@@ -34,6 +47,7 @@ import {
   recallRawEvents,
 } from './core/planner.mjs'
 import {
+  commitPendingCurationsOnTurnEnd,
   expandSeqRanges,
   getInFlightSet,
   hasActiveHostCompaction,
@@ -45,6 +59,7 @@ import {
   resolveSessionId,
   runColdArchiveForSession,
   runCompactionForSession,
+  runCurationCycleForSession,
   runTailPruneForSession,
 } from './core/runtime.mjs'
 import { runSelfCheck } from './core/self-check.mjs'
@@ -66,8 +81,10 @@ import { registerWebApi } from './web-api.mjs'
 
 export {
   buildDropTombstoneEvent,
+  commitPendingCurationsOnTurnEnd,
   decompressZstdBufferDetailed,
   decompressZstdBufferResilient,
+  evaluateContextWatermark,
   expandSeqRanges,
   extractAssistantReasoningText,
   hasActiveHostCompaction,
@@ -81,6 +98,7 @@ export {
   resolveSessionEvents,
   runColdArchiveForSession,
   runCompactionForSession,
+  runCurationCycleForSession,
   runSelfCheck,
   runTailPruneForSession,
   scanCompleteZstdFrames,
@@ -119,10 +137,16 @@ export const WORKFISH_COMPACT_CONFIG_SCHEMA = Object.freeze({
         'recall',
         'archive_list',
         'archive_read',
+        'curate_list',
+        'pin',
+        'unpin',
+        'rewrite_summary',
+        'mark_foldable',
+        'sync_identity_head',
         'self_check',
       ],
       description:
-        '操作类型：status 查看状态，on/off 开关，bind/unbind 绑定或排除会话，bind_workdir/unbind_workdir 绑定或移除目录，set 修改参数（含干活/陪伴档位），compact_now 排队立即压缩当前会话，recall 按 seq 区间或关键词只读回查当前会话被折叠的历史原话，archive_list 列出本会话冷归档目录与短印象，archive_read 按 archiveId 或关键词翻读独立冷归档文件夹里的远期摘要全文，self_check 只读无 Token 消耗的插件体检。',
+        '操作类型：status 查看状态，on/off 开关，bind/unbind 绑定或排除会话，bind_workdir/unbind_workdir 绑定或移除目录，set 修改参数（含干活/陪伴档位），compact_now 排队立即压缩当前会话，recall 按 seq 区间或关键词只读回查当前会话被折叠的历史原话，archive_list/archive_read 查阅冷归档，curate_list 查看当前钉住的原话、旧摘要目录与开头身份快照漂移状态，pin/unpin 钉住或松开想保留原文的对话区间，rewrite_summary 用自然平实口吻重写某条旧摘要墓碑（禁止改动真人原话），mark_foldable 标记已翻篇片段并附 summaryHint 指导压缩，sync_identity_head 申请在下一轮由宿主将最新身份同步覆写至开头 node 0，self_check 只读无 Token 消耗的插件体检。',
     },
     compactProfile: {
       type: 'string',
@@ -156,7 +180,57 @@ export const WORKFISH_COMPACT_CONFIG_SCHEMA = Object.freeze({
     },
     thresholdChars: {
       type: 'integer',
-      description: '触发折叠的活跃 surface 字符数阈值（默认 70000，最小 100）。',
+      description: '触发折叠的活跃 surface 字符数阈值（默认 70000，最小 100；当开启百分比水位且具备真实窗口采样时作为兜底）。',
+    },
+    thresholdContextPercent: {
+      type: 'integer',
+      description: '上下文窗口占比基准线（默认 18，即 18%；设为 0 关闭并改用纯字符数阈值）。达到该占比后开始计轮，再聊 contextPercentGraceTurns 轮触发压缩并压回该占比。',
+    },
+    contextPercentGraceTurns: {
+      type: 'integer',
+      description: '达到 thresholdContextPercent 后继续聊多少轮才触发压缩（默认 15，范围 0 到 100，常用 15 到 20）。',
+    },
+    curatePolicy: {
+      type: 'string',
+      enum: ['off', 'pin_only', 'auto', 'draft'],
+      description: '角色记忆自理权限：off 关闭，pin_only 仅允许钉住，auto 允许全套自理并在网页保留一键撤销，draft 仅存提案待主人确认。',
+    },
+    curateMode: {
+      type: 'string',
+      enum: ['auto', 'wake', 'background'],
+      description: '定时反思整理执行模式：auto 自动探测（能用方案 B 主会话静默唤醒就用 B，否则自动切方案 A 后台静默），wake 强制 B，background 强制 A。',
+    },
+    curateScheduleEnabled: {
+      type: 'boolean',
+      description: '是否开启定时自我反思整理兜底（默认 false）。',
+    },
+    curateWindowStart: {
+      type: 'string',
+      description: '定时反思整理开始时间（HH:MM，默认 03:00）。',
+    },
+    curateWindowEnd: {
+      type: 'string',
+      description: '定时反思整理结束时间（HH:MM，默认 05:00）。',
+    },
+    curateIdleMinutes: {
+      type: 'integer',
+      description: '触发定时反思整理前需连续空闲的分钟数（默认 30，范围 5 到 720）。',
+    },
+    curateCooldownHours: {
+      type: 'integer',
+      description: '两次定时反思整理的最小冷却小时数（默认 24，范围 1 到 168）。',
+    },
+    curateMaxPins: {
+      type: 'integer',
+      description: '最多同时钉住的原话片段数（默认 6，范围 0 到 20）。',
+    },
+    curateMaxPinPercent: {
+      type: 'integer',
+      description: '钉住原话允许占用的最大字符比例百分比（默认 20，范围 0 到 50）。',
+    },
+    curateMaxRewritesPerPass: {
+      type: 'integer',
+      description: '单轮最多重写旧摘要墓碑的条数上限（默认 3，范围 1 到 10）。',
     },
     keepRecentTurns: {
       type: 'integer',
@@ -295,6 +369,34 @@ export const WORKFISH_COMPACT_CONFIG_SCHEMA = Object.freeze({
       type: 'integer',
       description: '仅 recall 使用：本次回查返回的最大字数（默认 6000，上限 12000）。',
     },
+    pinId: {
+      type: 'string',
+      description: '仅 unpin 使用：要释放的钉住书签 ID（pin_...）。',
+    },
+    label: {
+      type: 'string',
+      description: '仅 pin 使用：给钉住原话起的简短标签（最多 60 字）。',
+    },
+    reason: {
+      type: 'string',
+      description: '用于 pin / unpin / rewrite_summary / mark_foldable / sync_identity_head 的简短理由说明。',
+    },
+    ttlTurns: {
+      type: 'integer',
+      description: '仅 pin 使用：书签有效轮数（默认 40 轮，0 表示不过期）。',
+    },
+    targetSeq: {
+      type: 'integer',
+      description: '仅 rewrite_summary 使用：要重写的已有旧摘要墓碑的 seq 序号（严禁填真人原话 seq）。',
+    },
+    newText: {
+      type: 'string',
+      description: '仅 rewrite_summary 使用：重写后的自然平实客观备忘正文。',
+    },
+    summaryHint: {
+      type: 'string',
+      description: '仅 mark_foldable 使用：指导下次压缩该翻篇片段时应重点保留/略去什么的提示（最多 200 字）。',
+    },
   },
 })
 
@@ -358,6 +460,21 @@ export const WORKFISH_COMPACT_OUTPUT_SCHEMA = Object.freeze({
         text: { type: 'string' },
       },
     },
+    curation: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string' },
+        pinId: { type: 'string' },
+        rewriteId: { type: 'string' },
+        hintId: { type: 'string' },
+        removedCount: { type: 'integer' },
+        pinCount: { type: 'integer' },
+        summaryCount: { type: 'integer' },
+        hasIdentityDrift: { type: 'boolean' },
+        text: { type: 'string' },
+      },
+    },
     preview: {
       type: 'object',
       additionalProperties: false,
@@ -383,6 +500,8 @@ export const WORKFISH_COMPACT_OUTPUT_SCHEMA = Object.freeze({
         excludeSessionIds: { type: 'array', items: { type: 'string' } },
         workdirs: { type: 'array', items: { type: 'string' } },
         thresholdChars: { type: 'integer' },
+        thresholdContextPercent: { type: 'integer' },
+        contextPercentGraceTurns: { type: 'integer' },
         keepRecentTurns: { type: 'integer' },
         maxSummaryChars: { type: 'integer' },
         replyMaxChars: { type: 'integer' },
@@ -413,6 +532,16 @@ export const WORKFISH_COMPACT_OUTPUT_SCHEMA = Object.freeze({
         memuProtectNodes: { type: 'boolean' },
         memuEmergencyPercent: { type: 'integer' },
         memuUnknownMaxYieldMin: { type: 'integer' },
+        curatePolicy: { type: 'string' },
+        curateMode: { type: 'string' },
+        curateScheduleEnabled: { type: 'boolean' },
+        curateWindowStart: { type: 'string' },
+        curateWindowEnd: { type: 'string' },
+        curateIdleMinutes: { type: 'integer' },
+        curateCooldownHours: { type: 'integer' },
+        curateMaxPins: { type: 'integer' },
+        curateMaxPinPercent: { type: 'integer' },
+        curateMaxRewritesPerPass: { type: 'integer' },
         ignoreSourceKinds: { type: 'array', items: { type: 'string' } },
         debug: { type: 'boolean' },
       },
@@ -493,7 +622,7 @@ export function createConfigToolDefinition({
     name: 'workfish_compact_config',
     host: 'independent',
     description:
-      '管理工具鱼（干活+陪伴双轨）短期记忆压缩插件（dsh-workfish-compact）并支持回查原话：当上下文里的 [短期记忆摘要 seq A-B] 或 [阶段记忆总览 seq A-B] 太简略时，可调用 action="recall"（传 startSeq/endSeq 或 query）只读翻回本会话原始对话；也支持只读健康自检（self_check）、切换 hybrid/work/companion 档位、状态查询、绑定/排除当前会话与目录及排队立即压缩。',
+      '管理工具鱼（干活+陪伴双轨）短期记忆压缩插件（dsh-workfish-compact）并支持回查原话与自主记忆自理：当需要翻回被折叠的历史原话时调 recall；当对方纠正你的语气/称呼/设定、你发现旧摘要明显端着或失真、或想钉住刚达成的重要共识原话时，可调 curate_list / pin / unpin / rewrite_summary / mark_foldable / sync_identity_head 整理记忆（普通日常闲聊不要频繁调用）；也支持只读体检、切换 hybrid/work/companion 档位、状态查询与排队立即压缩。',
     parameters: WORKFISH_COMPACT_CONFIG_SCHEMA,
     output: {
       schema: WORKFISH_COMPACT_OUTPUT_SCHEMA,
@@ -507,6 +636,9 @@ export function createConfigToolDefinition({
           typeof out?.archive?.text === 'string'
         ) {
           return [{ type: 'text', text: out.archive.text }]
+        }
+        if (out?.action === 'curate_list' && out?.ok && typeof out?.curation?.text === 'string') {
+          return [{ type: 'text', text: out.curation.text }]
         }
         return [{ type: 'text', text: JSON.stringify(out ?? {}, null, 2) }]
       },
@@ -728,6 +860,30 @@ export function createConfigToolDefinition({
         if (args.autoDetectPlugins !== undefined) patch.autoDetectPlugins = args.autoDetectPlugins
         if (args.autoCompact !== undefined) patch.autoCompact = args.autoCompact
         if (args.thresholdChars !== undefined) patch.thresholdChars = args.thresholdChars
+        if (args.thresholdContextPercent !== undefined) {
+          patch.thresholdContextPercent = args.thresholdContextPercent
+        }
+        if (args.contextPercentGraceTurns !== undefined) {
+          patch.contextPercentGraceTurns = args.contextPercentGraceTurns
+        }
+        if (args.curatePolicy !== undefined) patch.curatePolicy = args.curatePolicy
+        if (args.curateMode !== undefined) patch.curateMode = args.curateMode
+        if (args.curateScheduleEnabled !== undefined) {
+          patch.curateScheduleEnabled = args.curateScheduleEnabled
+        }
+        if (args.curateWindowStart !== undefined) patch.curateWindowStart = args.curateWindowStart
+        if (args.curateWindowEnd !== undefined) patch.curateWindowEnd = args.curateWindowEnd
+        if (args.curateIdleMinutes !== undefined) patch.curateIdleMinutes = args.curateIdleMinutes
+        if (args.curateCooldownHours !== undefined) {
+          patch.curateCooldownHours = args.curateCooldownHours
+        }
+        if (args.curateMaxPins !== undefined) patch.curateMaxPins = args.curateMaxPins
+        if (args.curateMaxPinPercent !== undefined) {
+          patch.curateMaxPinPercent = args.curateMaxPinPercent
+        }
+        if (args.curateMaxRewritesPerPass !== undefined) {
+          patch.curateMaxRewritesPerPass = args.curateMaxRewritesPerPass
+        }
         if (args.keepRecentTurns !== undefined) patch.keepRecentTurns = args.keepRecentTurns
         if (args.maxSummaryChars !== undefined) patch.maxSummaryChars = args.maxSummaryChars
         if (args.replyMaxChars !== undefined) patch.replyMaxChars = args.replyMaxChars
@@ -932,6 +1088,147 @@ export function createConfigToolDefinition({
         }
       }
 
+      if (
+        action === 'curate_list' ||
+        action === 'pin' ||
+        action === 'unpin' ||
+        action === 'rewrite_summary' ||
+        action === 'mark_foldable' ||
+        action === 'sync_identity_head'
+      ) {
+        const normCallerSid = normalizeSid(callerSid)
+        if (!normCallerSid) {
+          return {
+            ok: false,
+            action,
+            error: '无法识别当前对话会话 ID，拒绝执行记忆自理操作。',
+          }
+        }
+        if (args.sessionId && normalizeSid(args.sessionId) !== normCallerSid) {
+          return {
+            ok: false,
+            action,
+            error: '安全限制：记忆自理工具仅允许操作当前对话会话，禁止跨会话修改。',
+          }
+        }
+        const config = loadConfig(effConfigPath)
+        const curationDir = resolveCurationDir(ctx, { configPath: effConfigPath, dshHome: effDshHome })
+        const events =
+          (await resolveSessionEvents(ctx, callerSession, callerSid, getEvents, effDshHome)) || []
+
+        if (action === 'curate_list') {
+          const state = loadCurationState(curationDir, callerSid)
+          const catalog = buildCurationCatalog(events, state, config)
+          return {
+            ok: true,
+            action: 'curate_list',
+            currentSessionId: normCallerSid,
+            curation: {
+              action: 'curate_list',
+              pinCount: catalog.pins.length,
+              summaryCount: catalog.summaries.length,
+              hasIdentityDrift: Boolean(catalog.identityHeadDrift.hasDrift),
+              text: catalog.text,
+            },
+          }
+        }
+
+        if (action === 'pin') {
+          const res = pinRange(curationDir, callerSid, events, config, {
+            startSeq: args.startSeq,
+            endSeq: args.endSeq,
+            label: args.label,
+            reason: args.reason,
+            ttlTurns: args.ttlTurns,
+            origin: 'fish',
+            mode: 'instant',
+          })
+          if (!res.ok) return { ok: false, action: 'pin', error: res.error }
+          return {
+            ok: true,
+            action: 'pin',
+            currentSessionId: normCallerSid,
+            message: res.message,
+            curation: { action: 'pin', pinId: res.pin.id },
+          }
+        }
+
+        if (action === 'unpin') {
+          const res = unpinRange(curationDir, callerSid, {
+            pinId: args.pinId,
+            startSeq: args.startSeq,
+            endSeq: args.endSeq,
+            reason: args.reason,
+            origin: 'fish',
+            mode: 'instant',
+          })
+          if (!res.ok) return { ok: false, action: 'unpin', error: res.error }
+          return {
+            ok: true,
+            action: 'unpin',
+            currentSessionId: normCallerSid,
+            message: res.message,
+            curation: { action: 'unpin', removedCount: res.removedCount },
+          }
+        }
+
+        if (action === 'rewrite_summary') {
+          const res = queueRewriteSummary(curationDir, callerSid, events, config, {
+            targetSeq: args.targetSeq,
+            newText: args.newText,
+            reason: args.reason,
+            origin: 'fish',
+            mode: 'instant',
+          })
+          if (!res.ok) return { ok: false, action: 'rewrite_summary', error: res.error }
+          return {
+            ok: true,
+            action: 'rewrite_summary',
+            currentSessionId: normCallerSid,
+            message: res.message,
+            curation: { action: 'rewrite_summary', rewriteId: res.rewrite.id },
+          }
+        }
+
+        if (action === 'mark_foldable') {
+          const res = addFoldHint(curationDir, callerSid, events, config, {
+            startSeq: args.startSeq,
+            endSeq: args.endSeq,
+            summaryHint: args.summaryHint,
+            reason: args.reason,
+            origin: 'fish',
+            mode: 'instant',
+          })
+          if (!res.ok) return { ok: false, action: 'mark_foldable', error: res.error }
+          return {
+            ok: true,
+            action: 'mark_foldable',
+            currentSessionId: normCallerSid,
+            message: res.message,
+            curation: { action: 'mark_foldable', hintId: res.foldHint.id },
+          }
+        }
+
+        if (action === 'sync_identity_head') {
+          const res = requestSyncIdentityHead(curationDir, callerSid, events, config, {
+            reason: args.reason,
+            origin: 'fish',
+            mode: 'instant',
+          })
+          if (!res.ok) return { ok: false, action: 'sync_identity_head', error: res.error }
+          return {
+            ok: true,
+            action: 'sync_identity_head',
+            currentSessionId: normCallerSid,
+            message: res.message,
+            curation: {
+              action: 'sync_identity_head',
+              hasIdentityDrift: Boolean(res.identityHeadDrift?.hasDrift),
+            },
+          }
+        }
+      }
+
       if (action === 'compact_now') {
         const normCallerSid = normalizeSid(callerSid)
         if (!normCallerSid) {
@@ -1027,7 +1324,8 @@ export function createConfigToolDefinition({
 
 export function apply(ctx, options = {}) {
   const pendingManualCompactions = new Map()
-  const llmRef = { current: null }
+  const activeWakeTurns = new Map()
+  const llmRef = { current: options.llm ?? null }
   const inFlightSessions = getInFlightSet(options)
 
   if (typeof ctx?.inject === 'function') {
@@ -1107,7 +1405,7 @@ export function apply(ctx, options = {}) {
 
     ctx.inject(['webServer', 'connection'], (injectedCtx) => {
       try {
-        registerWebApi(injectedCtx, { ...options, llmRef, inFlightSessions })
+        registerWebApi(injectedCtx, { ...options, llmRef, inFlightSessions, activeWakeTurns })
       } catch {
         // 网页路由注册失败不影响主功能
       }
@@ -1115,14 +1413,61 @@ export function apply(ctx, options = {}) {
   }
 
   if (typeof ctx?.on === 'function') {
+    const offPreStep = ctx.on('agent/pre-step', async (payload, next) => {
+      const decision = typeof next === 'function' ? await next() : payload
+      if (
+        !decision ||
+        typeof decision !== 'object' ||
+        decision.kind === 'reject' ||
+        payload?.signal?.aborted
+      ) {
+        return decision
+      }
+      try {
+        const agent = payload?.agent
+        const sid =
+          agent?.session?.header?.id ??
+          agent?.session?.id ??
+          payload?.session?.header?.id ??
+          payload?.session?.id ??
+          payload?.sessionId ??
+          agent?.id ??
+          ''
+        if (!sid) return decision
+        const dshHome = resolveDshHome(ctx, options.dshHome)
+        const curationDir = resolveCurationDir(ctx, { ...options, dshHome })
+        if (consumeArmedIdentityHeadSync(curationDir, sid)) {
+          return { ...decision, startsRequestSeries: true }
+        }
+      } catch {
+        // 绝不阻塞正常对话步进
+      }
+      return decision
+    })
+    if (typeof offPreStep === 'function') {
+      if (typeof ctx?.effect === 'function') {
+        ctx.effect(() => offPreStep)
+      } else {
+        ctx.on('dispose', () => offPreStep())
+      }
+    }
+
+    const liveSessions = new Map()
     const offEvent = ctx.on('session/event', (session, event) => {
+      const seenSid = resolveSessionId(session, event)
+      if (seenSid && session) {
+        liveSessions.set(normalizeSid(seenSid), session)
+      }
       if (event?.type !== 'turn/end') return
 
       const sessionId = resolveSessionId(session, event)
       const normSid = normalizeSid(sessionId)
       const endReason = event?.data?.reason?.kind
       if (endReason === 'error' || endReason === 'aborted') {
-        if (normSid) pendingManualCompactions.delete(normSid)
+        if (normSid) {
+          pendingManualCompactions.delete(normSid)
+          activeWakeTurns.delete(normSid)
+        }
         return
       }
       if (!normSid || inFlightSessions.has(normSid)) return
@@ -1136,7 +1481,20 @@ export function apply(ctx, options = {}) {
           ? rawManual
           : null
 
-      if (!manual) {
+      const wakeMeta = activeWakeTurns.get(normSid) ?? null
+      if (wakeMeta) {
+        activeWakeTurns.delete(normSid)
+      }
+
+      const effDshHome = resolveDshHome(ctx, options.dshHome)
+      const effCurationDir = resolveCurationDir(ctx, { ...options, dshHome: effDshHome })
+      const curState = loadCurationState(effCurationDir, sessionId)
+      const hasPendingCurations =
+        Boolean(wakeMeta) ||
+        curState.pendingRewrites.some((r) => r.status === 'pending') ||
+        curState.pendingSyncIdentityHead?.status === 'pending'
+
+      if (!manual && !hasPendingCurations) {
         const effConfigPath = resolveConfigPath(ctx, options)
         const cfg = loadConfig(effConfigPath)
         if (!cfg.enabled || (cfg.autoCompact === false && !cfg.coldArchiveEnabled)) return
@@ -1148,8 +1506,17 @@ export function apply(ctx, options = {}) {
         .then(async () => {
           const effConfigPath = resolveConfigPath(ctx, options)
           const cfg = loadConfig(effConfigPath)
+          if (hasPendingCurations) {
+            await commitPendingCurationsOnTurnEnd(ctx, session, {
+              ...options,
+              inFlightSessions,
+              lockHeldByCaller: true,
+              wakeMeta,
+              llm: options.llm ?? llmRef.current,
+            })
+          }
           let compactExecuted = false
-          if (manual || cfg.autoCompact !== false) {
+          if (manual || (cfg.enabled && cfg.autoCompact !== false)) {
             const compactRes = await runCompactionForSession(ctx, session, {
               ...options,
               inFlightSessions,
@@ -1161,7 +1528,7 @@ export function apply(ctx, options = {}) {
             })
             compactExecuted = Boolean(compactRes?.executed)
           }
-          if (!manual && cfg.coldArchiveEnabled === true) {
+          if (!manual && cfg.enabled && cfg.coldArchiveEnabled === true) {
             await runColdArchiveForSession(ctx, session, {
               ...options,
               inFlightSessions,
@@ -1184,6 +1551,82 @@ export function apply(ctx, options = {}) {
         ctx.effect(() => offEvent)
       } else if (typeof ctx?.on === 'function') {
         ctx.on('dispose', () => offEvent())
+      }
+    }
+
+    const schedIntervalMs =
+      Number.isFinite(options.curationScheduleIntervalMs) && options.curationScheduleIntervalMs >= 1000
+        ? options.curationScheduleIntervalMs
+        : 5 * 60 * 1000
+    if (options.disableCurationScheduler !== true) {
+      const timer = setInterval(() => {
+        Promise.resolve()
+          .then(async () => {
+            const effDshHome = resolveDshHome(ctx, options.dshHome)
+            const effConfigPath = resolveConfigPath(ctx, { ...options, dshHome: effDshHome })
+            const cfg = loadConfig(effConfigPath)
+            if (!cfg.enabled || !cfg.curateScheduleEnabled || cfg.curatePolicy === 'off') return
+            const candidateSessions = new Map(liveSessions)
+            const agentsSvc = ctx?.agents ?? (typeof ctx?.get === 'function' ? ctx.get('agents') : null)
+            const liveAgents =
+              agentsSvc && typeof agentsSvc.list === 'function'
+                ? agentsSvc.list()
+                : agentsSvc && typeof agentsSvc.values === 'function'
+                  ? [...agentsSvc.values()]
+                  : []
+            for (const ag of liveAgents) {
+              const sess = ag?.session ?? ag
+              const sid = resolveSessionId(sess)
+              const norm = normalizeSid(sid)
+              if (norm && sess && !candidateSessions.has(norm)) {
+                candidateSessions.set(norm, sess)
+              }
+            }
+            const curationDir = resolveCurationDir(ctx, { ...options, dshHome: effDshHome })
+            const link = options.memuLink ?? getDefaultMemuLink()
+            for (const [normSid, sess] of candidateSessions.entries()) {
+              const sid = resolveSessionId(sess) || normSid
+              if (!normSid || inFlightSessions.has(normSid) || activeWakeTurns.has(normSid)) continue
+              const match = matchTargetSession(
+                { sessionId: sid, cwd: resolveSessionCwd(sess) },
+                cfg,
+                { ctx, dshHome: effDshHome }
+              )
+              if (!match.matched) continue
+              const events = await resolveSessionEvents(
+                ctx,
+                sess,
+                sid,
+                options.getEvents,
+                effDshHome,
+                options
+              )
+              if (!Array.isArray(events) || events.length === 0) continue
+              const state = loadCurationState(curationDir, sid)
+              const memuSync = getMemuSyncState(link, sid, { config: cfg, dshHome: effDshHome })
+              const check = shouldRunScheduledCuration({
+                events,
+                state,
+                config: cfg,
+                memuSync,
+              })
+              if (!check.shouldRun) continue
+              await runCurationCycleForSession(ctx, sess, {
+                ...options,
+                inFlightSessions,
+                activeWakeTurns,
+                llm: options.llm ?? llmRef.current,
+              })
+            }
+          })
+          .catch(() => {})
+      }, schedIntervalMs)
+      if (typeof timer.unref === 'function') timer.unref()
+      const stopTimer = () => clearInterval(timer)
+      if (typeof ctx?.effect === 'function') {
+        ctx.effect(() => stopTimer)
+      } else {
+        ctx.on('dispose', stopTimer)
       }
     }
   }
