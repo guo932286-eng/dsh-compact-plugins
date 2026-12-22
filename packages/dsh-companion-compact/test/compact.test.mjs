@@ -3880,6 +3880,8 @@ function resolveDshRuntimePaths() {
 
   return {
     sessionLib: resolvePkg('DSH_SESSION_MODULE', '@deepseek-ai/dsh-session'),
+    sessionStoreLib: resolvePkg('DSH_SESSION_STORE_MODULE', '@deepseek-ai/dsh-session-store'),
+    sessionDataLib: resolvePkg('DSH_SESSION_DATA_MODULE', '@deepseek-ai/dsh-session-data'),
     v4Lib: resolvePkg('DSH_V4_MODULE', '@deepseek-ai/dsh-session-format-v3-to-v4'),
   }
 }
@@ -3888,11 +3890,31 @@ let _cachedDshRuntimePromise = null
 async function loadDshRuntimeModules() {
   if (!_cachedDshRuntimePromise) {
     _cachedDshRuntimePromise = (async () => {
-      const { sessionLib, v4Lib } = resolveDshRuntimePaths()
+      const { sessionLib, sessionStoreLib, sessionDataLib, v4Lib } = resolveDshRuntimePaths()
       if (!sessionLib) return null
-      const dshSession = await import(pathToFileURL(sessionLib).href)
+      const baseSession = await import(pathToFileURL(sessionLib).href)
+      let dshSession = baseSession
+      if (!baseSession.Session && sessionStoreLib) {
+        const storeMod = await import(pathToFileURL(sessionStoreLib).href)
+        const dataMod = sessionDataLib ? await import(pathToFileURL(sessionDataLib).href) : null
+        const SessionCompat = storeMod.Session && typeof storeMod.Session.create === 'function'
+          ? storeMod.Session
+          : {
+              ...storeMod.Session,
+              create(id, seed, header) {
+                const hdr = { version: 4, id, createdAt: Date.now(), isSeeded: false, ...(header || {}) }
+                const data = new dataMod.ArraySessionData({
+                  header: hdr,
+                  inheritedEventCount: 0,
+                  events: Array.isArray(seed) ? [...seed] : [],
+                })
+                return storeMod.Session.fromData(data, { mode: 'create' })
+              },
+            }
+        dshSession = { ...baseSession, ...storeMod, Session: SessionCompat }
+      }
       const v4 = v4Lib ? await import(pathToFileURL(v4Lib).href) : null
-      return { dshSession, v4, sessionLib, v4Lib }
+      return { dshSession, v4, sessionLib, sessionStoreLib, sessionDataLib, v4Lib }
     })()
   }
   return _cachedDshRuntimePromise

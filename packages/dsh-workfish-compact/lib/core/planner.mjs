@@ -511,9 +511,9 @@ export function hasTombstoneNoise(rawText, userName = '') {
   return scrubTombstoneNoiseText(text, userName) !== text
 }
 
-/** dsh-memu-memory 1.5.x 注入标签块，成对出现时整块剥离。 */
+/** dsh-memu-memory 1.5.x / 1.6.x 注入标签块，成对出现时整块剥离。 */
 const MEMU_INJECTED_BLOCK_RE =
-  /<(memory-(?:context|anchor|freshness|texture|due|anniversary|lexicon|cue|media|guide))(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi
+  /<(memory-(?:context|anchor|freshness|texture|due|anniversary|lexicon|cue|media|guide|working|continuity|recall))(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi
 
 /**
  * 剥离宿主拼进消息正文的元数据噪音行（如 Time sampled / Browser time zone / <system-reminder>），

@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+import { isMemuInternalSession, matchTargetSession } from '../lib/core/config.mjs'
 import {
   MEMU_COORDINATION_PROTOCOL,
   applyCursorCap,
@@ -543,4 +544,57 @@ test('externalFold.active 提前让路、reservation-expired 补调通知、serv
   assert.equal(Object.prototype.hasOwnProperty.call(desc, 'checkedThroughSeq'), false)
   assert.equal(Object.prototype.hasOwnProperty.call(desc, 'pendingThroughSeq'), false)
   assert.equal(Object.prototype.hasOwnProperty.call(desc, 'degraded'), false)
+})
+
+test('MemU 1.6.x 适配：剥离 <memory-working>/<memory-continuity>/<memory-recall>，并拦截未绑定内部子会话与 memoryOwnerSessionId', () => {
+  // 1) 1.6.x 新增标签整块剥离，且保留正文；含 <memory-working> 的 Anchor 节点仍可识别保护
+  const noisy = [
+    '<memory-working>\n当前会话工作集（最近 2 条）\n[用户] 上一句\n</memory-working>',
+    '<memory-continuity>现在：19:30 · 上次在这里聊：今天 18:00</memory-continuity>',
+    '<memory-recall>旧召回片段</memory-recall>',
+    '这句是真人原话',
+  ].join('\n')
+  assert.equal(stripMetadataNoise(noisy), '这句是真人原话')
+
+  const combinedAnchor = memuMsg(
+    10,
+    'memu-anchor-164',
+    '<memory-working>\n工作集\n</memory-working>\n\n<memory-continuity>现在：19:30</memory-continuity>\n\n===== memory anchor =====\n- 核心记忆'
+  )
+  assert.equal(isMemuAnchorEvent(combinedAnchor), true)
+
+  // 2) 未绑定 MemU 内部子会话（如 memu-maintenance-* / memu-consolidate-*）在 matchTargetSession 与协同门禁均被硬拦截
+  for (const internalId of [
+    'memu-maintenance-abc123',
+    'session-memu-consolidate-xyz',
+    'memu-worker-01',
+    'memu-fork-99',
+  ]) {
+    assert.equal(isMemuInternalSession(internalId), true)
+    const m = matchTargetSession({ sessionId: internalId, cwd: '/tmp/any' }, { targetMode: 'all' })
+    assert.equal(m.matched, false)
+    assert.equal(m.reason, 'memu_internal_session')
+
+    // 即使官方服务对未绑定会话返回 bound:false, internal:false，协同层仍应判为 internal 并拦下
+    const { service } = fakeService({ state: { bound: false, internal: false, checkedThroughSeq: null } })
+    const link = linkWith(service)
+    const sync = getMemuSyncState(link, internalId)
+    assert.equal(sync.internal, true)
+    const gate = decideMemuGate(link, sync, { mode: 'emergency' })
+    assert.equal(gate.proceed, false)
+    assert.equal(gate.reason, 'memu_internal_session')
+  }
+
+  // 3) 旧版兜底同样识别 1.6.x binding.memoryOwnerSessionId
+  const dir = tmpDir()
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'state.json'),
+      JSON.stringify({ sessions: { 'session-worker-owner-1': { libraryId: 'lib_a', memoryOwnerSessionId: SID } } })
+    )
+    const legacy = readLegacyMemuSync('session-worker-owner-1', { memuDataDir: dir })
+    assert.equal(legacy.internal, true)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

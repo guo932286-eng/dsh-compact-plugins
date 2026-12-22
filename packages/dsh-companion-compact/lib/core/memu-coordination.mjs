@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { isMemuInternalSession } from './config.mjs'
 import { getActiveSurfaceEvents, isMemuAnchorEvent, isMemuGuideEvent } from './planner.mjs'
 
 /**
@@ -173,11 +174,12 @@ function legacyConsolidating(entry, nowMs) {
  * known=false 表示读到了但无法确认状态（不得当作空闲）。
  */
 export function readLegacyMemuSync(sessionId, { dshHome = '', memuDataDir = '', nowMs = Date.now(), env } = {}) {
+  const internalById = isMemuInternalSession(sessionId)
   const base = {
     installed: false,
     known: true,
     bound: false,
-    internal: false,
+    internal: internalById,
     libraryId: null,
     checkedThroughSeq: null,
     pendingThroughSeq: null,
@@ -201,7 +203,7 @@ export function readLegacyMemuSync(sessionId, { dshHome = '', memuDataDir = '', 
   if (binding.libraryId !== undefined && binding.libraryId !== null && typeof binding.libraryId !== 'string') {
     return unknown('state.json binding schema mismatch')
   }
-  const internal = binding.consolidationFork === true
+  const internal = isMemuInternalSession(sessionId, binding)
 
   let entry = null
   if (ledgerRes.status === 'ok') {
@@ -282,6 +284,7 @@ export function getMemuSyncState(link, sessionId, options = {}) {
       externalFold: { active: false, leaseUntil: null, throughSeq: null },
     }
   }
+  const internalById = isMemuInternalSession(sessionId)
   const readLegacy = () =>
     readLegacyMemuSync(sessionId, {
       dshHome: options.dshHome,
@@ -299,13 +302,15 @@ export function getMemuSyncState(link, sessionId, options = {}) {
     }
     const state = normalizeServiceState(raw)
     if (!state) return { ...readLegacy(), source: 'service', known: false, degraded: 'service returned no state' }
-    // 服务已暴露 internal/consolidationFork 时零读盘；否则按需只读一次绑定文件识别内部整理子会话。
-    const internal = typeof state.internal === 'boolean' ? state.internal : readLegacy().internal
+    // 服务已暴露 internal/consolidationFork 时零读盘；对未绑定 memu-maintenance-* 等内部 ID 仍按前缀硬兜底。
+    const internal =
+      internalById ||
+      (typeof state.internal === 'boolean' ? state.internal : readLegacy().internal)
     return { source: 'service', known: true, degraded: null, ...state, internal }
   }
   const legacy = readLegacy()
-  if (!legacy.installed) return { ...legacy, source: 'none' }
-  return { ...legacy, source: 'legacy' }
+  if (!legacy.installed) return { ...legacy, source: 'none', internal: internalById || legacy.internal }
+  return { ...legacy, source: 'legacy', internal: internalById || legacy.internal }
 }
 
 /**
@@ -314,8 +319,9 @@ export function getMemuSyncState(link, sessionId, options = {}) {
  */
 export function decideMemuGate(link, sync, { mode = 'auto', config = {}, sessionKey = '', nowMs = Date.now() } = {}) {
   const pass = { proceed: true, reason: 'ok', cursorCap: null, coordinate: false }
-  if (!sync || sync.source === 'none') return pass
+  if (!sync) return pass
   if (sync.internal) return { ...pass, proceed: false, reason: 'memu_internal_session' }
+  if (sync.source === 'none') return pass
   const unknownSince = link?.unknownSince
   if (!sync.known) {
     if (mode !== 'auto') return { ...pass, coordinate: false, reason: 'memu_state_unknown_bypass' }

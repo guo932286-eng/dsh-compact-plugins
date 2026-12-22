@@ -108,6 +108,25 @@ export function normalizeSid(sid) {
   return String(sid ?? '').trim().replace(/^session-/, '')
 }
 
+const MEMU_INTERNAL_SID_RE = /^memu-(?:worker|fork|consolidate|maintenance)-/i
+
+/**
+ * 判定会话是否为 dsh-memu-memory 内部后台整理/维护专用会话（严禁纳入短期压缩）。
+ */
+export function isMemuInternalSession(sessionId, raw = null) {
+  const sid = normalizeSid(sessionId || raw?.sessionId || raw?.id || raw?.header?.id || '')
+  if (sid && MEMU_INTERNAL_SID_RE.test(sid)) return true
+  if (
+    raw &&
+    (raw.consolidationFork === true ||
+      raw.header?.consolidationFork === true ||
+      Boolean(raw.memoryOwnerSessionId))
+  ) {
+    return true
+  }
+  return false
+}
+
 function normalizeSidList(list) {
   if (!Array.isArray(list)) return []
   const seen = new Set()
@@ -1023,6 +1042,9 @@ export function matchTargetSession(
   const sid = normalizeSid(sessionId)
   if (!sid) {
     return { matched: false, reason: 'missing_session_id', sources: [] }
+  }
+  if (isMemuInternalSession(sid)) {
+    return { matched: false, reason: 'memu_internal_session', sources: [] }
   }
 
   if (config.excludeSessionIds.includes(sid)) {

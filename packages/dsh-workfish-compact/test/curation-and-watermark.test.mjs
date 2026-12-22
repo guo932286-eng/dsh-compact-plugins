@@ -62,10 +62,32 @@ async function loadRealDshV4() {
   ].filter(Boolean)
   for (const base of candidates) {
     const sessPath = path.join(base, '@deepseek-ai', 'dsh-session', 'lib', 'index.js')
+    const storePath = path.join(base, '@deepseek-ai', 'dsh-session-store', 'lib', 'index.js')
+    const dataPath = path.join(base, '@deepseek-ai', 'dsh-session-data', 'lib', 'index.js')
     const v4Path = path.join(base, '@deepseek-ai', 'dsh-session-format-v3-to-v4', 'lib', 'index.js')
     if (fs.existsSync(sessPath) && fs.existsSync(v4Path)) {
       try {
-        const dshSession = await import(pathToFileURL(sessPath).href)
+        const baseSession = await import(pathToFileURL(sessPath).href)
+        let dshSession = baseSession
+        if (!baseSession.Session && fs.existsSync(storePath)) {
+          const storeMod = await import(pathToFileURL(storePath).href)
+          const dataMod = fs.existsSync(dataPath) ? await import(pathToFileURL(dataPath).href) : null
+          const SessionCompat = storeMod.Session && typeof storeMod.Session.create === 'function'
+            ? storeMod.Session
+            : {
+                ...storeMod.Session,
+                create(id, seed, header) {
+                  const hdr = { version: 4, id, createdAt: Date.now(), isSeeded: false, ...(header || {}) }
+                  const data = new dataMod.ArraySessionData({
+                    header: hdr,
+                    inheritedEventCount: 0,
+                    events: Array.isArray(seed) ? [...seed] : [],
+                  })
+                  return storeMod.Session.fromData(data, { mode: 'create' })
+                },
+              }
+          dshSession = { ...baseSession, ...storeMod, Session: SessionCompat }
+        }
         const v4 = await import(pathToFileURL(v4Path).href)
         return { dshSession, v4 }
       } catch {

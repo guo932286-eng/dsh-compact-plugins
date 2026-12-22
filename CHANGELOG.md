@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-22（v1.2.1）
+
+- **双插件统一升级至 `dsh-companion-compact@0.4.1` / `dsh-workfish-compact@0.4.1`（全面适配 `dsh-memu-memory@1.6.x` 与 DSH `0.3.0-rc.2`）**：
+  - **`dsh-memu-memory@1.6.x` 新标签脱噪**：更新 `MEMU_INJECTED_BLOCK_RE`，在原有 1.5.x 标签基础上补充成对剥离 `<memory-working>`、`<memory-continuity>`、`<memory-recall>`，防止 1.6.x 工作集与连续性时间头混入短期摘要、旧摘要清洗或回查转写。
+  - **未绑定 MemU 内部子会话与 `memoryOwnerSessionId` 硬拦截**：新增 `isMemuInternalSession()`，在 `matchTargetSession()` 入口、`memu-coordination.mjs` 官方通道及旧版只读兜底中统一按 `^memu-(?:worker|fork|consolidate|maintenance)-` 前缀、`consolidationFork` 与 MemU 1.6.4 新增的 `memoryOwnerSessionId` 直接拒配；即使开启 `targetMode: "all"` 或 `workdirs`，也绝不误碰尚未落 binding 的 MemU 维护/整理子会话。
+  - **DSH `0.3.0-rc.2` 前端热卸载清理与测试运行时兼容**：
+    - `lib/client.js` 在 `ctx.effect`（及 `ctx.on('dispose')` 兜底）销毁时同步释放 `ctx.slots.inject` 句柄并移除注入的 `<style>` 标签，避免热重载后样式或设置页插槽残留；
+    - 真实 DSH V4 契约测试兼容 `0.3.0-rc.2` 拆包后的 `@deepseek-ai/dsh-session-store` / `@deepseek-ai/dsh-session-data`（`ArraySessionData` + `Session.fromData`）。
+  - **测试与实机验证**：双包均新增 MemU 1.6.x 专项回归用例（`dsh-companion-compact` 46/46、`dsh-workfish-compact` 37/37 全绿），并完成真实 DSH `0.3.0-rc.2` 宿主 × `dsh-memu-memory@1.6.4` 双加载顺序端到端联调（248/248 项通过）以及 120 轮滚雪球 / 200 轮并发抢锁 / 30 轮故障恢复与 `.v4.jsonl.zstd` 重开压力测试。
+
 ## 2026-12-18（v1.2.0）
 
 - **双插件统一升级至 `dsh-companion-compact@0.4.0` / `dsh-workfish-compact@0.4.0`（18% 上下文占比水位 + 15 轮宽限精准压回 + 角色自主记忆自理与定时反思自动 B→A 双轨）**：
