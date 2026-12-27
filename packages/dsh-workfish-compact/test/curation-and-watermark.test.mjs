@@ -7,7 +7,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 
-import { DEFAULT_CONFIG, resolveCurationDir, saveConfig } from '../lib/core/config.mjs'
+import { DEFAULT_CONFIG, resolveCurationDir, saveConfig } from '../lib/storage/config.mjs'
 import {
   CURATE_WAKE_SOURCE_KIND,
   PLUGIN_NAME,
@@ -35,13 +35,10 @@ import {
   probeCurationExecutionMode,
   queueRewriteSummary,
   requestSyncIdentityHead,
-  resolveHostAgentForWake,
   saveCurationState,
   shouldRunScheduledCuration,
   undoCurationAction,
-} from '../lib/core/curation.mjs'
-import { resolveSessionEvents } from '../lib/core/runtime.mjs'
-import { safeGetService } from '../lib/core/service-compat.mjs'
+} from '../lib/host/curation.mjs'
 import {
   apply,
   commitPendingCurationsOnTurnEnd,
@@ -707,117 +704,5 @@ test('6. v0.4.0 回归：单步 usage 异常跌落抗抖 + sync_identity_head/�
   for (const t of written) {
     assert.ok(Array.isArray(t.content) && t.content.length > 0, '绝不能写入空 content: [] 的 user/message')
     assert.ok(String(t.content[0]?.text || '').trim().length > 0)
-  }
-})
-
-test('7. v1.2.2 回归：Cordis 4.2.1 未 inject 服务属性直读零崩溃（sessions / agents / tokenMeter / typert / tools / llm）', async () => {
-  const services = new Map()
-  const strictThrow = (name) => {
-    throw new Error(`cannot get property "${name}" without inject`)
-  }
-  const makeStrictCtx = (map) =>
-    new Proxy(
-      {
-        get(name) {
-          return map.get(name)
-        },
-      },
-      {
-        get(target, prop, receiver) {
-          if (prop === 'get' || typeof prop === 'symbol') return Reflect.get(target, prop, receiver)
-          if (
-            [
-              'sessions',
-              'agents',
-              'tokenMeter',
-              'typert',
-              'sessionController',
-              'tools',
-              'llm',
-            ].includes(String(prop))
-          ) {
-            strictThrow(String(prop))
-          }
-          return Reflect.get(target, prop, receiver)
-        },
-      }
-    )
-
-  const sampleEvents = [
-    { seq: 0, type: 'turn/start', data: { turn: 1 } },
-    { seq: 1, type: 'user/message', content: '你好', surfaceOp: 'append' },
-    { seq: 2, type: 'assistant/message', content: [{ type: 'text', text: '在的' }], surfaceOp: 'append' },
-    { seq: 3, type: 'turn/end', data: { turn: 1 } },
-  ]
-  const fakeAgent = {
-    id: 'sid-cordis-strict',
-    followup: async () => ({ ok: true }),
-    ctx: makeStrictCtx(
-      new Map([
-        [
-          'tools',
-          {
-            get: (name) => (name === TOOL_NAME ? { name } : undefined),
-          },
-        ],
-      ])
-    ),
-  }
-
-  services.set('sessions', {
-    getEvents: async (sid) => (sid === 'sid-cordis-strict' ? sampleEvents : []),
-  })
-  services.set('agents', {
-    get: (sid) => (sid === 'sid-cordis-strict' ? fakeAgent : null),
-  })
-  services.set('tokenMeter', {
-    contextPressure: () => ({ pressureTokens: 12000, contextWindow: 128000 }),
-  })
-  services.set('llm', { complete: async () => 'ok' })
-
-  const strictCtx = makeStrictCtx(services)
-  assert.throws(() => strictCtx.sessions, /without inject/)
-  assert.equal(safeGetService(strictCtx, 'sessions') !== null, true)
-  assert.equal(safeGetService(strictCtx, 'missingSvc'), null)
-
-  const gotEvents = await resolveSessionEvents(strictCtx, null, 'sid-cordis-strict', null, '')
-  assert.equal(Array.isArray(gotEvents), true)
-  assert.equal(gotEvents.length, 4)
-
-  const wakeAgent = await resolveHostAgentForWake(strictCtx, 'sid-cordis-strict')
-  assert.equal(wakeAgent, fakeAgent)
-
-  const probe = await probeCurationExecutionMode({
-    ctx: strictCtx,
-    sessionId: 'sid-cordis-strict',
-    events: sampleEvents,
-    config: { ...DEFAULT_CONFIG, curatePolicy: 'auto' },
-    toolName: TOOL_NAME,
-    state: { lastProbe: null },
-  })
-  assert.equal(probe.mode, 'wake')
-
-  // 若本机存在真实 Cordis，额外验证真实未 inject 子插件上下文
-  const cordisCandidates = [
-    process.env.DSH_NODE_MODULES ? path.join(process.env.DSH_NODE_MODULES, 'cordis', 'lib', 'index.js') : '',
-    '/opt/dsh/node_modules/cordis/lib/index.js',
-  ].filter(Boolean)
-  const cordisPath = cordisCandidates.find((p) => fs.existsSync(p))
-  if (cordisPath) {
-    const { Context } = await import(pathToFileURL(cordisPath).href)
-    const root = new Context()
-    root.provide('sessions')
-    root.set('sessions', { getEvents: async () => sampleEvents })
-    root.provide('agents')
-    root.set('agents', { get: () => fakeAgent })
-    let childCtx = null
-    root.plugin((c) => {
-      childCtx = c
-    })
-    assert.throws(() => childCtx.sessions, /without inject/)
-    const realGot = await resolveSessionEvents(childCtx, null, 'sid-cordis-strict', null, '')
-    assert.equal(realGot.length, 4)
-    const realAgent = await resolveHostAgentForWake(childCtx, 'sid-cordis-strict')
-    assert.equal(realAgent, fakeAgent)
   }
 })

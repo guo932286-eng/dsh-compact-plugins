@@ -1,9 +1,23 @@
 ;(function boot() {
+  const UI_PRESET = /*__COMPACT_UI_PRESET__*/ {
+    "ns": "dsh-workfish-compact",
+    "apiPrefix": "/workfish-compact/api",
+    "styleId": "dsh-workfish-compact-style",
+    "dismissKey": "dwc_dismissed_update_ver",
+    "sectionName": "WorkfishCompactSection",
+    "sectionLabel": "工具鱼记忆压缩",
+    "order": 13,
+    "title": "工具鱼记忆压缩 · 干活+陪伴双轨工作台",
+    "subtitle": "同时兼顾日常原话与工程干活：提取工具改动/报错精华、折后自动补齐漏掉的改动文件锚点、支持按 seq/关键词只读回查原话与旧摘要二级合拢。",
+    "manualInstallCmd": "dsh plugin --profile web add ./dsh-workfish-compact-<版本>.tgz",
+    "defaultThresholdChars": 70000,
+    "supportProfiles": true
+  }
   const loader = typeof window !== 'undefined' ? window.__ModuleLoader__ : null
   if (!loader || typeof loader.load !== 'function') return
 
   loader.load({
-    id: 'dsh-workfish-compact',
+    id: UI_PRESET.ns,
     factory: (require) => {
       const module = { exports: {} }
       const exports = module.exports
@@ -12,9 +26,10 @@
       const React = require('react')
       const { createElement: h, useCallback, useEffect, useMemo, useRef, useState } = React
 
-      const NS = 'dsh-workfish-compact'
-      const API = '/workfish-compact/api'
-      const STYLE_ID = 'dsh-workfish-compact-style'
+      const NS = UI_PRESET.ns
+      const API = UI_PRESET.apiPrefix
+      const STYLE_ID = UI_PRESET.styleId
+      const SUPPORT_PROFILES = Boolean(UI_PRESET.supportProfiles)
 
       const isObj = (v) => v != null && typeof v === 'object' && !Array.isArray(v)
       const rangeKey = (r) => r.startSeq + '-' + r.endSeq
@@ -98,6 +113,8 @@
           '.dcc-update-banner-title{font-size:13.5px;font-weight:600;color:var(--dcc-fg)}',
           '.dcc-update-banner-sub{font-size:12px;color:var(--dcc-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
           '@media (prefers-color-scheme:dark){.dcc-pill.purple{color:#c4b5fd;border-color:rgba(196,181,253,.35)}}',
+          '.dcc-adv{border:1px solid var(--dcc-line);border-radius:10px;padding:8px 12px;background:var(--dcc-soft)}',
+          '.dcc-adv > summary{cursor:pointer;font-size:12.5px;font-weight:600;color:var(--dcc-fg);user-select:none}',
           '@media (max-width:640px){.dcc-item{flex-direction:column;align-items:flex-start}.dcc-grid{grid-template-columns:1fr}.dcc-mode-grid{grid-template-columns:1fr}.dcc-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}',
         ].join('\n')
         document.head.appendChild(el)
@@ -177,6 +194,40 @@
         return ''
       }
 
+      const REACT_MAJOR = parseInt(String(React?.version || "18").split(".")[0], 10) || 18
+      function inertProps(disabled) {
+        if (!disabled) return {}
+        return REACT_MAJOR >= 19 ? { inert: true } : { inert: "" }
+      }
+
+      function CommaListInput({ value, onChange, className, placeholder, disabled }) {
+        const [localText, setLocalText] = useState(String(value ?? ""))
+        const focusedRef = useRef(false)
+        useEffect(() => {
+          if (!focusedRef.current) {
+            setLocalText(String(value ?? ""))
+          }
+        }, [value])
+        return h("input", {
+          className: className || "dcc-input",
+          placeholder,
+          disabled,
+          value: localText,
+          onFocus: () => {
+            focusedRef.current = true
+          },
+          onBlur: () => {
+            focusedRef.current = false
+            onChange?.(localText)
+          },
+          onChange: (e) => {
+            const next = e.target.value
+            setLocalText(next)
+            onChange?.(next)
+          },
+        })
+      }
+
       function WorkfishCompactSection() {
         ensureStyle()
         const [data, setData] = useState(null)
@@ -235,7 +286,7 @@
         const [selfCheckData, setSelfCheckData] = useState(null)
 
         // 插件自更新与手动下载状态
-        const DISMISS_KEY = 'dwc_dismissed_update_ver'
+        const DISMISS_KEY = UI_PRESET.dismissKey
         const [updateData, setUpdateData] = useState(null)
         const [showUpdateCard, setShowUpdateCard] = useState(false)
         const [updateBusy, setUpdateBusy] = useState('')
@@ -275,7 +326,9 @@
             compactProfile: cfg.compactProfile || 'hybrid',
             includeToolDigest: cfg.includeToolDigest !== false,
             appendMissingAnchors: cfg.appendMissingAnchors !== false,
-            thresholdChars: String(cfg.thresholdChars ?? 70000),
+            observationMaskingEnabled: cfg.observationMaskingEnabled === true,
+            phoneSkillsStripEnabled: cfg.phoneSkillsStripEnabled !== false,
+            thresholdChars: String(cfg.thresholdChars ?? UI_PRESET.defaultThresholdChars),
             thresholdContextPercent: String(cfg.thresholdContextPercent ?? 18),
             contextPercentGraceTurns: String(cfg.contextPercentGraceTurns ?? 15),
             curatePolicy: cfg.curatePolicy ?? 'auto',
@@ -1007,7 +1060,7 @@
           githubTagUrl: 'https://github.com/guo932286-eng/dsh-compact-plugins/releases',
           giteeDownloadUrl: '',
           githubDownloadUrl: '',
-          manualInstallCmd: 'dsh plugin --profile web add ./dsh-workfish-compact-<版本>.tgz',
+          manualInstallCmd: UI_PRESET.manualInstallCmd,
         }
         const updCheck = updateData?.lastCheck || null
         const updPhase = updateData?.phase || 'idle'
@@ -1024,7 +1077,7 @@
           h('div', { className: 'dcc-head', key: 'head' }, [
             h('div', { key: 't' }, [
               h('div', { className: 'dcc-row', key: 'ht' }, [
-                h('div', { className: 'dcc-title', key: 'h' }, '工具鱼记忆压缩 · 干活+陪伴双轨工作台'),
+                h('div', { className: 'dcc-title', key: 'h' }, UI_PRESET.title),
                 updateData?.currentVersion
                   ? h(
                       'span',
@@ -1041,7 +1094,7 @@
               h(
                 'p',
                 { className: 'dcc-sub', key: 's' },
-                '同时兼顾日常原话与工程干活：提取工具改动/报错精华、折后自动补齐漏掉的改动文件锚点、支持按 seq/关键词只读回查原话与旧摘要二级合拢。'
+                UI_PRESET.subtitle
               ),
             ]),
             h('div', { className: 'dcc-row', key: 'head-acts' }, [
@@ -1480,28 +1533,30 @@
                 },
                 '自动识别养鱼插件：' + (cfg.autoDetectPlugins !== false ? '开' : '关')
               ),
-              h('div', { className: 'dcc-field', key: 'prof', style: { minWidth: '215px' } }, [
-                h(
-                  'select',
-                  {
-                    className: 'dcc-select',
-                    value: cfg.compactProfile || 'hybrid',
-                    disabled: Boolean(busy),
-                    onChange: (e) =>
-                      runAction(
-                        'profile',
-                        '/config',
-                        { compactProfile: e.target.value },
-                        '已切换压缩风格档位'
-                      ),
-                  },
-                  [
-                    h('option', { value: 'hybrid', key: 'hy' }, '风格：干活+陪伴双轨（推荐）'),
-                    h('option', { value: 'work', key: 'wk' }, '风格：偏工程干活（判决/文件/报错）'),
-                    h('option', { value: 'companion', key: 'cp' }, '风格：偏日常陪伴（纯原话优先）'),
-                  ]
-                ),
-              ]),
+              SUPPORT_PROFILES
+                ? h('div', { className: 'dcc-field', key: 'prof', style: { minWidth: '215px' } }, [
+                    h(
+                      'select',
+                      {
+                        className: 'dcc-select',
+                        value: cfg.compactProfile || 'hybrid',
+                        disabled: Boolean(busy),
+                        onChange: (e) =>
+                          runAction(
+                            'profile',
+                            '/config',
+                            { compactProfile: e.target.value },
+                            '已切换压缩风格档位'
+                          ),
+                      },
+                      [
+                        h('option', { value: 'hybrid', key: 'hy' }, '风格：干活+陪伴双轨（推荐）'),
+                        h('option', { value: 'work', key: 'wk' }, '风格：偏工程干活（判决/文件/报错）'),
+                        h('option', { value: 'companion', key: 'cp' }, '风格：偏日常陪伴（纯原话优先）'),
+                      ]
+                    ),
+                  ])
+                : null,
               h('div', { className: 'dcc-field', key: 'mode', style: { minWidth: '215px' } }, [
                 h(
                   'select',
@@ -3478,11 +3533,11 @@
                   ]),
                   h('div', { className: 'dcc-field', key: 'ig' }, [
                     h('label', null, '额外忽略唤醒（最高过滤优先级，逗号分隔）'),
-                    h('input', {
+                    h(CommaListInput, {
                       className: 'dcc-input',
                       placeholder: '如 my-wake, custom-*, rpc:my-bot-*',
                       value: draft.ignoreSourceKinds,
-                      onChange: (e) => setDraft({ ...draft, ignoreSourceKinds: e.target.value }),
+                      onChange: (nextVal) => setDraft({ ...draft, ignoreSourceKinds: nextVal }),
                     }),
                   ]),
                   h('div', { className: 'dcc-field', key: 'rmin' }, [
@@ -3590,27 +3645,62 @@
                     },
                     '自动冷归档减重：' + (draft.coldArchiveEnabled ? '开（超水位自动外存）' : '关（仅手动）')
                   ),
+                  SUPPORT_PROFILES
+                    ? h(
+                        'button',
+                        {
+                          key: 'td',
+                          type: 'button',
+                          className: 'dcc-btn',
+                          onClick: () =>
+                            setDraft({ ...draft, includeToolDigest: !draft.includeToolDigest }),
+                        },
+                        '工具精华与工程锚点：' + (draft.includeToolDigest ? '开（模型/本地均生效）' : '关')
+                      )
+                    : null,
+                  SUPPORT_PROFILES
+                    ? h(
+                        'button',
+                        {
+                          key: 'aa',
+                          type: 'button',
+                          className: 'dcc-btn',
+                          onClick: () =>
+                            setDraft({
+                              ...draft,
+                              appendMissingAnchors: !draft.appendMissingAnchors,
+                            }),
+                        },
+                        '折后工程锚点补漏：' + (draft.appendMissingAnchors ? '开' : '关')
+                      )
+                    : null,
                   h(
                     'button',
                     {
-                      key: 'td',
+                      key: 'om',
                       type: 'button',
                       className: 'dcc-btn',
                       onClick: () =>
-                        setDraft({ ...draft, includeToolDigest: !draft.includeToolDigest }),
+                        setDraft({
+                          ...draft,
+                          observationMaskingEnabled: !draft.observationMaskingEnabled,
+                        }),
                     },
-                    '工具精华与工程锚点：' + (draft.includeToolDigest ? '开（模型/本地均生效）' : '关')
+                    '0-Token 观察遮蔽：' + (draft.observationMaskingEnabled ? '开' : '关')
                   ),
                   h(
                     'button',
                     {
-                      key: 'aa',
+                      key: 'ps',
                       type: 'button',
                       className: 'dcc-btn',
                       onClick: () =>
-                        setDraft({ ...draft, appendMissingAnchors: !draft.appendMissingAnchors }),
+                        setDraft({
+                          ...draft,
+                          phoneSkillsStripEnabled: !draft.phoneSkillsStripEnabled,
+                        }),
                     },
-                    '折后工程锚点补漏：' + (draft.appendMissingAnchors ? '开' : '关')
+                    '剥离历史 phone-skills：' + (draft.phoneSkillsStripEnabled ? '开' : '关')
                   ),
                   h(
                     'button',
@@ -3756,9 +3846,15 @@
                           'save',
                           '/config',
                           {
-                            compactProfile: draft.compactProfile,
-                            includeToolDigest: draft.includeToolDigest,
-                            appendMissingAnchors: draft.appendMissingAnchors,
+                            ...(SUPPORT_PROFILES
+                              ? {
+                                  compactProfile: draft.compactProfile,
+                                  includeToolDigest: draft.includeToolDigest,
+                                  appendMissingAnchors: draft.appendMissingAnchors,
+                                }
+                              : {}),
+                            observationMaskingEnabled: draft.observationMaskingEnabled,
+                            phoneSkillsStripEnabled: draft.phoneSkillsStripEnabled,
                             thresholdChars: Number(draft.thresholdChars),
                             thresholdContextPercent: Number(draft.thresholdContextPercent),
                             contextPercentGraceTurns: Number(draft.contextPercentGraceTurns),
@@ -3969,18 +4065,18 @@
         }
         const register = () =>
           ctx.slots.register(
-            { name: 'settings.section', id: NS, order: 13, label: () => '工具鱼记忆压缩' },
+            { name: 'settings.section', id: NS, order: UI_PRESET.order, label: () => UI_PRESET.sectionLabel },
             WorkfishCompactSection
           )
         const mount = () => {
-          const inj = ctx.slots.inject('settings.section', register, 'dsh-workfish-compact: settings section')
+          const inj = ctx.slots.inject('settings.section', register, `${NS}: settings section`)
           return () => {
             disposeHandle(inj)
             removeStyle()
           }
         }
         if (typeof ctx.effect === 'function') {
-          ctx.effect(mount, 'dsh-workfish-compact: settings section')
+          ctx.effect(mount, `${NS}: settings section`)
         } else {
           const cleanup = mount()
           try { if (typeof ctx.on === 'function') ctx.on('dispose', cleanup) } catch {}
@@ -3990,10 +4086,13 @@
 
       exports.apply = apply
       exports.inject = inject
-      exports.WorkfishCompactSection = WorkfishCompactSection
+      exports[UI_PRESET.sectionName] = WorkfishCompactSection
       exports.sectionId = NS
-      exports.order = 13
+      exports.order = UI_PRESET.order
+      exports.inertProps = inertProps
+      exports.CommaListInput = CommaListInput
       return module.exports
     },
   })
 })()
+

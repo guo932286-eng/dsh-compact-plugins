@@ -1,0 +1,13 @@
+NOTICE
+
+dsh-companion-compact (part of dsh-compact-plugins)
+Copyright (c) 2026 guo932286-eng
+Licensed under the MIT License (see LICENSE).
+
+Third-Party Interoperability & Non-Affiliation Notice:
+- This package implements clean-room client interoperability with the public
+  `dsh.memu-coordination` v1 protocol exposed at runtime by `dsh-memu-memory`
+  (licensed separately under MITNC-1.0 by its upstream authors).
+- This package is NOT affiliated with, endorsed by, or derived from
+  `dsh-memu-memory`, and ships zero source code, documentation, or test
+  fixtures from `dsh-memu-memory`.

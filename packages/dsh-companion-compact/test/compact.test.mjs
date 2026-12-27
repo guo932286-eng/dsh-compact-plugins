@@ -20,7 +20,7 @@ import {
   resolveDshHome,
   resolveSummaryConfigPriority,
   saveConfig,
-} from '../lib/core/config.mjs'
+} from '../lib/storage/config.mjs'
 import {
   TOMBSTONE_SOURCE_KIND,
   SUMMARY_DISCLAIMER_LINE,
@@ -74,9 +74,9 @@ import {
   resolveSummarizationPurpose,
   selectLightestEffort,
 } from '../lib/core/llm-summarizer.mjs'
-import { createNativePanel } from '../lib/core/native-panel.mjs'
-import { clearSessionReadCache, runColdArchiveForSession } from '../lib/core/runtime.mjs'
-import { listColdArchives } from '../lib/core/cold-archive.mjs'
+import { createNativePanel } from '../lib/host/native-panel.mjs'
+import { clearSessionReadCache, runColdArchiveForSession } from '../lib/application/runtime.mjs'
+import { listColdArchives } from '../lib/storage/cold-archive.mjs'
 import {
   buildManualLinks,
   buildWindowsInstallScript,
@@ -88,12 +88,12 @@ import {
   isAllowedReleaseUrl,
   parseSha256Sums,
   profileDirOf,
-} from '../lib/core/self-update.mjs'
+} from '../lib/host/self-update.mjs'
 import {
   extractTitleFromEvents,
   listSessions,
   resolveLiveSessionTitle,
-} from '../lib/core/sessions.mjs'
+} from '../lib/host/sessions.mjs'
 import { createHandler } from '../lib/web-api.mjs'
 import {
   COMPANION_COMPACT_CONFIG_SCHEMA,
@@ -3276,11 +3276,11 @@ test('19. v0.2.1 尾巴筛查、思考链剥离、工具配对保护与双模式
       forceTargetMatch: true,
     })
     assert.equal(realDrop.executed, true)
-    // Session.create(..., isSeeded:false) 会在 seq=18 插入 session/end-seed；4 与 6 配对，[4, 6, 9] 合并为 1 段；
-    // 段前紧挨着发起本轮的真人用户消息 seq 3 → 并入它，生成 seq=19（user/message 原样副本）
-    assert.deepEqual([...realSession.surface.nodes], [2, 19, 14, 15])
+    // 真实 DSH Session 会先原子写入 compaction/prune 再写 user/message 载体
     const realEventsAfterDrop = realSession.snapshotEvents()
-    const realCarrier = realEventsAfterDrop.find((e) => e.seq === 19)
+    const dropCarrierSeq = realEventsAfterDrop.at(-1).seq
+    assert.deepEqual([...realSession.surface.nodes], [2, dropCarrierSeq, 14, 15])
+    const realCarrier = realEventsAfterDrop.find((e) => e.seq === dropCarrierSeq)
     const realOrigin3 = realEventsAfterDrop.find((e) => e.seq === 3)
     assert.equal(realCarrier.type, 'user/message')
     assert.deepEqual(realCarrier.surfaceOp, { op: 'replace', startSeq: 3, endSeq: 9 })
@@ -3322,9 +3322,10 @@ test('19. v0.2.1 尾巴筛查、思考链剥离、工具配对保护与双模式
       forceTargetMatch: true,
     })
     assert.equal(realCompact.executed, true)
-    assert.deepEqual([...realSession.surface.nodes], [2, 19, 20])
+    const compactTombSeq = realSession.snapshotEvents().at(-1).seq
+    assert.deepEqual([...realSession.surface.nodes], [2, dropCarrierSeq, compactTombSeq])
     const folded = dshSession.foldSurface(realSession.snapshotEvents())
-    assert.deepEqual(folded.nodes, [2, 19, 20])
+    assert.deepEqual(folded.nodes, [2, dropCarrierSeq, compactTombSeq])
 
     if (v4) {
       v4.restoreReleasedV4Artifact(
@@ -4132,43 +4133,48 @@ async function runAbsorbRegressionSuite({ createSession, verifyV4 }) {
       runTailPruneForSession(fakeCtx, session, { configPath, dshHome, seqs, mode: 'drop', dryRun: false, forceTargetMatch: true })
     const nodes = () => [...session.surface.nodes]
     const ev = (seq) => session.snapshotEvents().find((e) => e.seq === seq)
+    const latestSeq = (s = session) => s.snapshotEvents().at(-1).seq
 
-    // A. 唤醒消息不是真人原话：清理 seq 18 时退回空占位（seq 22）
+    // A. 唤醒消息不是真人原话：清理 seq 18 时退回空占位
     let res = await run([18])
     assert.equal(res.executed, true)
-    assert.deepEqual(nodes(), [2, 3, 4, 6, 9, 12, 17, 22])
-    assert.equal(isDropTombstone(ev(22)), true)
+    const seqA = latestSeq()
+    assert.deepEqual(nodes(), [2, 3, 4, 6, 9, 12, 17, seqA])
+    assert.equal(isDropTombstone(ev(seqA)), true)
     assert.equal(res.tombstones[0].absorbed, undefined)
 
-    // B. 清理 seq 9：前 tool/result、后 assistant → 退回空占位（seq 23）
+    // B. 清理 seq 9：前 tool/result、后 assistant → 退回空占位
     res = await run([9])
     assert.equal(res.executed, true)
-    assert.deepEqual(nodes(), [2, 3, 4, 6, 23, 12, 17, 22])
-    assert.equal(isDropTombstone(ev(23)), true)
+    const seqB = latestSeq()
+    assert.deepEqual(nodes(), [2, 3, 4, 6, seqB, 12, 17, seqA])
+    assert.equal(isDropTombstone(ev(seqB)), true)
 
-    // C. 清理 seq 12：紧挨旧空占位 23 合并为单条（seq 24），空壳不累积
+    // C. 清理 seq 12：紧挨旧空占位 seqB 合并为单条，空壳不累积
     res = await run([12])
     assert.equal(res.executed, true)
-    assert.deepEqual(nodes(), [2, 3, 4, 6, 24, 17, 22])
-    const merged = ev(24)
+    const seqC = latestSeq()
+    assert.deepEqual(nodes(), [2, 3, 4, 6, seqC, 17, seqA])
+    const merged = ev(seqC)
     assert.equal(isDropTombstone(merged), true)
-    assert.deepEqual(merged.surfaceOp, { op: 'replace', startSeq: 23, endSeq: 12 })
+    assert.deepEqual(merged.surfaceOp, { op: 'replace', startSeq: seqB, endSeq: 12 })
     assert.equal(merged.data.source.prunedCount, 2)
     let derived = assertHealthy(session)
     assert.equal(derived.filter((m) => Array.isArray(m?.content) && m.content.length === 0).length, 2)
 
-    // D. 清理工具配对 [4, 6]：并入前一条桥接真人原话 seq 3，同时吞掉右侧旧空占位 24
+    // D. 清理工具配对 [4, 6]：并入前一条桥接真人原话 seq 3，同时吞掉右侧旧空占位 seqC
     res = await run([4, 6])
     assert.equal(res.executed, true)
+    const seqD = latestSeq()
     assert.equal(res.tombstones[0].absorbed.direction, 'prev')
     assert.equal(res.tombstones[0].absorbed.neighborSeq, 3)
-    assert.deepEqual(res.tombstones[0].absorbed.mergedDropSeqs, [24])
-    assert.deepEqual(nodes(), [2, 25, 17, 22])
-    const carrier = ev(25)
+    assert.deepEqual(res.tombstones[0].absorbed.mergedDropSeqs, [seqC])
+    assert.deepEqual(nodes(), [2, seqD, 17, seqA])
+    const carrier = ev(seqD)
     const origin = ev(3)
     assert.equal(carrier.type, 'user/message')
-    assert.deepEqual(carrier.surfaceOp, { op: 'replace', startSeq: 3, endSeq: 24 })
-    assert.deepEqual(carrier.sourceEventSeqs, [3, 4, 6, 24])
+    assert.deepEqual(carrier.surfaceOp, { op: 'replace', startSeq: 3, endSeq: seqC })
+    assert.deepEqual(carrier.sourceEventSeqs, [3, 4, 6, seqC])
     const { id: cid, ...carrierRest } = carrier.data
     const { id: oid, ...originRest } = origin.data
     assert.notEqual(cid, oid)
@@ -4182,7 +4188,7 @@ async function runAbsorbRegressionSuite({ createSession, verifyV4 }) {
     assert.equal(derived.filter((m) => Array.isArray(m?.content) && m.content.length === 0).length, 1)
     assert.deepEqual(derived[1].content, origin.data.content)
 
-    // E. 链式二次并入：dryRun 与实际清理 seq 17（唤醒）都会并入已有载体 seq 25 并顺手吞掉 seq 22 空占位 → 彻底 0 空消息
+    // E. 链式二次并入：dryRun 与实际清理 seq 17（唤醒）都会并入已有载体 seqD 并顺手吞掉 seqA 空占位 → 彻底 0 空消息
     const dry = await runTailPruneForSession(fakeCtx, session, {
       configPath,
       dshHome,
@@ -4204,14 +4210,15 @@ async function runAbsorbRegressionSuite({ createSession, verifyV4 }) {
       reasoningChars: 0,
     })
     assert.equal(wpChain.mode, 'absorb')
-    assert.equal(wpChain.neighborSeq, 25)
-    assert.deepEqual(wpChain.surfaceNodes, [25, 17, 22])
-    assert.deepEqual(wpChain.mergedDropSeqs, [22])
+    assert.equal(wpChain.neighborSeq, seqD)
+    assert.deepEqual(wpChain.surfaceNodes, [seqD, 17, seqA])
+    assert.deepEqual(wpChain.mergedDropSeqs, [seqA])
 
     res = await run([17])
     assert.equal(res.executed, true)
-    assert.deepEqual(nodes(), [2, 26])
-    const carrier2 = ev(26)
+    const seqE = latestSeq()
+    assert.deepEqual(nodes(), [2, seqE])
+    const carrier2 = ev(seqE)
     const { id: cid2, ...carrier2Rest } = carrier2.data
     assert.notEqual(cid2, cid)
     assert.notEqual(cid2, oid)
@@ -4223,13 +4230,13 @@ async function runAbsorbRegressionSuite({ createSession, verifyV4 }) {
     // 工作台分轮、原话时间与原话回查：二次链式载体仍归第 1 轮、沿用原话时间、回查不重复
     const snapAfterChain = session.snapshotEvents()
     const tailView = inspectTailSurface(snapAfterChain, { keepRecentTurns: 8 }, {})
-    const carrierTurn = tailView.turns.find((tt) => tt.nodes.some((n) => n.seq === 26))
+    const carrierTurn = tailView.turns.find((tt) => tt.nodes.some((n) => n.seq === seqE))
     assert.equal(carrierTurn.turnIndex, 1)
-    const carrierInSnap = snapAfterChain.find((e) => e.seq === 26)
+    const carrierInSnap = snapAfterChain.find((e) => e.seq === seqE)
     assert.equal(eventTimeOf(carrierInSnap), now - 3600000)
     const recallAll = recallRawEvents(snapAfterChain, { query: '植物园', config: {} })
     assert.equal(recallAll.items.filter((it) => /日程/.test(it.snippet || it.text || '')).length, 1)
-    const recallRange = recallRawEvents(snapAfterChain, { startSeq: 0, endSeq: 30, config: {} })
+    const recallRange = recallRawEvents(snapAfterChain, { startSeq: 0, endSeq: seqE + 5, config: {} })
     assert.equal(recallRange.items.filter((it) => /日程/.test(it.text || it.snippet || '')).length, 1)
 
     // === 场景 2：F. 前一条是受保护 system/message 时，自动后向并入紧邻真人原话（direction === 'next'）===
@@ -4286,7 +4293,7 @@ async function runAbsorbRegressionSuite({ createSession, verifyV4 }) {
       forceTargetMatch: true,
     })
     assert.equal(d1.executed, true)
-    assert.deepEqual([...multiSess.surface.nodes], [2, 3, 8])
+    assert.deepEqual([...multiSess.surface.nodes], [2, 3, latestSeq(multiSess)])
     // 追加第 2 轮（真人原话 seq 11 + 回复 seq 12）
     multiSess.append('turn/start', { turn: 2 })
     multiSess.append('step/start', { turn: 2, step: 1 })
@@ -4356,6 +4363,7 @@ async function runAbsorbRegressionSuite({ createSession, verifyV4 }) {
       forceTargetMatch: true,
     })
     assert.equal(b1.tombstones[0].absorbed.neighborSeq, 3)
+    const b1Seq = latestSeq(boundSess)
     const b3 = await runTailPruneForSession(fakeCtx, boundSess, {
       configPath,
       dshHome,
@@ -4365,17 +4373,18 @@ async function runAbsorbRegressionSuite({ createSession, verifyV4 }) {
       forceTargetMatch: true,
     })
     assert.equal(b3.tombstones[0].absorbed.neighborSeq, 16)
+    const b3Seq = latestSeq(boundSess)
     assertHealthy(boundSess)
 
     const boundEvents = boundSess.snapshotEvents()
-    // keepRecentTurns = 1：第 3 轮载体（原 seq 16，现 seq 22）必须受保护，第 1 轮载体（原 seq 3，现 seq 21）不得误标保护
+    // keepRecentTurns = 1：第 3 轮载体必须受保护，第 1 轮载体不得误标保护
     const boundTail = inspectTailSurface(boundEvents, { keepRecentTurns: 1 }, {})
     const turn1View = boundTail.turns.find((tt) => tt.turnIndex === 1)
     const turn3View = boundTail.turns.find((tt) => tt.turnIndex === 3)
     assert.equal(turn1View.inProtectedTail, false)
-    assert.equal(turn1View.nodes.find((n) => n.seq === 21).inProtectedTail, false)
+    assert.equal(turn1View.nodes.find((n) => n.seq === b1Seq).inProtectedTail, false)
     assert.equal(turn3View.inProtectedTail, true)
-    assert.equal(turn3View.nodes.find((n) => n.seq === 22).inProtectedTail, true)
+    assert.equal(turn3View.nodes.find((n) => n.seq === b3Seq).inProtectedTail, true)
 
     const compPlan = planCompaction(boundEvents, {
       enabled: true,
@@ -4385,8 +4394,8 @@ async function runAbsorbRegressionSuite({ createSession, verifyV4 }) {
     assert.equal(compPlan.shouldCompact, true)
     assert.equal(compPlan.runs.length, 1)
     const compactedNodes = compPlan.runs[0].surfaceNodes
-    assert.equal(compactedNodes.includes(21), true, '旧轮载体应正常参与前文压缩')
-    assert.equal(compactedNodes.includes(22), false, '受 keepRecentTurns 保护的最新轮载体不得被压掉')
+    assert.equal(compactedNodes.includes(b1Seq), true, '旧轮载体应正常参与前文压缩')
+    assert.equal(compactedNodes.includes(b3Seq), false, '受 keepRecentTurns 保护的最新轮载体不得被压掉')
     assert.equal(compPlan.runs[0].displayStartSeq, 3)
     assert.equal(compPlan.runs[0].displayEndSeq, 11)
 
@@ -4420,10 +4429,10 @@ async function runAbsorbRegressionSuite({ createSession, verifyV4 }) {
     assert.equal(liveSharedRes.tombstones.length, 2)
     assert.deepEqual(liveSharedRes.tombstones[0].surfaceOp, { op: 'replace', startSeq: 3, endSeq: 8 })
     assert.deepEqual(liveSharedRes.tombstones[0].sourceEventSeqs, [3, 8])
-    assert.equal(liveSharedRes.tombstones[1].surfaceOp.startSeq, 13)
+    assert.equal(liveSharedRes.tombstones[1].surfaceOp.startSeq > 11, true)
     assert.equal(liveSharedRes.tombstones[1].surfaceOp.endSeq, 9)
     assert.equal(liveSharedRes.tombstones[1].sourceEventSeqs.includes(8), false, '第 2 段绝不能引用已被第 1 段摘掉的旧 seq 8')
-    assert.deepEqual([...liveSharedSess.surface.nodes], [2, 14])
+    assert.deepEqual([...liveSharedSess.surface.nodes], [2, latestSeq(liveSharedSess)])
     const liveSharedDerived = assertHealthy(liveSharedSess)
     assert.equal(liveSharedDerived.filter((m) => Array.isArray(m?.content) && m.content.length === 0).length, 0)
     assert.deepEqual(liveSharedDerived.map((m) => m.role), ['system', 'user'])

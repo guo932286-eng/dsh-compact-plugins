@@ -1,6 +1,6 @@
 # DSH Compact Plugins
 
-面向 **DeepSeek Harness (DSH 0.2.x / 0.3.x · Node 22.15+)** 的长对话非破坏性记忆压缩插件套件，零第三方依赖，跨 Windows / macOS / Linux / Android `dsh-go` 通用。
+面向 **DeepSeek Harness (DSH 0.2.x / 0.3.x / 0.4.x · Node 22.15+)** 的长对话非破坏性记忆压缩插件套件，采用单一共享核（五层单向纯净架构 `contracts → core → storage → host → application`），零第三方依赖，跨 Windows / macOS / Linux / Android `dsh-go` 通用。
 
 - **GitHub 主仓库**：[guo932286-eng/dsh-compact-plugins](https://github.com/guo932286-eng/dsh-compact-plugins)（[GitHub Releases](https://github.com/guo932286-eng/dsh-compact-plugins/releases)）
 - **Gitee 国内镜像（免梯子直链）**：[guo-yuxuan123456/dsh-compact-plugins](https://gitee.com/guo-yuxuan123456/dsh-compact-plugins)（[Gitee 发行版下载](https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases)）
@@ -9,8 +9,8 @@
 
 | 插件 | 版本 | 适合人群 | 核心取舍 |
 | :--- | :--- | :--- | :--- |
-| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.4.1` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，并均衡保留角色关键判断与回应 |
-| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.4.1` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程）/ `companion`（陪伴）三档；保留工具写入/命令/报错精华，折后自动核对并补齐漏掉的改动文件锚点 |
+| **[`dsh-companion-compact`](./packages/dsh-companion-compact)** | `0.6.0` | **纯陪伴 / 日常养鱼** | 工具日志与系统噪音全筛掉，最高权重原样保住用户原话、情绪、日常琐事与约定，并均衡保留角色关键判断与回应 |
+| **[`dsh-workfish-compact`](./packages/dsh-workfish-compact)** | `0.6.0` | **工具鱼（边聊边干活）** | 支持 `hybrid`（双轨）/ `work`（纯工程，默认启用五段式增量锚定摘要）/ `companion`（陪伴）三档；支持步间 0-Token 观察遮蔽与无损 `recall` 回读 |
 
 > **使用提示**：两款插件配置目录、路由、工具名与面板完全独立；但请**不要在同一条会话上同时开启两套自动压缩**（可在网页工作台按会话绑定/排除各自负责的窗口）。
 
@@ -38,7 +38,7 @@
 - **🧠 与 dsh-memu-memory 协同（v0.3.0 新增 · 官方协议优先 + 旧版只读兜底）**：
   - 安装了带 `memuCoordination` 服务的 MemU 时，自动走官方协议 v1：整理中自动让路；非紧急自动压缩只折叠 MemU 已整理入库的部分；折叠前申请许可，写完后精确撤销被折掉的那几条注入去重，不触发整份 guide / 锚点重投，前缀缓存不受影响；
   - 旧版 MemU 自动降级为只读兜底：读取失败视为“状态未知”，不当作空闲；不做撤销，也不写 MemU 目录。未安装 MemU 时零开销；
-  - 原地保留最新 `<memory-guide>` 与 Memory Anchor，MemU 注入标签不进短期摘要，后台整理子会话绝不压缩。详见 [docs/MEMU-COORDINATION.md](./docs/MEMU-COORDINATION.md)。
+  - 原地保留最新 `<memory-guide>` 与 Memory Anchor，MemU 注入标签不进短期摘要，后台整理子会话（含 `memu-fork-*`）绝不压缩；本仓库纯 MIT 许可、与 `dsh-memu-memory` 无隶属关系且不含任何上游源码或夹具（详见 [NOTICE](./NOTICE) 与 [docs/MEMU-COORDINATION.md](./docs/MEMU-COORDINATION.md)）。
 - **📦 冷归档减重（v0.2.7 新增 · 自动/手动外存独立文件夹 + 对话留短印象）**：
   - 超长会话累积大量旧摘要时，可在网页工作台「📦 冷归档减重」预览并手动将老摘要外存为独立 Markdown 文件（`<状态目录>/cold-archives/<sessionId>/arc-*.md`，也可按需开启自动减重，默认触发水位 `150,000` 字），对话中只留极短「远期记忆印象」（≤500 字，防套娃）；人可在工作台或文件夹直接翻阅，AI 可通过只读 `archive_list` / `archive_read` 按需回查本会话冷归档。
 - **自动批量积攒冷却门禁（v0.2.5 新增，护 KV Cache 防卡顿）**：

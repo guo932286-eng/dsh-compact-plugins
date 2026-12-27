@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { isMemuInternalSession, matchTargetSession } from '../lib/core/config.mjs'
+import { isMemuInternalSession, matchTargetSession } from '../lib/storage/config.mjs'
 import {
   MEMU_COORDINATION_PROTOCOL,
   applyCursorCap,
@@ -16,7 +16,7 @@ import {
   getMemuSyncState,
   readLegacyMemuSync,
   resolveMemuDataDir,
-} from '../lib/core/memu-coordination.mjs'
+} from '../lib/host/memu-coordination.mjs'
 import {
   computeProtectedSurfaceIndices,
   getActiveSurfaceEvents,

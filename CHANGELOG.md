@@ -1,16 +1,35 @@
 # Changelog
 
+## 2026-12-27（v1.4.0）
+
+> 注：`v1.3.0 / 0.5.0` 为内部过渡架构基线，未对外公开发布；社区公开版本线由 `v1.2.2 (0.4.2)` 直接升级至 `v1.4.0 (0.6.0)`。
+
+- **双插件统一升级至 `dsh-companion-compact@0.6.0` / `dsh-workfish-compact@0.6.0`（五层纯净架构 + 原子影子计费 + RFC 8878 帧索引快查 + 动态紧急窗口线 + 五段式增量锚定摘要 + 全面适配 `dsh-memu-memory@1.6.4` 与 DSH `0.3/0.4`）**：
+  - **M0 · 止血与契约补齐**：
+    - 完整吸收 `v1.2.2` 热修（MemU `1.6.4` 策略 B 未建游标不死锁、`memoryActive === false` 向前兼容、5 分钟租约 / 60s 续期、`memu-fork-*` 拦截、Cordis `4.2.1` 全仓 14 处未注入直读清零）；
+    - 修复冷归档 LLM 印象分支未声明变量 `cleanLlmSummaryOutput`（抽取纯函数 `cleanLlmSummaryText` 并加固本地标题/日期清洗）；
+    - 定时自理巡检支持优先接入宿主 `timer` 服务并记录捕获异常日志，杜绝静默吞错。
+  - **M1-A · 行为不变的性能与协议加固**：
+    - 统一影子计费原语 `appendPricedSurfaceReplace`：在 DSH `0.3/0.4` 原生会话走原子批写 `session.append([['compaction/prune', pruneData], [type, data, opts]])`（按宿主同口径 `deriveMessageForPricing` + `tokenMeter.estimateMessage` 计费）；旧非原子宿主保守跳过 `compaction/prune`，彻底杜绝孤立 `claim` 崩投影；
+    - 新增两段式 $O(N_{\text{surface}} + K_{\text{tail}})$ `session-surface-adapter.mjs`、`turn/end` 零 I/O 早退（白名单 `sessionIds` 豁免 `subagent`）、单回合快照共享与防 racy-fs 的 `(mtimeNs, ctimeNs, size, ino)` 配置/自理状态缓存；
+    - 新增 RFC 8878 `.zstd` 帧偏移增量索引（`zstd-frame-index.mjs`：`ino + size + mtimeMs + headerHash64` 失效校验 + 有界 LRU 8 会话 / 8,192 帧），5 万事件定点 `recall` `< 20 ms`。
+  - **M1-B · 动态窗口、防爆断路器、并发摘要与双包分化**：
+    - 对照宿主 `dsh-compaction-basic` 公式实现 `computeDynamicMemuEmergencyPercent()` 与 `resolveReservedCompletionTokens()`（并支持 `memuEmergencyContextPercent` 手动覆盖）；
+    - 新增 `onAgentRequestFailure` 爆窗自救（每回合最多 1 次、`keepRecentTurns <= 4`）与 `mask_now` 工具动作；
+    - 双作用域 0-Token 观察遮蔽（无 `8,192` 字上限、`头 320 + 尾 240` 摘录、步间断路器单次最多 20 条 / `>= 48,000` 字 / MemU `emergency` fail-open 0 让路），同步修复单条 `recall(seq, seq, includeTools=true)` 工具返回 400 字硬截断缺陷确保 100% 无损回读；
+    - 2 路受控并发流式 LLM 摘要（波次级 MemU 租约续期、`AbortSignal` 取消、禁用降级时按序止步不留断层）；
+    - 新增五段式增量锚定摘要开关 `anchoredSummaryEnabled`：**仅 `dsh-workfish-compact` 的 `work` 档默认开启**，`hybrid` 与 `companion` 默认关闭（可按需手动切换）。
+  - **M2 · 共享核 `compact-core` 五层单向纯净架构**：
+    - 重构为严格五层单向 DAG：`contracts → core → storage → host → application`，`contracts/` 与 `core/` 100% 零 Node I/O；`scripts/check.mjs` 内置五层 DAG 依赖方向门禁，AST 静态审计 0 未声明 / 0 分层违规 / 0 循环依赖。
+  - **M3 · 6 维压测、五道发布门禁与合规**：
+    - 新增 `scripts/stress-compact.mjs`（5 万无标点中文、24KB Base64 + 1000 未闭合代码块、5 万事件 `.zstd` 定点召回、30 路锁争抢、原型链污染、200 轮滚雪球）、可选本机 `dsh-memu-memory` `seed.js` 集成测试、MITNC-1.0 非隶属 `NOTICE` 与五道发布门禁（Gate 0–4）。
+
 ## 2026-12-27（v1.2.2）
 
 - **双插件统一升级至 `dsh-companion-compact@0.4.2` / `dsh-workfish-compact@0.4.2`（热修：`dsh-memu-memory@1.6.4` 未建游标死锁解除 + `memu-fork-*` 拦截 + Cordis `4.2.1` 未注入服务读取修复）**：
-  - **H1 · 解除 MemU 1.6.4 未初始化游标永久等待**：
-    - `dsh-memu-memory@1.6.4` 默认新会话关闭记忆（`newSessionDefault: 'off'`），但仍会创建 `bound: true` 且 `checkedThroughSeq: null` 的空绑定记录。经验证 MemU 整理种子始终读取原始事件日志并过滤 `plugin:*` 墓碑，因此当 `checkedThroughSeq === null && pendingThroughSeq === null` 时（且兼容未来 MemU 的 `memoryActive === false` 信号），不再永久 `memu_cursor_wait` 阻塞压缩，同时保留外部折叠租约以防并发撞车；若存在未完成整理游标 `pendingThroughSeq`，仍严格保守让路；
-    - 对齐 MemU 1.6.4 默认租约时长（`300_000 ms` / 5 分钟）与提前续期阈值（`60_000 ms`），`recordWrite` 兼容提取 `ev.data.id` 与 `ev.data.message.id`。
-  - **H2 · 拦截 `memu-fork-*` 派生整理预设**：
-    - `isMemuInternalSession()` 新增匹配 `agentPreset` / `header.agentPreset` 的 `^memu-fork-` 前缀，并在 `runtime.mjs` 与 `index.js` 所有 `matchTargetSession()` 入口透传 `header` 与 `agentPreset`，杜绝压缩误触 MemU 1.6.4 派生整理子会话。
-  - **H3 · 修复 Cordis `4.2.1` 未 `inject` 服务直读崩溃（全仓 13 处清零）**：
-    - 双包新增 `lib/core/service-compat.mjs`（`safeGetService(ctx, name)`，优先走无需 `inject` 的 `ctx.get(name)`），全面替换 `runtime.mjs`、`curation.mjs`（含 `agent?.ctx?.tools`）、`index.js` 定时调度器与 `native-panel.mjs` 中的未注入直读，彻底解决 DSH `0.3.0-rc.2` 下冷读会话崩溃、`tokenMeter` 恒空、定时自理静默停摆与唤醒失效问题。
-  - **验证**：双包全量单测 + 策略 B 正反例契约测试 + 真实 Cordis 4.2.1 严格代理回归全绿。
+  - **H1**：`dsh-memu-memory@1.6.4` 新会话默认关闭记忆时不再因 `checkedThroughSeq: null` 永久阻塞压缩（`checkedThroughSeq === null && pendingThroughSeq === null` 时按策略 B 放行并保留折叠租约，兼容未来 `memoryActive === false` 信号；对齐 5 分钟默认租约与 60s 续期）；
+  - **H2**：`isMemuInternalSession()` 新增匹配 `^memu-fork-` 派生整理预设并在所有 `matchTargetSession()` 入口透传 `header` / `agentPreset`；
+  - **H3**：双包新增 `service-compat.mjs`（`safeGetService`），替换全仓 13 处未 `inject` Cordis 服务属性直读。
 
 ## 2026-12-22（v1.2.1）
 
