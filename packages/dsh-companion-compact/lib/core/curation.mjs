@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { safeGetService } from './service-compat.mjs'
 import {
   normalizeConfig,
   normalizeSid,
@@ -929,7 +930,7 @@ export async function resolveHostAgentForWake(ctx, sessionId) {
   const sid = String(sessionId ?? '').trim()
   if (!ctx || !sid) return null
   try {
-    const typert = ctx?.typert ?? (typeof ctx?.get === 'function' ? ctx.get('typert') : null)
+    const typert = safeGetService(ctx, 'typert')
     const lookup = typert?.lookups?.get?.('agent')
     if (typeof lookup?.resolve === 'function') {
       const agent = await lookup.resolve(sid)
@@ -939,16 +940,14 @@ export async function resolveHostAgentForWake(ctx, sessionId) {
     // 继续尝试其他接口
   }
   try {
-    const agents = ctx?.agents ?? (typeof ctx?.get === 'function' ? ctx.get('agents') : null)
+    const agents = safeGetService(ctx, 'agents')
     const live = agents?.get?.(sid)
     if (live && typeof live.followup === 'function') return live
   } catch {
     // 继续尝试
   }
   try {
-    const sc =
-      ctx?.sessionController ??
-      (typeof ctx?.get === 'function' ? ctx.get('sessionController') : null)
+    const sc = safeGetService(ctx, 'sessionController')
     if (typeof sc?.resolveAgent === 'function') {
       const got = await sc.resolveAgent(sid)
       const agent = got?.agent ?? got
@@ -964,9 +963,8 @@ function isToolVisibleOnAgent(ctx, agent, toolName) {
   if (!toolName) return true
   try {
     const toolsSvc =
-      agent?.ctx?.tools ??
-      ctx?.tools ??
-      (typeof ctx?.get === 'function' ? ctx.get('tools') : null)
+      safeGetService(agent?.ctx, 'tools') ??
+      safeGetService(ctx, 'tools')
     if (!toolsSvc) return true
     if (typeof toolsSvc.get === 'function') {
       const got = toolsSvc.get(toolName, agent)

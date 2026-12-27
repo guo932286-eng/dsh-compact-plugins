@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { safeGetService } from './core/service-compat.mjs'
 import {
   bindSessionInConfig,
   discoverCompanionSessions,
@@ -1551,7 +1552,7 @@ export function apply(ctx, options = {}) {
             const cfg = loadConfig(effConfigPath)
             if (!cfg.enabled || !cfg.curateScheduleEnabled || cfg.curatePolicy === 'off') return
             const candidateSessions = new Map(liveSessions)
-            const agentsSvc = ctx?.agents ?? (typeof ctx?.get === 'function' ? ctx.get('agents') : null)
+            const agentsSvc = safeGetService(ctx, 'agents')
             const liveAgents =
               agentsSvc && typeof agentsSvc.list === 'function'
                 ? agentsSvc.list()

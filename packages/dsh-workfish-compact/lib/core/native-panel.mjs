@@ -12,6 +12,7 @@ import {
   unbindSessionInConfig,
 } from './config.mjs'
 import { runSelfCheck } from './self-check.mjs'
+import { safeGetService } from './service-compat.mjs'
 
 const PRESETS = Object.freeze([
   { value: '50k_6', thresholdChars: 50000, keepRecentTurns: 6, zh: '50k / 6轮', en: '50k / 6t' },
@@ -76,7 +77,7 @@ function resolveScopeCwd(ctx, sessionId) {
   const sid = normalizeSid(sessionId)
   if (!sid) return ''
   try {
-    const sessionsSvc = ctx?.get?.('sessions') ?? ctx?.sessions
+    const sessionsSvc = safeGetService(ctx, 'sessions')
     const live =
       sessionsSvc?.get?.(sessionId) ??
       sessionsSvc?.get?.(`session-${sid}`) ??

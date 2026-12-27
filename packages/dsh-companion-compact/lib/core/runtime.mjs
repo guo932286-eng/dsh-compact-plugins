@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { safeGetService } from './service-compat.mjs'
 import {
   isPathInside,
   loadConfig,
@@ -486,8 +487,9 @@ async function resolveLiveEventsOnly(ctx, session, sessionId, customGetEvents, d
   if (Array.isArray(session?.events)) {
     return session.events
   }
-  if (typeof ctx?.sessions?.getEvents === 'function') {
-    const got = await ctx.sessions.getEvents(sessionId)
+  const sessionsSvc = safeGetService(ctx, 'sessions')
+  if (typeof sessionsSvc?.getEvents === 'function') {
+    const got = await sessionsSvc.getEvents(sessionId)
     return Array.isArray(got) ? got : null
   }
   return null
@@ -603,8 +605,9 @@ async function appendTombstoneToSession(ctx, session, sessionId, rawTombstone, c
     await session.controller.appendEvent(tombstone)
     return { appended: true }
   }
-  if (typeof ctx?.sessions?.appendEvent === 'function') {
-    await ctx.sessions.appendEvent(sessionId, tombstone)
+  const sessionsSvc = safeGetService(ctx, 'sessions')
+  if (typeof sessionsSvc?.appendEvent === 'function') {
+    await sessionsSvc.appendEvent(sessionId, tombstone)
     return { appended: true }
   }
   return {
@@ -794,7 +797,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
     )
     let contextPressure = null
     try {
-      const meter = ctx?.tokenMeter ?? (typeof ctx?.get === 'function' ? ctx.get('tokenMeter') : null)
+      const meter = safeGetService(ctx, 'tokenMeter')
       if (typeof meter?.contextPressure === 'function' && session) {
         contextPressure = meter.contextPressure(session)
       }
@@ -887,7 +890,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       }
     }
 
-    const llm = options.llm ?? ctx?.llm ?? null
+    const llm = options.llm ?? safeGetService(ctx, 'llm')
     let effectiveSummarizer = null
     if (typeof options.summarizer === 'function') {
       effectiveSummarizer = options.summarizer
@@ -1225,7 +1228,7 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
       : defaultMaxBatches
     const batchesToDo = plan.batches.slice(0, maxBatches)
 
-    const llm = options.llm ?? ctx?.llm ?? null
+    const llm = options.llm ?? safeGetService(ctx, 'llm')
     let effectiveSummarizer = null
     if (typeof options.summarizer === 'function') {
       effectiveSummarizer = options.summarizer
@@ -1510,7 +1513,7 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
       }
     }
 
-    const llm = options.llm ?? ctx?.llm ?? null
+    const llm = options.llm ?? safeGetService(ctx, 'llm')
     let effectiveSummarizer = null
     if (mode === 'compact') {
       if (typeof options.summarizer === 'function') {
@@ -2040,7 +2043,7 @@ export async function runCurationCycleForSession(ctx, session, options = {}) {
     }
 
     // 方案 A（纯后台静默单轮 + 立即安全落盘）
-    const llm = options.llm ?? ctx?.llm ?? null
+    const llm = options.llm ?? safeGetService(ctx, 'llm')
     const bgRes = await runBackgroundCurationPass({
       llm,
       session,
