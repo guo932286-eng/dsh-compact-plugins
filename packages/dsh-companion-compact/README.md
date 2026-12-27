@@ -90,7 +90,7 @@ dsh plugin --profile web add dsh-companion-compact
    - 支持直接开关总控与「切为仅手动 / 开启自动触发」、绑定/排除当前会话与切换常用档位。
 3. **对话工具 `companion_compact_config`**：在聊天里让助手操作**当前对话会话**
    - 支持 `action`: `status` / `on` / `off` / `bind` / `unbind` / `bind_workdir` / `unbind_workdir` / `set` / `compact_now` / `mask_now` / `recall` / `archive_list` / `archive_read` / `curate_list` / `pin` / `unpin` / `rewrite_summary` / `mark_foldable` / `sync_identity_head` / `self_check`；网页设置页与手机面板均支持「自检 2k / 2轮」快捷档位与「一键自检」（零 Token 只读验机）。
-   - **安全边界**：模型可调用工具中的 `compact_now`、`recall`、`bind`、`unbind` 与 `bind_workdir` / `unbind_workdir` 严格锁定仅允许读写**当前对话会话及其所属工作区**，且 `set` 禁止模型改写 `targetMode`、`summaryPrompt`、`summarizationProvider`、`summarizationModel` 与 `ignoreSourceKinds`；跨会话统一管理、跨会话检视/回查与高敏感路由配置保留给受宿主 `WebServer` 认证与 `connection.admit` / `requestRejection`、同源校验及 `Content-Type: application/json` 护栏保护的网页工作台。
+   - **安全边界**：模型可调用工具中的 `compact_now`、`recall`、`bind`、`unbind` 与 `bind_workdir` / `unbind_workdir` 严格锁定仅允许读写**当前对话会话及其所属工作区**，且 `set` 禁止模型改写 `targetMode`、`summaryPrompt`、`summarizationProvider`、`summarizationModel`、`ignoreSourceKinds` 与 `coldArchiveDir`；跨会话统一管理、跨会话检视/回查与高敏感路由配置保留给受宿主 `WebServer` 认证与 `connection.admit` / `requestRejection`、同源校验及 `Content-Type: application/json` 护栏保护的网页工作台。
    - *提示*：如果使用 `@ssamurias/dsh-fish` 且开启了 `tools.restrict: true`，需在 `tools.allow` 中放行 `companion_compact_config` 才能通过对话调用该工具（不放行也不影响自动压缩本身及网页/手机面板操作）。
 
 ---

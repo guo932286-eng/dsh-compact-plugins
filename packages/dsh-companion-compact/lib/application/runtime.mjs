@@ -904,6 +904,15 @@ export async function applyInPlacePrunesToSession(
 ) {
   const applied = []
   let savedChars = 0
+  let memuStop = null
+  const maxItemSeq = items.reduce(
+    (m, it) => Math.max(m, Number.isSafeInteger(it?.targetSeq) ? it.targetSeq : 0),
+    0
+  )
+  const plannedThroughSeq = Math.max(
+    maxItemSeq,
+    Number.isSafeInteger(pruneOptions?.plannedThroughSeq) ? pruneOptions.plannedThroughSeq : 0
+  )
   const liveSnapshot = Array.isArray(pruneOptions?.events)
     ? pruneOptions.events
     : typeof session?.snapshotEvents === 'function'
@@ -945,8 +954,13 @@ export async function applyInPlacePrunesToSession(
       if (!session.surface.nodes.includes(item.targetSeq)) continue
     }
     if (pruneOptions?.memu?.fold) {
-      const permit = await pruneOptions.memu.fold.beforeWrite({ throughSeq: item.targetSeq })
-      if (!permit?.ok) break
+      const permit = await pruneOptions.memu.fold.beforeWrite({
+        throughSeq: Math.max(plannedThroughSeq, Number(item.targetSeq) || 0),
+      })
+      if (!permit?.ok) {
+        memuStop = permit?.reason || 'memu_denied'
+        break
+      }
     }
     const replaceOpts = {
       surfaceOp: { op: 'replace', startSeq: item.targetSeq, endSeq: item.targetSeq },
@@ -982,14 +996,14 @@ export async function applyInPlacePrunesToSession(
       pruneOptions.memu.fold.recordWrite({ sourceEventSeqs: [item.targetSeq] })
     }
   }
-  return { applied, savedChars }
+  return { applied, savedChars, memuStop }
 }
 
 /**
  * Open turn 内（agent/pre-step, step > 3）的步间 0-Token 观察遮蔽防爆断路器：
  * - 仅遮蔽当前 open turn 内距当前步 >= 3 步、单次最多 20 条大体积 tool/result（无 8,192 字上限）；
  * - 累计未遮蔽工具输出 >= 48,000 字或窗口占比接近动态紧急线时触发；
- * - MemU 协同走 emergency fail-open（尝试申租约；被拒不持锁直接遮蔽、不提交通知，让路次数 = 0）。
+ * - MemU 协同严格遵守在途整理/外部折叠互斥红线（申请许可并提交撤销通知，被拒则本轮让路）。
  */
 export async function runInTurnObservationMaskingForSession(ctx, session, options = {}) {
   const sessionId = resolveSessionId(session)
@@ -1028,7 +1042,11 @@ export async function runInTurnObservationMaskingForSession(ctx, session, option
       sessionId,
       options.getEvents,
       dshHome,
-      { ...options, keepRecentTurns: effectiveConfig.keepRecentTurns }
+      {
+        ...options,
+        keepRecentTurns: effectiveConfig.keepRecentTurns,
+        contextPercentGraceTurns: effectiveConfig.contextPercentGraceTurns,
+      }
     )
     if (!Array.isArray(events) || events.length === 0) {
       return { executed: false, reason: 'no_events', maskedCount: 0, savedChars: 0 }
@@ -1047,10 +1065,16 @@ export async function runInTurnObservationMaskingForSession(ctx, session, option
       if (openSeq !== null) {
         const active = getActiveSurfaceEvents(events)
         let steps = 0
+        let maxExplicitStep = 0
         for (const ev of active) {
-          if (ev && ev.seq > openSeq && ev.type === 'assistant/message') steps += 1
+          if (!ev || ev.seq <= openSeq) continue
+          if (ev.type === 'assistant/message') steps += 1
+          const explicit = ev?.data?.step
+          if (Number.isFinite(explicit) && explicit > maxExplicitStep) {
+            maxExplicitStep = Math.floor(explicit)
+          }
         }
-        inferredStep = Math.max(steps + 1, 2)
+        inferredStep = Math.max(steps + 1, maxExplicitStep, 2)
       }
     }
     const planned = planInTurnObservationMasking(events, effectiveConfig, {
@@ -1144,7 +1168,7 @@ export async function runInTurnObservationMaskingForSession(ctx, session, option
     )
     return {
       executed: res.applied.length > 0,
-      reason: res.applied.length > 0 ? 'in_turn_masked_0token' : 'append_unavailable',
+      reason: res.applied.length > 0 ? 'in_turn_masked_0token' : (res.memuStop ?? 'append_unavailable'),
       maskedCount: res.applied.length,
       savedChars: res.savedChars,
       inTurnToolChars: planned.inTurnToolChars,
@@ -1267,7 +1291,7 @@ export async function runObservationMaskAndCleanForSession(ctx, session, options
     })
     return {
       executed: res.applied.length > 0,
-      reason: res.applied.length > 0 ? 'masked_0token' : 'append_unavailable',
+      reason: res.applied.length > 0 ? 'masked_0token' : (res.memuStop ?? 'append_unavailable'),
       phoneStrippedCount: res.applied.filter((x) => x.kind === 'phone-skills-strip').length,
       maskedCount: res.applied.filter((x) => x.kind === 'mask').length,
       savedChars: res.savedChars,
@@ -1308,11 +1332,12 @@ function openMemuGate({ sessionId, events, config, options, dshHome, mode, respe
     const fold = createMemuFoldSession({ link, sessionId, events, gate, mode, log: dbg })
     const revalidate = ({ runEndSeq = null } = {}) => {
       if (!link?.service) return { ok: true }
+      const checkNow = Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
       const freshSync = getMemuSyncState(link, sessionId, {
         config,
         dshHome,
         memuDataDir: options.memuDataDir,
-        nowMs: Date.now(),
+        nowMs: checkNow,
       })
       if (freshSync.internal) return { ok: false, reason: 'memu_internal_session' }
       if (Boolean(freshSync.bound) !== Boolean(sync.bound)) {
@@ -1327,7 +1352,7 @@ function openMemuGate({ sessionId, events, config, options, dshHome, mode, respe
         mode,
         config: respectCursor ? config : { ...config, memuRespectCursor: false },
         sessionKey: normalizeSid(sessionId),
-        nowMs: Date.now(),
+        nowMs: checkNow,
       })
       if (!freshGate.proceed) {
         dbg(`MemU 写入前复查：最新状态要求让路（${freshGate.reason}）`)
@@ -1474,7 +1499,11 @@ export async function runCompactionForSession(ctx, session, options = {}) {
             sessionId,
             options.getEvents,
             dshHome,
-            { ...options, keepRecentTurns: effectiveConfig.keepRecentTurns }
+            {
+        ...options,
+        keepRecentTurns: effectiveConfig.keepRecentTurns,
+        contextPercentGraceTurns: effectiveConfig.contextPercentGraceTurns,
+      }
           )
     dbg(`会话 ${normSid} 读到事件 ${Array.isArray(events) ? events.length : 'null'} 条`)
     if (!Array.isArray(events) || events.length === 0) {
@@ -1649,13 +1678,17 @@ export async function runCompactionForSession(ctx, session, options = {}) {
         ).filter(withinCursor)
         const stage1Items = [...phoneItems, ...maskItems]
         if (stage1Items.length > 0) {
+          const maxSelectedRunEnd = selectedRuns.reduce(
+            (m, r) => Math.max(m, Number.isSafeInteger(r.displayEndSeq) ? r.displayEndSeq : (r.endSeq || 0)),
+            0
+          )
           const st1 = await applyInPlacePrunesToSession(
             ctx,
             session,
             sessionId,
             stage1Items,
             options.appendEvent,
-            { events, allowToolResultReplace: inOpenTurn, memu }
+            { events, allowToolResultReplace: inOpenTurn, memu, plannedThroughSeq: maxSelectedRunEnd }
           )
           if (st1.applied.length > 0) {
             const stripped = st1.applied.filter((x) => x.kind === 'phone-skills-strip').length
@@ -1667,7 +1700,11 @@ export async function runCompactionForSession(ctx, session, options = {}) {
               sessionId,
               options.getEvents,
               dshHome,
-              options
+              {
+                ...options,
+                keepRecentTurns: effectiveConfig.keepRecentTurns,
+                contextPercentGraceTurns: effectiveConfig.contextPercentGraceTurns,
+              }
             )
             if (Array.isArray(refreshed) && refreshed.length > 0) {
               const postPlan = planCompaction(refreshed, effectiveConfig, {
@@ -1868,6 +1905,10 @@ export async function runCompactionForSession(ctx, session, options = {}) {
     }
 
     let chainedAnchorText = ''
+    const maxPlannedRunEnd = runsToDo.reduce(
+      (m, r) => Math.max(m, Number.isSafeInteger(r.displayEndSeq) ? r.displayEndSeq : (r.endSeq || 0)),
+      0
+    )
     for (const [i, run] of runsToDo.entries()) {
       if (memuStop) {
         dbg(`第 ${i + 1}/${runsToDo.length} 段前因 MemU 租约终止（${memuStop}），短路停止后续摘要与落盘`)
@@ -1978,7 +2019,9 @@ export async function runCompactionForSession(ctx, session, options = {}) {
           memuStop = recheck.reason
           break
         }
-        const permit = await memu.fold.beforeWrite({ throughSeq: runEndSeq })
+        const permit = await memu.fold.beforeWrite({
+          throughSeq: Math.max(maxPlannedRunEnd, runEndSeq),
+        })
         if (!permit.ok) {
           memuStop = permit.reason
           break
@@ -2114,7 +2157,11 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
             sessionId,
             options.getEvents,
             dshHome,
-            { ...options, keepRecentTurns: effectiveConfig.keepRecentTurns }
+            {
+        ...options,
+        keepRecentTurns: effectiveConfig.keepRecentTurns,
+        contextPercentGraceTurns: effectiveConfig.contextPercentGraceTurns,
+      }
           )
     if (!Array.isArray(events) || events.length === 0) {
       return { executed: false, reason: 'no_events', archives: [], tombstones: [] }
@@ -2195,7 +2242,16 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
 
     if (options.dryRun) {
       const previews = []
-      for (const batch of batchesToDo) {
+      const maxPlannedBatchEnd = batchesToDo.reduce(
+      (m, b) =>
+        Math.max(
+          m,
+          Number.isSafeInteger(b.endSeq) ? b.endSeq : 0,
+          Number.isSafeInteger(b.displayEndSeq) ? b.displayEndSeq : 0
+        ),
+      0
+    )
+    for (const batch of batchesToDo) {
         const imp = await buildColdArchiveImpressionDetailed(
           batch,
           effectiveConfig,
@@ -2257,6 +2313,15 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
       }
     }
 
+    const maxPlannedBatchEnd = batchesToDo.reduce(
+      (m, b) =>
+        Math.max(
+          m,
+          Number.isSafeInteger(b.endSeq) ? b.endSeq : 0,
+          Number.isSafeInteger(b.displayEndSeq) ? b.displayEndSeq : 0
+        ),
+      0
+    )
     for (const batch of batchesToDo) {
       const imp = await buildColdArchiveImpressionDetailed(
         batch,
@@ -2280,15 +2345,18 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
       }
 
       if (memu) {
-        const batchEndSeq = Number.isSafeInteger(batch.displayEndSeq)
-          ? batch.displayEndSeq
-          : batch.endSeq
+        const batchEndSeq = Math.max(
+          Number.isSafeInteger(batch.endSeq) ? batch.endSeq : 0,
+          Number.isSafeInteger(batch.displayEndSeq) ? batch.displayEndSeq : 0
+        )
         const recheck = memu.revalidate?.({ runEndSeq: batchEndSeq })
         if (recheck && !recheck.ok) {
           memuStop = recheck.reason
           break
         }
-        const permit = await memu.fold.beforeWrite({ throughSeq: batchEndSeq })
+        const permit = await memu.fold.beforeWrite({
+          throughSeq: Math.max(maxPlannedBatchEnd, batchEndSeq),
+        })
         if (!permit.ok) {
           memuStop = permit.reason
           break
@@ -2445,7 +2513,11 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
       sessionId,
       options.getEvents,
       dshHome,
-      options
+      {
+        ...options,
+        keepRecentTurns: effectiveConfig.keepRecentTurns,
+        contextPercentGraceTurns: effectiveConfig.contextPercentGraceTurns,
+      }
     )
     if (!Array.isArray(events) || events.length === 0) {
       return { executed: false, reason: 'no_events', tombstones: [] }
@@ -2603,6 +2675,10 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
     let releasedReasoningChars = 0
     let prunedNodes = 0
 
+    const maxPlannedTailEnd = prunePlan.segments.reduce(
+      (m, s) => Math.max(m, Number.isSafeInteger(s.endSeq) ? s.endSeq : 0),
+      0
+    )
     for (const [i, seg] of prunePlan.segments.entries()) {
       dbg(`尾巴排毒(${mode}) 第 ${i + 1}/${prunePlan.segments.length} 段 seq ${seg.startSeq}-${seg.endSeq}`)
       let tombstone
@@ -2708,7 +2784,19 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
       }
 
       if (memu) {
-        const permit = await memu.fold.beforeWrite({ throughSeq: seg.endSeq })
+        const tailThroughSeq = Math.max(
+          maxPlannedTailEnd,
+          Number.isSafeInteger(tombstone?.surfaceOp?.endSeq) ? tombstone.surfaceOp.endSeq : 0,
+          Number.isSafeInteger(seg.endSeq) ? seg.endSeq : 0
+        )
+        if (mode === 'compact') {
+          const recheck = memu.revalidate?.({ runEndSeq: tailThroughSeq })
+          if (recheck && !recheck.ok) {
+            memuStop = recheck.reason
+            break
+          }
+        }
+        const permit = await memu.fold.beforeWrite({ throughSeq: tailThroughSeq })
         if (!permit.ok) {
           memuStop = permit.reason
           break
@@ -2820,7 +2908,11 @@ export async function commitPendingCurationsOnTurnEnd(ctx, session, options = {}
           sessionId,
           options.getEvents,
           dshHome,
-          { ...options, keepRecentTurns: config.keepRecentTurns }
+          {
+            ...options,
+            keepRecentTurns: config.keepRecentTurns,
+            contextPercentGraceTurns: config.contextPercentGraceTurns,
+          }
         )
   if (!Array.isArray(events) || events.length === 0) {
     return { executed: false, reason: 'no_events' }
@@ -2944,7 +3036,11 @@ export async function runCurationCycleForSession(ctx, session, options = {}) {
       sessionId,
       options.getEvents,
       dshHome,
-      options
+      {
+        ...options,
+        keepRecentTurns: effectiveConfig.keepRecentTurns,
+        contextPercentGraceTurns: effectiveConfig.contextPercentGraceTurns,
+      }
     )
     if (!Array.isArray(events) || events.length === 0) {
       return { executed: false, reason: 'no_events' }

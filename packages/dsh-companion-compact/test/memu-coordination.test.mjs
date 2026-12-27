@@ -728,6 +728,66 @@ test('MemU v1 写入前重查 getSessionSyncState：长摘要期间开启私有�
     assert.equal(res.reason, 'memu_cursor_changed')
     assert.equal(appended.length, 0)
     assert.equal(beginCalls.length, 0, '写入前重查发现资格收紧时绝不申请许可或写入旧摘要')
+
+    // 场景 B：describeMemuLinkage 透出 memoryActive / consolidationEligible 布尔值
+    const linkDesc = describeMemuLinkage(
+      linkWith(service),
+      getMemuSyncState(linkWith(service), SID)
+    )
+    assert.equal(linkDesc.memoryActive, true)
+    assert.equal(linkDesc.consolidationEligible, true)
+
+    // 场景 C：初始未绑定（bound: false），长摘要期间变为已绑定 → 写入前重查返回 memu_state_changed 放弃旧摘要
+    let stateC = { bound: false, internal: false, checkedThroughSeq: null, consolidating: { active: false } }
+    const svcC = {
+      protocol: 'dsh.memu-coordination',
+      version: 1,
+      getSessionSyncState: () => ({ ...stateC }),
+      beginExternalCompaction: () => ({ ok: true, token: 'tok-c', leaseUntil: Date.now() + 300_000 }),
+      commitExternalCompaction: () => ({ ok: true }),
+      abortExternalCompaction: () => ({ ok: true }),
+    }
+    const sC = makeSession(buildEvents())
+    const resC = await runCompactionForSession({}, sC.session, {
+      configPath: writeConfig(dir, { useLlm: true }),
+      dshHome: dir,
+      forceTargetMatch: true,
+      autoTrigger: true,
+      memuLink: linkWith(svcC),
+      summarizer: async () => {
+        stateC = { bound: true, internal: false, consolidationEligible: true, checkedThroughSeq: null, consolidating: { active: false } }
+        return { text: '- 一段完整的测试摘要，长度足够通过质量检查。' }
+      },
+    })
+    assert.equal(resC.executed, false)
+    assert.equal(resC.reason, 'memu_state_changed')
+    assert.equal(sC.appended.length, 0)
+
+    // 场景 D：初始空闲（consolidationEligible: false），长摘要期间 MemU 启动整理 → 写前重查返回 memu_consolidating
+    let stateD = { bound: true, internal: false, memoryActive: false, consolidationEligible: false, checkedThroughSeq: null, consolidating: { active: false } }
+    const svcD = {
+      protocol: 'dsh.memu-coordination',
+      version: 1,
+      getSessionSyncState: () => ({ ...stateD }),
+      beginExternalCompaction: () => ({ ok: true, token: 'tok-d', leaseUntil: Date.now() + 300_000 }),
+      commitExternalCompaction: () => ({ ok: true }),
+      abortExternalCompaction: () => ({ ok: true }),
+    }
+    const sD = makeSession(buildEvents())
+    const resD = await runCompactionForSession({}, sD.session, {
+      configPath: writeConfig(dir, { useLlm: true }),
+      dshHome: dir,
+      forceTargetMatch: true,
+      autoTrigger: true,
+      memuLink: linkWith(svcD),
+      summarizer: async () => {
+        stateD = { ...stateD, consolidating: { active: true, kind: 'consolidate', leaseUntil: Date.now() + 60_000 } }
+        return { text: '- 一段完整的测试摘要，长度足够通过质量检查。' }
+      },
+    })
+    assert.equal(resD.executed, false)
+    assert.equal(resD.reason, 'memu_consolidating')
+    assert.equal(sD.appended.length, 0)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

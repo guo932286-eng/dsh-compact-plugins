@@ -243,18 +243,6 @@ export function getOrUpdateZstdFrameIndexSync(filePath, options = {}) {
   const fd = fs.openSync(filePath, 'r')
   try {
     const headerHash64 = readHeaderHash64Sync(fd, fileSize)
-    // 同毫秒/近期写入（ageMs < 25）但内容未变：验证 headerHash64 + mtimeNs + ctimeNs 后安全复用
-    if (
-      existing &&
-      existing.ino === stat.ino &&
-      existing.fileSize === fileSize &&
-      existing.mtimeNs === stat.mtimeNs &&
-      existing.ctimeNs === stat.ctimeNs &&
-      existing.headerHash64 === headerHash64
-    ) {
-      touchCacheEntry(filePath, existing)
-      return existing
-    }
 
     const canIncremental = Boolean(
       existing &&

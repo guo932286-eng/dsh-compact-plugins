@@ -2515,7 +2515,7 @@ export function inspectSessionSurface(events = [], rawConfig = {}, inspectOption
     })
   }
 
-  const plan = planCompaction(sorted, effectiveConfig, {
+  const plan = planCompaction(events, effectiveConfig, {
     ignoreThreshold: inspectOptions?.ignoreThreshold !== false,
     ignoreBatchGate: inspectOptions?.ignoreBatchGate !== false,
     ignoreDisabled: true,

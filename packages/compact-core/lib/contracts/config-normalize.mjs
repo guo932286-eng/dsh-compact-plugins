@@ -368,12 +368,15 @@ export function normalizeConfig(raw = {}) {
     memuProtectNodes:
       typeof src.memuProtectNodes === 'boolean' ? src.memuProtectNodes : DEFAULT_CONFIG.memuProtectNodes,
     memuEmergencyPercent: toFiniteInt(src.memuEmergencyPercent, DEFAULT_CONFIG.memuEmergencyPercent, 100, 500),
-    memuEmergencyContextPercent: toFiniteInt(
-      src.memuEmergencyContextPercent,
-      DEFAULT_CONFIG.memuEmergencyContextPercent,
-      0,
-      95
-    ),
+    memuEmergencyContextPercent: (() => {
+      const v = toFiniteInt(
+        src.memuEmergencyContextPercent,
+        DEFAULT_CONFIG.memuEmergencyContextPercent,
+        0,
+        95
+      )
+      return v > 0 && v < 20 ? 20 : v
+    })(),
     memuUnknownMaxYieldMin: toFiniteInt(src.memuUnknownMaxYieldMin, DEFAULT_CONFIG.memuUnknownMaxYieldMin, 1, 240),
     curatePolicy,
     curateMode,

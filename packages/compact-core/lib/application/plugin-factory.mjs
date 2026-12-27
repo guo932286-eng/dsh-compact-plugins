@@ -179,7 +179,7 @@ export const COMPACT_CONFIG_SCHEMA = Object.freeze({
       : {}),
     observationMaskingEnabled: {
       type: 'boolean',
-      description: '是否在高水位压缩前启用 0-Token 观察遮蔽（仅在 open turn 内遮蔽旧长工具输出）。',
+      description: '是否启用 0-Token 观察遮蔽（保护线前与步间双作用域遮蔽旧长工具输出，支持 mask_now 立即触发）。',
     },
     observationMaskMinChars: {
       type: 'integer',
@@ -361,7 +361,7 @@ export const COMPACT_CONFIG_SCHEMA = Object.freeze({
     },
     memuEmergencyPercent: {
       type: 'integer',
-      description: '超紧急水位（thresholdChars 的百分比，默认 150，范围 100 到 500）：超过后自动压缩可穿透 MemU 游标与整理让路。',
+      description: '超紧急水位（thresholdChars 的百分比，默认 150，范围 100 到 500）：超过后自动压缩可穿透 MemU 游标限制（仍严格遵守整理中/外部折叠互斥红线）。',
     },
     memuEmergencyContextPercent: {
       type: 'integer',
@@ -1150,7 +1150,10 @@ export function createConfigToolDefinition({
         const config = loadConfig(effConfigPath)
         const curationDir = resolveCurationDir(ctx, { configPath: effConfigPath, dshHome: effDshHome })
         const events =
-          (await resolveSessionEvents(ctx, callerSession, callerSid, getEvents, effDshHome)) || []
+          (await resolveSessionEvents(ctx, callerSession, callerSid, getEvents, effDshHome, {
+            keepRecentTurns: config.keepRecentTurns,
+            contextPercentGraceTurns: config.contextPercentGraceTurns,
+          })) || []
 
         if (action === 'curate_list') {
           const state = loadCurationState(curationDir, callerSid)
@@ -1353,7 +1356,11 @@ export function createConfigToolDefinition({
               callerSession,
               callerSid,
               getEvents,
-              effDshHome
+              effDshHome,
+              {
+                keepRecentTurns: config.keepRecentTurns,
+                contextPercentGraceTurns: config.contextPercentGraceTurns,
+              }
             )
             if (Array.isArray(events) && events.length > 0) {
               const plan = planCompaction(events, config, {
@@ -1686,7 +1693,11 @@ export function apply(ctx, options = {}) {
             sessionId,
             options.getEvents,
             effDshHome,
-            { ...options, keepRecentTurns: cfg.keepRecentTurns }
+            {
+              ...options,
+              keepRecentTurns: cfg.keepRecentTurns,
+              contextPercentGraceTurns: cfg.contextPercentGraceTurns,
+            }
           )
           let snapshotChanged = false
           if (hasPendingCurations) {

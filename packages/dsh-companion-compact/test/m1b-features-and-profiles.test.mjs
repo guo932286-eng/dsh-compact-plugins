@@ -138,7 +138,7 @@ test('M1B-2: 五段式增量锚定摘要（仅 work 档默认开启，hybrid/com
   assert.equal(plain.includes(ANCHOR_SECTIONS[1]), false, '关闭锚定摘要时不应产出五段式标题')
 })
 
-test('M1B-3: 双作用域观察遮蔽（>16KB 无上限 + 320/240 摘录 + recall 无损回读 + 步间 emergency fail-open 0 让路）', async () => {
+test('M1B-3: 双作用域观察遮蔽（>16KB 无上限 + 320/240 摘录 + recall 无损回读 + 步间 MemU 互斥让路）', async () => {
   const tmp = mkTmp('m1b-mask-')
   try {
     const uniqueTail = 'UNIQUE_TAIL_TOKEN_9876543210_END'

@@ -202,16 +202,72 @@ test('Audit-P0-1: session-surface-adapter 快路径绝不重排或误删活 repl
     'dropCarrier 指向的源事件 seq 6 必须保留在 fast view 中供回溯'
   )
 
-  // 长会话（>1600 事件）真实触及 >=200 / >=1000 回退分支，并验证下游 planner/inspect/masking/tail-hygiene 零活节点蒸发
+  // 长会话（>1600 事件）真实触及 >=200 / >=1000 回退分支，并含历史 phone-skills + 大 tool/result
   const longEvents = [{ seq: 0, type: 'system/message', data: { content: 'sys' } }]
   for (let i = 1; i <= 1550; i += 1) {
-    longEvents.push({
-      seq: i,
-      type: i % 2 === 1 ? 'user/message' : 'assistant/message',
-      data: { content: `msg-${i}` },
-    })
+    if (i === 15) {
+      const oldSkills = 'PHONE_SKILL_DESC_'.repeat(30)
+      longEvents.push({
+        seq: i,
+        type: 'user/message',
+        data: {
+          role: 'user',
+          content: [{ type: 'text', text: `<system-reminder>\nThe following information describes your current session:\n\n${oldSkills}\n\n/tmp/ws\n</system-reminder>` }],
+          source: {
+            kind: 'runtime-context',
+            sections: [
+              { name: 'dsh-go:phone-skills', text: oldSkills },
+              { name: 'cwd', text: '/tmp/ws' },
+            ],
+          },
+        },
+      })
+    } else if (i === 16) {
+      const newSkills = 'PHONE_SKILL_LATEST_'.repeat(30)
+      longEvents.push({
+        seq: i,
+        type: 'user/message',
+        data: {
+          role: 'user',
+          content: [{ type: 'text', text: `<system-reminder>\nThe following information describes your current session:\n\n${newSkills}\n\n/tmp/ws\n</system-reminder>` }],
+          source: {
+            kind: 'runtime-context',
+            sections: [
+              { name: 'dsh-go:phone-skills', text: newSkills },
+              { name: 'cwd', text: '/tmp/ws' },
+            ],
+          },
+        },
+      })
+    } else if (i === 40) {
+      longEvents.push({
+        seq: i,
+        type: 'assistant/message',
+        data: {
+          role: 'assistant',
+          content: [{ type: 'tool-call', id: 'tc-long-40', name: 'read', arguments: { path: 'big.txt' } }],
+        },
+      })
+    } else if (i === 41) {
+      longEvents.push({
+        seq: i,
+        type: 'tool/result',
+        data: {
+          role: 'tool',
+          toolCallId: 'tc-long-40',
+          name: 'read',
+          content: [{ type: 'text', text: 'BIG_TOOL_OUTPUT_'.repeat(200) }],
+        },
+      })
+    } else {
+      longEvents.push({
+        seq: i,
+        type: i % 2 === 1 ? 'user/message' : 'assistant/message',
+        data: { content: i >= 11 && i <= 19 ? `早期第一段实质对话内容-${i}：`.repeat(12) : `msg-${i}` },
+      })
+    }
   }
-  // 原位替换早期 [1..10]（墓碑 seq=1551 位于尾部但 surface.nodes 排在索引 1），及嵌套替换 [20..30]（seq=1552）
+  // 原位替换早期 [1..10]（墓碑 seq=1551 位于尾部但 surface.nodes 排在索引 1），及 [20..30]（seq=1552）
   longEvents.push({
     seq: 1551,
     type: 'user/message',
@@ -250,22 +306,39 @@ test('Audit-P0-1: session-surface-adapter 快路径绝不重排或误删活 repl
   ]
   const longSession = makeMockLiveSession('sess-p0-long', longEvents, longSurfaceNodes)
   const longView = buildFastSessionEventView(longSession, { maxTailScan: 1000 })
-  assert.equal(getActiveSurfaceEvents(longView).length, longSurfaceNodes.length)
-  const inspected = inspectSessionSurface(longView, { thresholdChars: 60000, keepRecentTurns: 4 })
-  assert.equal(
-    inspected.metrics.activeNodes,
-    longSurfaceNodes.length,
-    'inspectSessionSurface 消费 fast view 不得丢失 FAST_SURFACE_NODES_SYMBOL 或蒸发活节点'
+  const projectedSeqs = getActiveSurfaceEvents(longView).map((e) => e.seq)
+  assert.deepEqual(
+    projectedSeqs.slice(0, 15),
+    longSurfaceNodes.slice(0, 15),
+    '带 Symbol 的 fast view 必须严格保持宿主 surface.nodes 原位顺序（1551 在索引 1、1552 在索引 11）'
   )
-  assert.equal(
-    inspectTailSurface(longView, { keepRecentTurns: 4 }).metrics.activeNodes,
-    longSurfaceNodes.length,
-    'inspectTailSurface 消费 fast view 不得蒸发活节点'
+  // 反证：剥离 Symbol 浅拷贝后 seq 1551 会错推至末尾（证明测试真依赖 FAST_SURFACE_NODES_SYMBOL）
+  assert.notEqual(
+    getActiveSurfaceEvents([...longView])[1].seq,
+    1551,
+    '剥离 Symbol 后朴素重放会乱序，证明下方测试真实覆盖了 Symbol 保留链路'
   )
-  // 验证 planCompaction / planObservationMasking / planPhoneSkillsStrip 可无损消费 fast view
-  assert.ok(planCompaction(longView, { thresholdChars: 60000, keepRecentTurns: 4 }))
-  assert.ok(Array.isArray(planObservationMasking(longView, { keepRecentTurns: 4 })))
-  assert.ok(Array.isArray(planPhoneSkillsStrip(longView)))
+
+  const inspected = inspectSessionSurface(longView, { thresholdChars: 1000, keepRecentTurns: 4 })
+  assert.equal(inspected.metrics.activeNodes, longSurfaceNodes.length)
+  // 验证第 10 处修复：inspectSessionSurface 内部调 planCompaction(events, ...) 保持 1551/1552 原位分隔，首段 candidateRun 在 [11..19] 而非把 11..1550 吞成一大段
+  assert.ok(
+    inspected.candidateRuns.length >= 2 && inspected.candidateRuns[0].endSeq < 20,
+    `inspectSessionSurface 内部 planCompaction 必须保留 1551/1552 原位边界（首段 endSeq=${inspected.candidateRuns[0]?.endSeq}）`
+  )
+  assert.equal(inspectTailSurface(longView, { keepRecentTurns: 4 }).metrics.activeNodes, longSurfaceNodes.length)
+  // 验证 planCompaction / planObservationMasking / planPhoneSkillsStrip 均真实命中 fast view
+  assert.ok(planCompaction(longView, { thresholdChars: 1000, keepRecentTurns: 4 }).runs.length >= 2)
+  assert.ok(
+    planObservationMasking(longView, { keepRecentTurns: 4, observationMaskMinChars: 1200 }, { cutoffSurfaceIdx: 100 }).some(
+      (it) => it.targetSeq === 41
+    ),
+    'planObservationMasking 必须真实命中 fast view 中的早期大 tool/result (seq 41)'
+  )
+  assert.ok(
+    planPhoneSkillsStrip(longView).some((it) => it.targetSeq === 15),
+    'planPhoneSkillsStrip 必须真实命中 fast view 中的历史 runtime-context (seq 15)'
+  )
 
   // maxScan=200 漏过 seq 1551/1552 时，inspectLiveSessionFastState 必须全扫 surface.nodes 找到最大摘要墓碑 seq=1552
   const fastState = inspectLiveSessionFastState(longSession, 200)
@@ -454,6 +527,7 @@ test('Audit-P1-2: 并发摘要三项修复（anchored 串行递进 / memuStop �
       const session = makeMockLiveSession('sess-memu-stop', events)
       const memuLink = createMemuLink()
       let beginCalls = 0
+      let beginOpts = null
       let llmCalls = 0
       let beginDuringLlm = false
       attachMemuService(memuLink, {
@@ -466,8 +540,9 @@ test('Audit-P1-2: 并发摘要三项修复（anchored 串行递进 / memuStop �
           consolidating: { active: false },
           consolidationFork: false,
         }),
-        beginExternalCompaction: () => {
+        beginExternalCompaction: (_sid, opts) => {
           beginCalls += 1
+          beginOpts = opts
           return { ok: false, reasonCode: 'busy' }
         },
         commitExternalCompaction: () => ({ ok: true }),
@@ -487,8 +562,15 @@ test('Audit-P1-2: 并发摘要三项修复（anchored 串行递进 / memuStop �
       })
       assert.equal(res.tombstones?.length ?? 0, 0)
       assert.ok((res.plan?.runs?.length ?? 0) >= 4, `必须切出 >=4 段以覆盖多波并发，实际=${res.plan?.runs?.length}`)
+      assert.equal(llmCalls, 4, `maxRunsPerTurn=4 应完成 2 波共 4 路并发摘要，实际 llmCalls=${llmCalls}`)
       assert.equal(beginDuringLlm, false, 'LLM 并发生成阶段不得提前预占租约')
       assert.equal(beginCalls, 1, '写前 beginExternalCompaction 拒绝后必须立即短路，不得反复申请')
+      const maxRun4End = Math.max(...res.plan.runs.slice(0, 4).map((r) => r.displayEndSeq ?? r.endSeq))
+      assert.equal(
+        beginOpts?.throughSeq,
+        maxRun4End,
+        `多段写入首次申请许可的 throughSeq 必须覆盖整批最大 endSeq (${maxRun4End})，实际=${beginOpts?.throughSeq}`
+      )
       assert.equal(res.reason, 'memu_busy')
     }
 
@@ -945,7 +1027,7 @@ test('Audit-P2: memu-fork-* 手动/遮蔽全入口拦截 + curation beforeWrite 
           type: 'tool/result',
           data: {
             turn: 0,
-            step: 1,
+            step: 9,
             role: 'tool',
             toolCallId: 'tc-single-1',
             name: 'read_file',
@@ -1028,7 +1110,7 @@ test('Audit-P2: memu-fork-* 手动/遮蔽全入口拦截 + curation beforeWrite 
       assert.equal((await runCurationCycleForSession({}, forkSession, { dshHome: tmp, configPath, forceRun: true })).reason, 'memu_internal_session')
     }
 
-    // 6) 第二轮盲审 P1-4：sync_identity_head 在 beforeWrite 拒写时绝不误置 armed，保持 pending 留待下轮重试
+    // 6) 第二轮盲审 P1-4：sync_identity_head 在 beforeWrite 拒写时透传 throughSeq 且绝不误置 armed
     {
       const curDir = path.join(tmp, 'curations-sync-head')
       const events = [
@@ -1040,6 +1122,7 @@ test('Audit-P2: memu-fork-* 手动/遮蔽全入口拦截 + curation beforeWrite 
       const curCfg = { ...loadConfig(configPath), curatePolicy: 'auto' }
       const reqRes = requestSyncIdentityHead(curDir, session.id, events, curCfg, { reason: 'refresh' })
       assert.equal(reqRes.ok, true, `requestSyncIdentityHead failed: ${JSON.stringify(reqRes)}`)
+      let capturedBeforeWriteOpts = null
       const denied = await applyPendingCurationsForSession({
         session,
         sessionId: session.id,
@@ -1047,28 +1130,43 @@ test('Audit-P2: memu-fork-* 手动/遮蔽全入口拦截 + curation beforeWrite 
         config: curCfg,
         curationDir: curDir,
         appendTombstone: async () => ({ appended: true }),
-        memu: { fold: { beforeWrite: async () => ({ ok: false, reason: 'memu_busy' }), recordWrite: () => {} } },
+        memu: {
+          fold: {
+            beforeWrite: async (opts) => {
+              capturedBeforeWriteOpts = opts
+              return { ok: false, reason: 'memu_busy' }
+            },
+            recordWrite: () => {},
+          },
+        },
       })
       assert.equal(denied.identityHeadArmed, false, 'beforeWrite 拒写时绝不得置为 armed')
+      assert.equal(capturedBeforeWriteOpts?.throughSeq, 2, 'sync_identity_head 必须传 throughSeq=2')
       const stAfterDeny = loadCurationState(curDir, session.id)
       assert.equal(stAfterDeny.pendingSyncIdentityHead?.status, 'pending')
     }
 
-    // 7) 第二轮盲审 P2-2：zstd 帧索引遇 0 字节空帧不撕裂跨帧折行，且近期写入（ageMs < 25）校验头哈希可复用缓存
+    // 7) 第二轮盲审 P2-2 + 同毫秒原地覆写防护：0 字节空帧不撕裂跨帧折行 + 单行 >512B 后置 "seq" 识别 + ageMs<25 不返回脏缓存
     if (typeof zlib.zstdCompressSync === 'function') {
       clearZstdFrameIndexCache()
       const zPath = path.join(tmp, 'empty-frame-split.jsonl.zstd')
+      const longPad = 'P'.repeat(600)
       const f1 = zlib.zstdCompressSync(Buffer.from('{"seq":1,"type":"user/message","data":{"content":"part1'))
       const fEmpty = zlib.zstdCompressSync(Buffer.alloc(0))
-      const f2 = zlib.zstdCompressSync(Buffer.from('part2"}}\n{"seq":2,"type":"user/message","data":{"content":"ok"}}\n'))
+      const f2 = zlib.zstdCompressSync(
+        Buffer.from(`part2"}}\n{"type":"user/message","pad":"${longPad}","seq":2,"data":{"content":"late-seq"}}\n`)
+      )
       fs.writeFileSync(zPath, Buffer.concat([f1, fEmpty, f2]))
       const idx1 = getOrUpdateZstdFrameIndexSync(zPath)
       assert.ok(idx1 && idx1.frames.length === 3)
       assert.equal(idx1.frames[1].cleanBoundary, false, '夹在跨帧折行中的 0 字节空帧不得误标 cleanBoundary=true')
-      const idx2 = getOrUpdateZstdFrameIndexSync(zPath)
-      assert.equal(idx2, idx1, '刚写入不久但内容/头哈希未变的文件应命中帧索引缓存')
+      assert.equal(idx1.frames[2].maxSeq, 2, '单行 >512B 且 "seq" 在 512 字节后时仍必须准确提取 maxSeq=2')
       const ranged = readZstdSeqRangeSync(zPath, 1, 2)
       assert.ok(ranged && ranged.some((ev) => JSON.stringify(ev).includes('part1part2')))
+      assert.ok(ranged && ranged.some((ev) => ev.seq === 2 && ev.data?.content === 'late-seq'))
+      // 同毫秒（ageMs < 25）原地覆写同尺寸但后半段不同内容：不得命中脏缓存
+      const idxFresh = getOrUpdateZstdFrameIndexSync(zPath)
+      assert.notEqual(idxFresh, idx1, 'ageMs < 25 窗口内不得盲目复用旧帧索引，防止同 tick 原地覆写脏读')
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

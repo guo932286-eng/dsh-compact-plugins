@@ -306,12 +306,21 @@ function normalizeRow(raw, workspace, archivedIds) {
     raw.session?.agentPreset,
     raw.session?.header?.agentPreset
   )
-  const effectiveHeader =
+  const baseHeader =
     header && typeof header === 'object'
       ? header
       : raw.session?.header && typeof raw.session.header === 'object'
         ? raw.session.header
         : null
+  const extraHeader = {}
+  if (typeof raw.consolidationFork === 'boolean') extraHeader.consolidationFork = raw.consolidationFork
+  if (typeof raw.memoryOwnerSessionId === 'string' && raw.memoryOwnerSessionId) {
+    extraHeader.memoryOwnerSessionId = raw.memoryOwnerSessionId
+  }
+  const effectiveHeader =
+    baseHeader || Object.keys(extraHeader).length > 0
+      ? { ...(baseHeader || {}), ...extraHeader }
+      : null
   return {
     sessionId,
     title: firstStr(
@@ -449,7 +458,7 @@ export async function listSessions(ctx, options = {}) {
       if (existing.archived) continue
       const needRoute = !(existing.provider && existing.model)
       const needTitle = !existing.title
-      const needMeta = !existing.agentPreset && !existing.header
+      const needMeta = !existing.agentPreset || !existing.header
       if (!needRoute && !needTitle && !needMeta && typeof titleService?.get !== 'function') continue
       try {
         const live = getLiveSessionById(sessionsService, id)
@@ -457,7 +466,11 @@ export async function listSessions(ctx, options = {}) {
 
         const nextAgentPreset =
           existing.agentPreset || firstStr(live.agentPreset, live.header?.agentPreset)
-        const nextHeader = existing.header || (live.header && typeof live.header === 'object' ? live.header : null)
+        const liveHeader = live.header && typeof live.header === 'object' ? live.header : null
+        const nextHeader =
+          liveHeader && existing.header
+            ? { ...liveHeader, ...existing.header }
+            : existing.header || liveHeader
 
         let nextTitle = existing.title
         if (titleService && typeof titleService.get === 'function') {

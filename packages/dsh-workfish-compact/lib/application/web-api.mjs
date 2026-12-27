@@ -390,6 +390,7 @@ async function acquireWritableSession(ctx, rawSessionId, options = {}) {
 
 async function loadReadOnlySessionSnapshot(ctx, rawSessionId, options = {}) {
   const dshHome = resolveDshHome(ctx, options?.dshHome)
+  const cfg = loadConfig(resolveConfigPath(ctx, { ...options, dshHome }))
   const live = findLiveSession(ctx, rawSessionId)
   let events = null
   if (live) {
@@ -399,7 +400,11 @@ async function loadReadOnlySessionSnapshot(ctx, rawSessionId, options = {}) {
       rawSessionId,
       options?.getEvents,
       dshHome,
-      options
+      {
+        ...options,
+        keepRecentTurns: options?.keepRecentTurns ?? cfg.keepRecentTurns,
+        contextPercentGraceTurns: options?.contextPercentGraceTurns ?? cfg.contextPercentGraceTurns,
+      }
     )
   } else {
     if (typeof options?.getEvents === 'function') {

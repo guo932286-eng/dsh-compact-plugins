@@ -886,6 +886,10 @@ export async function applyPendingCurationsForSession({
   let rewritesApplied = 0
   const remainingRewrites = state.pendingRewrites.filter((r) => r.status !== 'pending')
 
+  const maxPlannedRewriteSeq = readyRewrites.reduce(
+    (m, r) => Math.max(m, Number.isSafeInteger(r?.targetSeq) ? r.targetSeq : 0),
+    0
+  )
   let memuDenied = false
   for (let rwIdx = 0; rwIdx < readyRewrites.length; rwIdx += 1) {
     const rw = readyRewrites[rwIdx]
@@ -896,7 +900,9 @@ export async function applyPendingCurationsForSession({
       continue
     }
     if (memu?.fold) {
-      const permit = await memu.fold.beforeWrite({ throughSeq: rw.targetSeq })
+      const permit = await memu.fold.beforeWrite({
+        throughSeq: Math.max(maxPlannedRewriteSeq, Number(rw.targetSeq) || 0),
+      })
       if (!permit?.ok) {
         log?.(`MemU 折叠许可未获批（${permit?.reason || 'denied'}），归队剩余重写并中止本轮`)
         memuDenied = true
@@ -979,9 +985,15 @@ export async function applyPendingCurationsForSession({
           trailingSysNodes.push(ev)
         }
       }
+      const maxTrailingSysSeq = trailingSysNodes.reduce(
+        (m, ev) => Math.max(m, Number.isSafeInteger(ev?.seq) ? ev.seq : 0),
+        0
+      )
       for (const sysEv of trailingSysNodes) {
         if (memu?.fold) {
-          const permit = await memu.fold.beforeWrite({ throughSeq: sysEv.seq })
+          const permit = await memu.fold.beforeWrite({
+            throughSeq: Math.max(maxTrailingSysSeq, Number(sysEv.seq) || 0),
+          })
           if (!permit?.ok) {
             log?.(`sync_identity_head 遭 MemU 折叠许可拒绝（${permit?.reason || 'denied'}），保持 pending 留待下轮重试`)
             syncAbortedByMemu = true
@@ -1317,13 +1329,21 @@ export async function foldCurationWakeTurn({
     summaryNote ? `${summaryNote}（整理过程已收起）` : '已完成一次静默记忆自理（整理过程已收起）'
   }`
 
+  const maxWakeFoldSeq = segments.reduce((m, seg) => {
+    for (const ev of seg) {
+      if (Number.isSafeInteger(ev?.seq) && ev.seq > m) m = ev.seq
+    }
+    return m
+  }, 0)
   let foldedCount = 0
   for (let i = 0; i < segments.length; i += 1) {
     const balanced = trimBalancedRunEvents(segments[i])
     if (balanced.length === 0) continue
     const seqs = balanced.map((e) => e.seq).sort((a, b) => a - b)
     if (memu?.fold) {
-      const permit = await memu.fold.beforeWrite({ throughSeq: seqs[seqs.length - 1] })
+      const permit = await memu.fold.beforeWrite({
+        throughSeq: Math.max(maxWakeFoldSeq, seqs[seqs.length - 1]),
+      })
       if (!permit?.ok) break
     }
     const tomb =

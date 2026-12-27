@@ -25,7 +25,7 @@ function resolveInstalledMemuSeedPath() {
   return candidates.find((p) => fs.existsSync(p)) || ''
 }
 
-test('可选本机集成：验证策略 B 折叠后原始日志仍可被已安装 dsh-memu-memory seed.js 完整读取（未装自动 skip）', async (t) => {
+test('可选本机集成：验证 consolidationEligible=false 折叠后原始日志仍可被已安装 dsh-memu-memory seed.js 完整读取（未装自动 skip）', async (t) => {
   const seedPath = resolveInstalledMemuSeedPath()
   if (!seedPath) {
     t.skip('未检测到本机安装的 dsh-memu-memory seed.js，跳过可选本机集成验证')
@@ -41,7 +41,7 @@ test('可选本机集成：验证策略 B 折叠后原始日志仍可被已安�
   try {
     const cfgPath = path.join(tmp, 'config.json')
     saveConfig(
-      { enabled: true, thresholdChars: 400, keepRecentTurns: 1, minBatchChars: 0, minBatchTurns: 0, useLlm: false },
+      { enabled: true, thresholdChars: 400, memuEmergencyPercent: 500, keepRecentTurns: 1, minBatchChars: 0, minBatchTurns: 0, useLlm: false },
       cfgPath
     )
     const rawEvents = []
@@ -75,6 +75,8 @@ test('可选本机集成：验证策略 B 折叠后原始日志仍可被已安�
       version: MEMU_COORDINATION_VERSION,
       getSessionSyncState: () => ({
         bound: true,
+        memoryActive: false,
+        consolidationEligible: false,
         checkedThroughSeq: null,
         pendingThroughSeq: null,
         consolidating: { active: false },
@@ -104,7 +106,7 @@ test('可选本机集成：验证策略 B 折叠后原始日志仍可被已安�
     const seeded = seedMod.compactSeedEvents(combined, { fromSeq: 0, toSeq: seq })
     const seededEvents = Array.isArray(seeded) ? seeded : (seeded?.events || [])
     const humanCount = seededEvents.filter((e) => e.type === 'user/message' && e.data?.source?.kind === 'user').length
-    assert.equal(humanCount, 4, 'MemU seed.js 在策略 B 折叠后仍必须完整读出全部 4 轮真人原话')
+    assert.equal(humanCount, 4, 'MemU seed.js 在 consolidationEligible=false 折叠后仍必须完整读出全部 4 轮真人原话')
     assert.equal(
       seededEvents.some((e) => String(e.data?.source?.kind || '').startsWith('plugin:')),
       false,
