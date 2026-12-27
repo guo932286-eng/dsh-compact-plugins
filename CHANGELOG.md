@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-27（v1.2.2）
+
+- **双插件统一升级至 `dsh-companion-compact@0.4.2` / `dsh-workfish-compact@0.4.2`（热修：`dsh-memu-memory@1.6.4` 未建游标死锁解除 + `memu-fork-*` 拦截 + Cordis `4.2.1` 未注入服务读取修复）**：
+  - **H1 · 解除 MemU 1.6.4 未初始化游标永久等待**：
+    - `dsh-memu-memory@1.6.4` 默认新会话关闭记忆（`newSessionDefault: 'off'`），但仍会创建 `bound: true` 且 `checkedThroughSeq: null` 的空绑定记录。经验证 MemU 整理种子始终读取原始事件日志并过滤 `plugin:*` 墓碑，因此当 `checkedThroughSeq === null && pendingThroughSeq === null` 时（且兼容未来 MemU 的 `memoryActive === false` 信号），不再永久 `memu_cursor_wait` 阻塞压缩，同时保留外部折叠租约以防并发撞车；若存在未完成整理游标 `pendingThroughSeq`，仍严格保守让路；
+    - 对齐 MemU 1.6.4 默认租约时长（`300_000 ms` / 5 分钟）与提前续期阈值（`60_000 ms`），`recordWrite` 兼容提取 `ev.data.id` 与 `ev.data.message.id`。
+  - **H2 · 拦截 `memu-fork-*` 派生整理预设**：
+    - `isMemuInternalSession()` 新增匹配 `agentPreset` / `header.agentPreset` 的 `^memu-fork-` 前缀，并在 `runtime.mjs` 与 `index.js` 所有 `matchTargetSession()` 入口透传 `header` 与 `agentPreset`，杜绝压缩误触 MemU 1.6.4 派生整理子会话。
+  - **H3 · 修复 Cordis `4.2.1` 未 `inject` 服务直读崩溃（全仓 13 处清零）**：
+    - 双包新增 `lib/core/service-compat.mjs`（`safeGetService(ctx, name)`，优先走无需 `inject` 的 `ctx.get(name)`），全面替换 `runtime.mjs`、`curation.mjs`（含 `agent?.ctx?.tools`）、`index.js` 定时调度器与 `native-panel.mjs` 中的未注入直读，彻底解决 DSH `0.3.0-rc.2` 下冷读会话崩溃、`tokenMeter` 恒空、定时自理静默停摆与唤醒失效问题。
+  - **验证**：双包全量单测 + 策略 B 正反例契约测试 + 真实 Cordis 4.2.1 严格代理回归全绿。
+
 ## 2026-12-22（v1.2.1）
 
 - **双插件统一升级至 `dsh-companion-compact@0.4.1` / `dsh-workfish-compact@0.4.1`（全面适配 `dsh-memu-memory@1.6.x` 与 DSH `0.3.0-rc.2`）**：
