@@ -605,7 +605,17 @@ test('MemU 1.6.x 适配：剥离 <memory-working>/<memory-continuity>/<memory-re
     assert.equal(gate.reason, 'memu_internal_session')
   }
 
-  // 3) 旧版兜底同样识别 1.6.x binding.memoryOwnerSessionId
+  // 3) 派生整理预设 memu-fork-* 在 isMemuInternalSession 与 matchTargetSession 中均被拦截
+  assert.equal(isMemuInternalSession('session-random-fork-1', { agentPreset: 'memu-fork-123' }), true)
+  assert.equal(isMemuInternalSession('session-random-fork-2', { header: { agentPreset: 'memu-fork-abc' } }), true)
+  const mFork = matchTargetSession(
+    { sessionId: 'session-random-fork-3', cwd: '/tmp/any', agentPreset: 'memu-fork-xyz' },
+    { targetMode: 'all' }
+  )
+  assert.equal(mFork.matched, false)
+  assert.equal(mFork.reason, 'memu_internal_session')
+
+  // 4) 旧版兜底同样识别 1.6.x binding.memoryOwnerSessionId
   const dir = tmpDir()
   try {
     fs.writeFileSync(

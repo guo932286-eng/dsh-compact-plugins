@@ -109,6 +109,7 @@ export function normalizeSid(sid) {
 }
 
 const MEMU_INTERNAL_SID_RE = /^memu-(?:worker|fork|consolidate|maintenance)-/i
+const MEMU_INTERNAL_PRESET_RE = /^memu-fork-/i
 
 /**
  * 判定会话是否为 dsh-memu-memory 内部后台整理/维护专用会话（严禁纳入短期压缩）。
@@ -116,13 +117,16 @@ const MEMU_INTERNAL_SID_RE = /^memu-(?:worker|fork|consolidate|maintenance)-/i
 export function isMemuInternalSession(sessionId, raw = null) {
   const sid = normalizeSid(sessionId || raw?.sessionId || raw?.id || raw?.header?.id || '')
   if (sid && MEMU_INTERNAL_SID_RE.test(sid)) return true
-  if (
-    raw &&
-    (raw.consolidationFork === true ||
+  if (raw) {
+    const preset = String(raw.agentPreset || raw.header?.agentPreset || '').trim()
+    if (preset && MEMU_INTERNAL_PRESET_RE.test(preset)) return true
+    if (
+      raw.consolidationFork === true ||
       raw.header?.consolidationFork === true ||
-      Boolean(raw.memoryOwnerSessionId))
-  ) {
-    return true
+      Boolean(raw.memoryOwnerSessionId)
+    ) {
+      return true
+    }
   }
   return false
 }
@@ -1034,16 +1038,17 @@ export function discoverCompanionSessions(options = {}) {
 }
 
 export function matchTargetSession(
-  { sessionId, cwd = '' } = {},
+  sessionInfo = {},
   rawConfig = {},
   discoveryOptions = {}
 ) {
+  const { sessionId, cwd = '' } = sessionInfo || {}
   const config = normalizeConfig(rawConfig)
   const sid = normalizeSid(sessionId)
   if (!sid) {
     return { matched: false, reason: 'missing_session_id', sources: [] }
   }
-  if (isMemuInternalSession(sid)) {
+  if (isMemuInternalSession(sid, sessionInfo)) {
     return { matched: false, reason: 'memu_internal_session', sources: [] }
   }
 

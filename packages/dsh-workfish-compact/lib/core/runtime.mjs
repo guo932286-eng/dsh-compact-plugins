@@ -729,7 +729,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
         matchReason = 'manual_trigger'
       } else {
         const match = matchTargetSession(
-          { sessionId, cwd },
+          { sessionId, cwd, header: session?.header, agentPreset: session?.agentPreset },
           effectiveConfig,
           {
             ctx,
@@ -1142,7 +1142,10 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
       if (!effectiveConfig.enabled || !effectiveConfig.coldArchiveEnabled) {
         return { executed: false, reason: 'cold_archive_disabled', archives: [], tombstones: [] }
       }
-      const match = matchTargetSession({ sessionId, cwd }, effectiveConfig, {
+      const match = matchTargetSession(
+        { sessionId, cwd, header: session?.header, agentPreset: session?.agentPreset },
+        effectiveConfig,
+        {
         ctx,
         dshHome,
         fishHomeDir: options.fishHomeDir,
@@ -1437,7 +1440,7 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
         }
       } else {
         const match = matchTargetSession(
-          { sessionId, cwd },
+          { sessionId, cwd, header: session?.header, agentPreset: session?.agentPreset },
           effectiveConfig,
           {
             ctx,
@@ -1958,7 +1961,10 @@ export async function runCurationCycleForSession(ctx, session, options = {}) {
       return { executed: false, reason: 'host_compaction_active' }
     }
 
-    const match = matchTargetSession({ sessionId, cwd }, effectiveConfig, {
+    const match = matchTargetSession(
+      { sessionId, cwd, header: session?.header, agentPreset: session?.agentPreset },
+      effectiveConfig,
+      {
       ctx,
       dshHome,
       fishHomeDir: options.fishHomeDir,

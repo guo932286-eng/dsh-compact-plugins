@@ -636,7 +636,12 @@ export function createConfigToolDefinition({
         const discovery = discoverCompanionSessions({ ctx, dshHome: effDshHome })
         const match = callerSid
           ? matchTargetSession(
-              { sessionId: callerSid, cwd: callerCwd },
+              {
+                sessionId: callerSid,
+                cwd: callerCwd,
+                header: callerSession?.header,
+                agentPreset: callerSession?.agentPreset,
+              },
               config,
               { ctx, dshHome: effDshHome, discovery }
             )
@@ -1567,7 +1572,12 @@ export function apply(ctx, options = {}) {
               const sid = resolveSessionId(sess) || normSid
               if (!normSid || inFlightSessions.has(normSid) || activeWakeTurns.has(normSid)) continue
               const match = matchTargetSession(
-                { sessionId: sid, cwd: resolveSessionCwd(sess) },
+                {
+                  sessionId: sid,
+                  cwd: resolveSessionCwd(sess),
+                  header: sess?.header,
+                  agentPreset: sess?.agentPreset,
+                },
                 cfg,
                 { ctx, dshHome: effDshHome }
               )
