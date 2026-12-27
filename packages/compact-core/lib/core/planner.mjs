@@ -491,7 +491,7 @@ export function planCompaction(events = [], rawConfig = {}, planOptions = {}) {
     .filter((e) => e && typeof e.seq === 'number')
     .sort((a, b) => a.seq - b.seq)
 
-  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeSurface = getActiveSurfaceEvents(events)
   const activeChars = activeSurface.reduce((sum, e) => sum + getEventCharLength(e), 0)
 
   // 扫描并分组连续历史摘要：就地去噪、合并相邻空壳摘要、补齐来源标签（零 LLM、不重压原对话）
@@ -1959,7 +1959,7 @@ export function planColdArchive(events = [], rawConfig = {}, planOptions = {}) {
   const sorted = [...events]
     .filter((e) => e && typeof e.seq === 'number')
     .sort((a, b) => a.seq - b.seq)
-  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeSurface = getActiveSurfaceEvents(events)
 
   const cutoffSeq = computeCutoffSeq(sorted, config.keepRecentTurns)
   let cutoffSurfaceIdx = activeSurface.length
@@ -2443,7 +2443,7 @@ export function inspectSessionSurface(events = [], rawConfig = {}, inspectOption
     .filter((e) => e && typeof e.seq === 'number')
     .sort((a, b) => a.seq - b.seq)
 
-  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeSurface = getActiveSurfaceEvents(events)
   const activeChars = activeSurface.reduce((sum, e) => sum + getEventCharLength(e), 0)
   const activeReasoningChars = activeSurface.reduce(
     (sum, e) => sum + (e.type === 'assistant/message' ? extractAssistantReasoningText(e).length : 0),

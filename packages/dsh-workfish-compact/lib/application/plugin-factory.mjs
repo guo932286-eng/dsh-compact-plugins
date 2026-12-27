@@ -156,7 +156,7 @@ export const COMPACT_CONFIG_SCHEMA = Object.freeze({
         'self_check',
       ],
       description:
-        '操作类型：status 查看状态，on/off 开关，bind/unbind 绑定或排除会话，bind_workdir/unbind_workdir 绑定或移除目录，set 修改参数，compact_now 排队立即压缩当前会话，recall 按 seq 区间或关键词只读回查当前会话被折叠的历史原话，archive_list/archive_read 查阅冷归档，curate_list 查看当前钉住的原话、旧摘要目录与开头身份快照漂移状态，pin/unpin 钉住或松开想保留原文的对话区间，rewrite_summary 用自然平实口吻重写某条旧摘要墓碑（禁止改动真人原话），mark_foldable 标记已翻篇片段并附 summaryHint 指导压缩，sync_identity_head 申请在下一轮由宿主将最新身份同步覆写至开头 node 0，self_check 只读无 Token 消耗的插件体检。',
+        '操作类型：status 查看状态，on/off 开关，bind/unbind 绑定或排除会话，bind_workdir/unbind_workdir 绑定或移除目录，set 修改参数，compact_now 排队立即压缩当前会话，mask_now 立即执行 0-Token 观察遮蔽与历史 phone-skills 剥离，recall 按 seq 区间或关键词只读回查当前会话被折叠的历史原话，archive_list/archive_read 查阅冷归档，curate_list 查看当前钉住的原话、旧摘要目录与开头身份快照漂移状态，pin/unpin 钉住或松开想保留原文的对话区间，rewrite_summary 用自然平实口吻重写某条旧摘要墓碑（禁止改动真人原话），mark_foldable 标记已翻篇片段并附 summaryHint 指导压缩，sync_identity_head 申请在下一轮由宿主将最新身份同步覆写至开头 node 0，self_check 只读无 Token 消耗的插件体检。',
     },
     ...(PRESET.supportProfiles
       ? {
@@ -211,7 +211,7 @@ export const COMPACT_CONFIG_SCHEMA = Object.freeze({
     },
     thresholdChars: {
       type: 'integer',
-      description: '触发折叠的活跃 surface 字符数阈值（默认 70000，最小 100；当开启百分比水位且具备真实窗口采样时作为兜底）。',
+      description: `触发折叠的活跃 surface 字符数阈值（默认 ${PRESET.defaultThresholdChars}，最小 100；当开启百分比水位且具备真实窗口采样时作为兜底）。`,
     },
     thresholdContextPercent: {
       type: 'integer',
@@ -292,8 +292,7 @@ export const COMPACT_CONFIG_SCHEMA = Object.freeze({
     },
     useLlm: {
       type: 'boolean',
-      description:
-        '摘要路径总控开关：是否启用原生模型生成摘要（默认 true；设为 false 时直接走本地规则，summaryPrompt、工具精华/锚点补漏与模型路由项不生效，本地摘要信息量改由 maxSummaryChars 控制）。',
+      description: PRESET.useLlmDescription,
     },
     maxRunsPerTurn: {
       type: 'integer',
@@ -458,6 +457,8 @@ export const COMPACT_OUTPUT_SCHEMA = Object.freeze({
         known: { type: 'boolean' },
         bound: { type: 'boolean' },
         internal: { type: 'boolean' },
+        memoryActive: { type: 'boolean' },
+        consolidationEligible: { type: 'boolean' },
         checkedThroughSeq: { type: 'integer' },
         pendingThroughSeq: { type: 'integer' },
         consolidating: { type: 'boolean' },
@@ -1745,10 +1746,34 @@ export function apply(ctx, options = {}) {
       const effConfigPath = resolveConfigPath(ctx, { ...options, dshHome: effDshHome })
       const cfg = loadConfig(effConfigPath)
       if (!cfg.enabled || cfg.autoCompact === false) return invokeNext()
+      // 严守目标作用域：绝不越权改写排除会话、非目标会话或未显式白名单的 subagent
+      if (cfg.excludeSessionIds.includes(normSid)) return invokeNext()
+      const sessOrigin = session?.header?.origin
+      if (sessOrigin === 'subagent' && !cfg.sessionIds.includes(normSid)) return invokeNext()
+      if (!options.forceTargetMatch) {
+        const targetMatch = matchTargetSession(
+          {
+            sessionId: sid,
+            cwd: resolveSessionCwd(session),
+            header: session?.header,
+            agentPreset: session?.agentPreset,
+          },
+          cfg,
+          {
+            ctx,
+            dshHome: effDshHome,
+            fishHomeDir: options.fishHomeDir,
+            perchHomeDir: options.perchHomeDir,
+            homeJsonPath: options.homeJsonPath,
+            lockJsonPath: options.lockJsonPath,
+          }
+        )
+        if (!targetMatch.matched) return invokeNext()
+      }
       if (inFlightSessions.has(normSid)) return invokeNext()
       inFlightSessions.add(normSid)
       try {
-        // 1) 若当前处于少轮长工具链爆窗，先尝试 0-Token 观察遮蔽减压（emergency fail-open）
+        // 1) 若当前处于少轮长工具链爆窗，先尝试 0-Token 观察遮蔽减压（保护线前）
         let freedByMask = false
         if (cfg.observationMaskingEnabled === true) {
           try {
@@ -1792,6 +1817,24 @@ export function apply(ctx, options = {}) {
             signal: norm?.signal,
             llm: options.llm ?? llmRef.current,
           })
+        }
+        // 单轮（仅 1 个 open turn）爆窗时常规压缩无历史轮可折，回落至步间 0-Token 观察遮蔽自救
+        if (!norm?.signal?.aborted && !res?.executed && !freedByMask && cfg.observationMaskingEnabled === true) {
+          try {
+            const inTurnRes = await runInTurnObservationMaskingForSession(ctx, session, {
+              ...options,
+              inFlightSessions,
+              lockHeldByCaller: true,
+              forceTrigger: true,
+              minStepsBehind: 0,
+              protectRecentErrors: 1,
+            })
+            if (inTurnRes?.executed && Number(inTurnRes?.savedChars) >= 2000) {
+              freedByMask = true
+            }
+          } catch {
+            // fail-open
+          }
         }
         if (!norm?.signal?.aborted && (res?.executed === true || freedByMask)) {
           overflowRecoveries.set(normSid, (overflowRecoveries.get(normSid) ?? 0) + 1)

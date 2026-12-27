@@ -81,7 +81,7 @@ async function main() {
       tag_name: tag,
       name: title,
       body,
-      target_commitish: 'main',
+      target_commitish: String(process.env.RELEASE_TARGET_COMMITISH || tag).trim(),
       prerelease: false,
     })
     console.log(`[gitee-release] Created new Gitee release #${release.id}`)

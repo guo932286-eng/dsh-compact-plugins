@@ -10,7 +10,11 @@
  */
 
 import { FAST_SURFACE_NODES_SYMBOL } from './event-model.mjs'
-import { isDropCarrier, isOwnTombstone } from './rules.mjs'
+import { hasActiveHostCompaction, isDropCarrier, isDropTombstone, isOwnTombstone } from './rules.mjs'
+
+function isSummaryTombstone(ev) {
+  return isOwnTombstone(ev) && !isDropTombstone(ev)
+}
 
 const DEFAULT_MAX_TAIL_SCAN = 6000
 
@@ -53,7 +57,8 @@ export function inspectLiveSessionFastState(session, maxScan = DEFAULT_MAX_TAIL_
     }
     if (!compactionKnown) {
       if (ev.type === 'compaction/start') {
-        hasActiveCompaction = latestEndSeedSeq === -1 || latestEndSeedSeq <= ev.seq
+        const afterSeed = latestEndSeedSeq === -1 || latestEndSeedSeq <= ev.seq
+        hasActiveCompaction = afterSeed && hasActiveHostCompaction([ev])
         compactionKnown = true
       } else if (ev.type === 'compaction/end') {
         hasActiveCompaction = false
@@ -75,7 +80,7 @@ export function inspectLiveSessionFastState(session, maxScan = DEFAULT_MAX_TAIL_
       const cw = ev?.data?.contextWindow ?? ev?.contextWindow
       if (Number.isFinite(cw) && cw > 0) contextWindow = Math.round(cw)
     }
-    if (lastOwnCompactSeq === -1 && isOwnTombstone(ev)) {
+    if (lastOwnCompactSeq === -1 && isSummaryTombstone(ev)) {
       lastOwnCompactSeq = ev.seq
     }
 
@@ -84,15 +89,14 @@ export function inspectLiveSessionFastState(session, maxScan = DEFAULT_MAX_TAIL_
     }
   }
 
-  // 若最近 6000 事件内无本插件墓碑，补扫当前活跃 surface.nodes（通常数十至数百条）避免返回 -1
+  // 若最近 6000 事件内无本插件摘要墓碑，全扫当前活跃 surface.nodes 取最大 seq（兼容非单调原位替换）
   if (lastOwnCompactSeq === -1 && Array.isArray(session.surface?.nodes)) {
     const nodes = session.surface.nodes
     for (let i = nodes.length - 1; i >= 0; i -= 1) {
       try {
         const ev = session.eventAt(nodes[i])
-        if (ev && isOwnTombstone(ev)) {
+        if (ev && isSummaryTombstone(ev) && ev.seq > lastOwnCompactSeq) {
           lastOwnCompactSeq = ev.seq
-          break
         }
       } catch {
         // ignore
@@ -123,7 +127,12 @@ export function buildFastSessionEventView(session, options = {}) {
     4,
     Number.isFinite(options?.keepRecentTurns) ? Math.floor(options.keepRecentTurns) : 8
   )
-  const neededTurns = keepRecentTurns + Math.max(6, Number(options?.extraTurns || 12))
+  const graceTurns =
+    Number.isFinite(options?.contextPercentGraceTurns) && options.contextPercentGraceTurns > 0
+      ? Math.floor(options.contextPercentGraceTurns)
+      : 0
+  const neededTurns =
+    keepRecentTurns + Math.max(6, Number(options?.extraTurns || 12), graceTurns + 2)
   const maxTailScan = Math.max(
     1000,
     Number.isFinite(options?.maxTailScan) ? Math.floor(options.maxTailScan) : DEFAULT_MAX_TAIL_SCAN
@@ -212,7 +221,7 @@ export function buildFastSessionEventView(session, options = {}) {
       if (!seenLastOwnCompact || turnEndsSeen <= neededTurns) {
         addEv(ev)
       }
-    } else if (isOwnTombstone(ev)) {
+    } else if (isSummaryTombstone(ev)) {
       addEv(ev)
       seenLastOwnCompact = true
     }

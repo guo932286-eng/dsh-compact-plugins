@@ -5,8 +5,8 @@
 > 注：`v1.3.0 / 0.5.0` 为内部过渡架构基线，未对外公开发布；社区公开版本线由 `v1.2.2 (0.4.2)` 直接升级至 `v1.4.0 (0.6.0)`。
 
 - **双插件统一升级至 `dsh-companion-compact@0.6.0` / `dsh-workfish-compact@0.6.0`（五层纯净架构 + 原子影子计费 + RFC 8878 帧索引快查 + 动态紧急窗口线 + 五段式增量锚定摘要 + 全面适配 `dsh-memu-memory@1.6.4` 与 DSH `0.3/0.4`）**：
-  - **M0 · 止血与契约补齐**：
-    - 完整吸收 `v1.2.2` 热修（MemU `1.6.4` 策略 B 未建游标不死锁、`memoryActive === false` 向前兼容、5 分钟租约 / 60s 续期、`memu-fork-*` 拦截、Cordis `4.2.1` 全仓 14 处未注入直读清零）；
+  - **M0 · 止血、契约补齐与 MemU 官方 v1 协议对齐**：
+    - 全面按 `dsh-memu-memory` 官方 `memuCoordination` v1 反馈对齐：读取 `consolidationEligible` 与 `memoryActive`（仅当 `consolidationEligible === false` 时按自身水位折叠且仍申请折叠许可并提交结果；旧版缺字段或双空游标不再误放行）；严格落实互斥红线（在途整理/外部折叠或申请许可被拒时，即便记忆关闭或处于紧急水位亦须让路，绝不改走无许可分支）；`beginExternalCompaction` 透传 `throughSeq`，长耗时异步摘要/冷归档写入前重查 `getSessionSyncState`；对齐 5 分钟租约 / 60s 续期、`memu-fork-*` 全入口与 `listSessions` 拦截、Cordis `4.2.1` 全仓 14 处未注入直读清零；
     - 修复冷归档 LLM 印象分支未声明变量 `cleanLlmSummaryOutput`（抽取纯函数 `cleanLlmSummaryText` 并加固本地标题/日期清洗）；
     - 定时自理巡检支持优先接入宿主 `timer` 服务并记录捕获异常日志，杜绝静默吞错。
   - **M1-A · 行为不变的性能与协议加固**：
@@ -16,8 +16,9 @@
   - **M1-B · 动态窗口、防爆断路器、并发摘要与双包分化**：
     - 对照宿主 `dsh-compaction-basic` 公式实现 `computeDynamicMemuEmergencyPercent()` 与 `resolveReservedCompletionTokens()`（并支持 `memuEmergencyContextPercent` 手动覆盖）；
     - 新增 `onAgentRequestFailure` 爆窗自救（每回合最多 1 次、`keepRecentTurns <= 4`）与 `mask_now` 工具动作；
-    - 双作用域 0-Token 观察遮蔽（无 `8,192` 字上限、`头 320 + 尾 240` 摘录、步间断路器单次最多 20 条 / `>= 48,000` 字 / MemU `emergency` fail-open 0 让路），同步修复单条 `recall(seq, seq, includeTools=true)` 工具返回 400 字硬截断缺陷确保 100% 无损回读；
-    - 2 路受控并发流式 LLM 摘要（波次级 MemU 租约续期、`AbortSignal` 取消、禁用降级时按序止步不留断层）；
+    - 双作用域 0-Token 观察遮蔽（无 `8,192` 字上限、`头 320 + 尾 240` 摘录、步间断路器单次最多 20 条 / `>= 48,000` 字，并遵循 MemU 互斥红线），同步修复单条 `recall(seq, seq, includeTools=true)` 工具返回 400 字硬截断缺陷确保 100% 无损回读；
+    - `onAgentRequestFailure` 爆窗自救严守目标作用域（拒改排除会话与未入白名单 `subagent`），并支持单轮 `open turn` 爆窗回落步间 0-Token 观察遮蔽自救；
+    - 2 路受控并发流式 LLM 摘要（首次写入前才申租约、波次间按需续期、`AbortSignal` 取消、禁用降级时按序止步不留断层）；
     - 新增五段式增量锚定摘要开关 `anchoredSummaryEnabled`：**仅 `dsh-workfish-compact` 的 `work` 档默认开启**，`hybrid` 与 `companion` 默认关闭（可按需手动切换）。
   - **M2 · 共享核 `compact-core` 五层单向纯净架构**：
     - 重构为严格五层单向 DAG：`contracts → core → storage → host → application`，`contracts/` 与 `core/` 100% 零 Node I/O；`scripts/check.mjs` 内置五层 DAG 依赖方向门禁，AST 静态审计 0 未声明 / 0 分层违规 / 0 循环依赖。

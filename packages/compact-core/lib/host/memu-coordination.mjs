@@ -64,7 +64,7 @@ export function resolveReservedCompletionTokens({
   model = '',
 } = {}) {
   const cap = Number.isFinite(contextWindow) && contextWindow > 0
-    ? Math.max(1024, Math.floor(contextWindow * 0.25))
+    ? Math.max(1024, Math.floor(contextWindow * 0.5))
     : 65536
   if (Array.isArray(events)) {
     for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -109,7 +109,7 @@ export async function resolveReservedCompletionTokensAsync({
   model = '',
 } = {}) {
   const cap = Number.isFinite(contextWindow) && contextWindow > 0
-    ? Math.max(1024, Math.floor(contextWindow * 0.25))
+    ? Math.max(1024, Math.floor(contextWindow * 0.5))
     : 65536
   if (Array.isArray(events)) {
     for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -160,7 +160,7 @@ export function computeDynamicMemuEmergencyPercent({
   }
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) return null
   const reserved = Math.min(
-    Math.floor(contextWindow * 0.25),
+    Math.floor(contextWindow * 0.5),
     Number.isFinite(reservedCompletionTokens) && reservedCompletionTokens > 0
       ? Math.floor(reservedCompletionTokens)
       : DEFAULT_RESERVED_COMPLETION_TOKENS
@@ -425,10 +425,15 @@ function normalizeServiceState(raw) {
         ? raw.consolidationFork
         : null
   const serviceMemoryActive = typeof raw.memoryActive === 'boolean' ? raw.memoryActive : null
+  const serviceConsolidationEligible =
+    typeof raw.consolidationEligible === 'boolean' ? raw.consolidationEligible : null
   return {
     bound: raw.bound === true,
     ...(serviceInternal !== null ? { internal: serviceInternal } : {}),
     ...(serviceMemoryActive !== null ? { memoryActive: serviceMemoryActive } : {}),
+    ...(serviceConsolidationEligible !== null
+      ? { consolidationEligible: serviceConsolidationEligible }
+      : {}),
     libraryId: typeof raw.libraryId === 'string' ? raw.libraryId : null,
     checkedThroughSeq: isSeq(raw.checkedThroughSeq) ? raw.checkedThroughSeq : null,
     pendingThroughSeq: isSeq(raw.pendingThroughSeq) ? raw.pendingThroughSeq : null,
@@ -514,27 +519,24 @@ export function decideMemuGate(link, sync, { mode = 'auto', config = {}, session
   }
   unknownSince?.delete(sessionKey)
   if (!sync.bound) return pass
-  if (sync.memoryActive === false) return { ...pass, coordinate: false, reason: 'memu_memory_inactive' }
   const coordinate = sync.source === 'service'
+  // 互斥红线：在途整理或已有外部折叠占锁时，任何模式（含紧急保护、即便记忆已关）均须让路
   if (sync.consolidating?.active) {
-    if (mode === 'auto') return { ...pass, proceed: false, reason: 'memu_consolidating' }
-    if (mode === 'manual') return { ...pass, proceed: false, reason: 'memu_consolidating' }
-    return { ...pass, coordinate, reason: 'memu_consolidating_emergency' }
+    return { ...pass, proceed: false, reason: 'memu_consolidating' }
   }
   if (sync.externalFold?.active) {
-    if (mode === 'auto' || mode === 'manual') {
-      return { ...pass, proceed: false, reason: 'memu_external_fold_held' }
-    }
-    return { ...pass, coordinate, reason: 'memu_external_fold_emergency' }
+    return { ...pass, proceed: false, reason: 'memu_external_fold_held' }
   }
   if (mode === 'auto' && config.memuRespectCursor !== false) {
+    // 仅当 MemU 明确返回 consolidationEligible === false（如关闭记忆或仅开全局记忆）时，
+    // 才按自身水位折叠且仍需申请折叠许可并提交结果；旧版 v1 缺失该字段不得当作 false。
+    if (sync.consolidationEligible === false) {
+      return { ...pass, coordinate, cursorCap: null, reason: 'memu_consolidation_ineligible' }
+    }
     if (isSeq(sync.checkedThroughSeq)) {
       return { ...pass, coordinate, cursorCap: sync.checkedThroughSeq, reason: 'cursor_capped' }
     }
-    if (isSeq(sync.pendingThroughSeq)) {
-      return { ...pass, coordinate, cursorCap: -1, reason: 'cursor_capped' }
-    }
-    return { ...pass, coordinate, cursorCap: null, reason: 'cursor_uninitialized_bypass' }
+    return { ...pass, coordinate, cursorCap: -1, reason: 'cursor_capped' }
   }
   return { ...pass, coordinate }
 }
@@ -601,13 +603,38 @@ export function createMemuFoldSession({ link, sessionId, events = [], gate, mode
   let writes = 0
   const status = { coordinated: false, outcome: coordinate ? 'pending' : 'not_coordinated' }
 
-  async function beforeWrite() {
+  async function renewIfNeeded() {
+    if (!coordinate || finished || !token) return { ok: true }
+    const now = nowFn()
+    if (leaseUntil - now < RENEW_MARGIN_MS && typeof service.renewExternalCompaction === 'function') {
+      let res
+      try {
+        res = service.renewExternalCompaction(token, { leaseMs })
+      } catch (err) {
+        res = { ok: false, reasonCode: err?.message ?? 'renew-error' }
+      }
+      if (res?.ok) {
+        leaseUntil = Number(res.leaseUntil) || now + leaseMs
+      } else {
+        say(`折叠许可续期失败（${res?.reasonCode ?? 'unknown'}），停止后续写入`)
+        status.outcome = 'lease_lost'
+        return { ok: false, reason: 'memu_lease_lost' }
+      }
+    }
+    return { ok: true }
+  }
+
+  async function beforeWrite(writeOpts = {}) {
     if (!coordinate || finished) return { ok: true }
     const now = nowFn()
     if (!token) {
+      const throughSeq = isSeq(writeOpts?.throughSeq) ? writeOpts.throughSeq : null
       let res
       try {
-        res = service.beginExternalCompaction(String(sessionId), { leaseMs })
+        res = service.beginExternalCompaction(String(sessionId), {
+          leaseMs,
+          ...(throughSeq !== null ? { throughSeq } : {}),
+        })
       } catch (err) {
         say(`申请折叠许可异常，按 fail-open 继续且不提交通知：${err?.message ?? String(err)}`)
         coordinate = false
@@ -627,32 +654,12 @@ export function createMemuFoldSession({ link, sessionId, events = [], gate, mode
         status.outcome = `begin_${code}`
         return { ok: true }
       }
-      if (mode === 'emergency') {
-        say(`折叠许可被拒（${code}），超紧急水位按 fail-open 继续，本次不提交撤销通知`)
-        coordinate = false
-        status.outcome = `begin_refused_${code}_emergency`
-        return { ok: true }
-      }
+      // 协议红线：许可被拒（含紧急保护）一律本轮让路，绝不改走无许可分支
       status.outcome = `begin_refused_${code}`
       say(`折叠许可被拒（${code}），本轮让路`)
       return { ok: false, reason: `memu_${code.replace(/-/g, '_')}` }
     }
-    if (leaseUntil - now < RENEW_MARGIN_MS && typeof service.renewExternalCompaction === 'function') {
-      let res
-      try {
-        res = service.renewExternalCompaction(token, { leaseMs })
-      } catch (err) {
-        res = { ok: false, reasonCode: err?.message ?? 'renew-error' }
-      }
-      if (res?.ok) {
-        leaseUntil = Number(res.leaseUntil) || now + leaseMs
-      } else {
-        say(`折叠许可续期失败（${res?.reasonCode ?? 'unknown'}），停止后续写入`)
-        status.outcome = 'lease_lost'
-        return { ok: false, reason: 'memu_lease_lost' }
-      }
-    }
-    return { ok: true }
+    return renewIfNeeded()
   }
 
   function recordWrite(tombstone) {
@@ -733,7 +740,11 @@ export function createMemuFoldSession({ link, sessionId, events = [], gate, mode
     get coordinated() {
       return status.coordinated
     },
+    get hasToken() {
+      return Boolean(token)
+    },
     beforeWrite,
+    renewIfNeeded,
     recordWrite,
     finish,
     status,
@@ -749,6 +760,10 @@ export function describeMemuLinkage(link, sync) {
     known: sync ? sync.known !== false : true,
     bound: Boolean(sync?.bound),
     internal: Boolean(sync?.internal),
+    ...(typeof sync?.memoryActive === 'boolean' ? { memoryActive: sync.memoryActive } : {}),
+    ...(typeof sync?.consolidationEligible === 'boolean'
+      ? { consolidationEligible: sync.consolidationEligible }
+      : {}),
     ...(isSeq(sync?.checkedThroughSeq) ? { checkedThroughSeq: sync.checkedThroughSeq } : {}),
     ...(isSeq(sync?.pendingThroughSeq) ? { pendingThroughSeq: sync.pendingThroughSeq } : {}),
     consolidating: Boolean(sync?.consolidating?.active),

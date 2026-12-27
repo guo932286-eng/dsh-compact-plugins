@@ -496,6 +496,7 @@ async function resolveLiveEventsOnly(ctx, session, sessionId, customGetEvents, d
   ) {
     const fast = buildFastSessionEventView(session, {
       keepRecentTurns: options?.keepRecentTurns,
+      contextPercentGraceTurns: options?.contextPercentGraceTurns,
       maxTailScan: options?.maxTailScan,
     })
     if (Array.isArray(fast) && fast.length > 0) {
@@ -944,7 +945,7 @@ export async function applyInPlacePrunesToSession(
       if (!session.surface.nodes.includes(item.targetSeq)) continue
     }
     if (pruneOptions?.memu?.fold) {
-      const permit = await pruneOptions.memu.fold.beforeWrite()
+      const permit = await pruneOptions.memu.fold.beforeWrite({ throughSeq: item.targetSeq })
       if (!permit?.ok) break
     }
     const replaceOpts = {
@@ -994,8 +995,12 @@ export async function runInTurnObservationMaskingForSession(ctx, session, option
   const sessionId = resolveSessionId(session)
   const normSid = normalizeSid(sessionId)
   if (!normSid) return { executed: false, reason: 'missing_session_id', maskedCount: 0, savedChars: 0 }
+  if (isMemuInternalSession(sessionId, session)) {
+    return { executed: false, reason: 'memu_internal_session', maskedCount: 0, savedChars: 0 }
+  }
   const inFlight = getInFlightSet(options)
-  if (inFlight.has(normSid)) {
+  const shouldAcquireLock = options.lockHeldByCaller !== true
+  if (shouldAcquireLock && inFlight.has(normSid)) {
     return { executed: false, reason: 'in_flight', maskedCount: 0, savedChars: 0 }
   }
   const fastState = inspectLiveSessionFastState(session)
@@ -1008,7 +1013,7 @@ export async function runInTurnObservationMaskingForSession(ctx, session, option
     }
   }
 
-  inFlight.add(normSid)
+  if (shouldAcquireLock) inFlight.add(normSid)
   let memu = null
   try {
     const dshHome = resolveDshHome(ctx, options.dshHome)
@@ -1036,12 +1041,25 @@ export async function runInTurnObservationMaskingForSession(ctx, session, option
     const curationState = loadCurationState(curationDir, sessionId)
     const pinnedSeqs = getActivePinnedSeqs(curationState, events)
 
+    let inferredStep = Number.isFinite(options.step) ? Math.floor(options.step) : null
+    if (inferredStep === null && options.forceTrigger === true) {
+      const openSeq = findOpenTurnStartSeq(events)
+      if (openSeq !== null) {
+        const active = getActiveSurfaceEvents(events)
+        let steps = 0
+        for (const ev of active) {
+          if (ev && ev.seq > openSeq && ev.type === 'assistant/message') steps += 1
+        }
+        inferredStep = Math.max(steps + 1, 2)
+      }
+    }
     const planned = planInTurnObservationMasking(events, effectiveConfig, {
-      currentStep: options.step,
+      currentStep: inferredStep ?? options.step,
       minStepsBehind: options.minStepsBehind ?? 3,
       maxItems: options.maxItems ?? DEFAULT_IN_TURN_MAX_ITEMS,
       pinnedSeqs,
       minChars: options.minChars,
+      protectRecentErrors: options.protectRecentErrors,
     })
     if (planned.items.length === 0) {
       return {
@@ -1095,7 +1113,7 @@ export async function runInTurnObservationMaskingForSession(ctx, session, option
       }
     }
 
-    // 阻塞项 3 降级矩阵：步间断路器走 emergency fail-open（尝试申租约；被拒直接放行、让路次数 = 0）
+    // 协议红线：紧急保护只绕过游标，不绕过在途整理/外部折叠互斥
     memu = openMemuGate({
       sessionId,
       events,
@@ -1106,6 +1124,15 @@ export async function runInTurnObservationMaskingForSession(ctx, session, option
       respectCursor: false,
       dbg: () => {},
     })
+    if (memu && !memu.gate.proceed) {
+      return {
+        executed: false,
+        reason: memu.gate.reason,
+        maskedCount: 0,
+        savedChars: 0,
+        inTurnToolChars: planned.inTurnToolChars,
+      }
+    }
 
     const res = await applyInPlacePrunesToSession(
       ctx,
@@ -1124,7 +1151,7 @@ export async function runInTurnObservationMaskingForSession(ctx, session, option
     }
   } finally {
     await finishMemuFold(memu)
-    inFlight.delete(normSid)
+    if (shouldAcquireLock) inFlight.delete(normSid)
   }
 }
 
@@ -1275,11 +1302,48 @@ function openMemuGate({ sessionId, events, config, options, dshHome, mode, respe
     })
     if (sync.source !== 'none') {
       dbg(
-        `MemU 协同: 通道=${sync.source} known=${sync.known} bound=${sync.bound} checked=${sync.checkedThroughSeq ?? '-'} pending=${sync.pendingThroughSeq ?? '-'} 整理中=${Boolean(sync.consolidating?.active)} 模式=${mode} 决策=${gate.reason}${gate.cursorCap !== null ? ` cap=${gate.cursorCap}` : ''}${sync.degraded ? ` degraded=${sync.degraded}` : ''}`
+        `MemU 协同: 通道=${sync.source} known=${sync.known} bound=${sync.bound} eligible=${sync.consolidationEligible ?? '-'} checked=${sync.checkedThroughSeq ?? '-'} pending=${sync.pendingThroughSeq ?? '-'} 整理中=${Boolean(sync.consolidating?.active)} 模式=${mode} 决策=${gate.reason}${gate.cursorCap !== null ? ` cap=${gate.cursorCap}` : ''}${sync.degraded ? ` degraded=${sync.degraded}` : ''}`
       )
     }
     const fold = createMemuFoldSession({ link, sessionId, events, gate, mode, log: dbg })
-    return { link, sync, gate, fold }
+    const revalidate = ({ runEndSeq = null } = {}) => {
+      if (!link?.service) return { ok: true }
+      const freshSync = getMemuSyncState(link, sessionId, {
+        config,
+        dshHome,
+        memuDataDir: options.memuDataDir,
+        nowMs: Date.now(),
+      })
+      if (freshSync.internal) return { ok: false, reason: 'memu_internal_session' }
+      if (Boolean(freshSync.bound) !== Boolean(sync.bound)) {
+        dbg(`MemU 写入前复查：会话绑定状态发生变化（${sync.bound} -> ${freshSync.bound}），跳过旧摘要写入`)
+        return { ok: false, reason: 'memu_state_changed' }
+      }
+      if (!freshSync.bound) return { ok: true }
+      const evalSync = fold.hasToken
+        ? { ...freshSync, externalFold: { active: false, leaseUntil: null, throughSeq: null } }
+        : freshSync
+      const freshGate = decideMemuGate(link, evalSync, {
+        mode,
+        config: respectCursor ? config : { ...config, memuRespectCursor: false },
+        sessionKey: normalizeSid(sessionId),
+        nowMs: Date.now(),
+      })
+      if (!freshGate.proceed) {
+        dbg(`MemU 写入前复查：最新状态要求让路（${freshGate.reason}）`)
+        return { ok: false, reason: freshGate.reason }
+      }
+      if (
+        freshGate.cursorCap !== null &&
+        Number.isSafeInteger(runEndSeq) &&
+        runEndSeq > freshGate.cursorCap
+      ) {
+        dbg(`MemU 写入前复查：游标/资格已收紧（runEnd=${runEndSeq} > cap=${freshGate.cursorCap}），放弃旧摘要写入`)
+        return { ok: false, reason: 'memu_cursor_changed' }
+      }
+      return { ok: true }
+    }
+    return { link, sync, gate, fold, revalidate }
   } catch (err) {
     dbg(`MemU 协同闸门异常（已按未安装处理）：${err?.message ?? String(err)}`)
     return null
@@ -1616,6 +1680,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
                 ignoreDisabled: Boolean(options.forceRun),
                 pinnedSeqs,
                 foldHints: activeFoldHints,
+                contextPressure,
               })
               if (options.autoTrigger && !options.ignoreThreshold && !postPlan.shouldCompact) {
                 return {
@@ -1634,6 +1699,18 @@ export async function runCompactionForSession(ctx, session, options = {}) {
                 let nextRuns = postPlan.runs
                 if (memu && memu.gate.cursorCap !== null) {
                   nextRuns = applyCursorCap(nextRuns, memu.gate.cursorCap)
+                }
+                if (nextRuns.length === 0) {
+                  return {
+                    executed: true,
+                    reason: 'masked_0token_cursor_wait',
+                    maskedCount: masked,
+                    phoneStrippedCount: stripped,
+                    savedChars: st1.savedChars,
+                    plan: postPlan,
+                    tombstones: [],
+                    ...(memu ? { memu: describeMemuLinkage(memu.link, memu.sync) } : {}),
+                  }
                 }
                 selectedRuns = nextRuns
               } else {
@@ -1753,13 +1830,13 @@ export async function runCompactionForSession(ctx, session, options = {}) {
     const precomputedSummaries = new Array(runsToDo.length).fill(null)
 
     if (effectiveSummarizer && runsToDo.length > 1 && LLM_CONCURRENCY > 1) {
-      // 按波次（每波 2 路）受控并发生成摘要：每波前检查取消信号与 MemU 租约续期
+      // 按波次（每波 2 路）受控并发生成摘要：仅在已持租约时波次间按需续期，不在首次落盘前提前空占租约
       for (let waveStart = 0; waveStart < runsToDo.length; waveStart += LLM_CONCURRENCY) {
         if (callerSignal?.aborted) break
-        if (memu?.fold) {
-          const permit = await memu.fold.beforeWrite()
+        if (memu?.fold && typeof memu.fold.renewIfNeeded === 'function') {
+          const permit = await memu.fold.renewIfNeeded()
           if (!permit?.ok) {
-            memuStop = permit?.reason || 'memu_denied'
+            memuStop = permit?.reason || 'memu_lease_lost'
             break
           }
         }
@@ -1895,7 +1972,13 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       }
 
       if (memu) {
-        const permit = await memu.fold.beforeWrite()
+        const runEndSeq = Number.isSafeInteger(run.displayEndSeq) ? run.displayEndSeq : run.endSeq
+        const recheck = memu.revalidate?.({ runEndSeq })
+        if (recheck && !recheck.ok) {
+          memuStop = recheck.reason
+          break
+        }
+        const permit = await memu.fold.beforeWrite({ throughSeq: runEndSeq })
         if (!permit.ok) {
           memuStop = permit.reason
           break
@@ -1997,6 +2080,9 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
 
     if (!normSid) {
       return { executed: false, reason: 'missing_session_id', archives: [], tombstones: [] }
+    }
+    if (isMemuInternalSession(sessionId, session)) {
+      return { executed: false, reason: 'memu_internal_session', archives: [], tombstones: [] }
     }
 
     if (!options.forceTargetMatch && !options.manualTrigger) {
@@ -2194,7 +2280,15 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
       }
 
       if (memu) {
-        const permit = await memu.fold.beforeWrite()
+        const batchEndSeq = Number.isSafeInteger(batch.displayEndSeq)
+          ? batch.displayEndSeq
+          : batch.endSeq
+        const recheck = memu.revalidate?.({ runEndSeq: batchEndSeq })
+        if (recheck && !recheck.ok) {
+          memuStop = recheck.reason
+          break
+        }
+        const permit = await memu.fold.beforeWrite({ throughSeq: batchEndSeq })
         if (!permit.ok) {
           memuStop = permit.reason
           break
@@ -2614,7 +2708,7 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
       }
 
       if (memu) {
-        const permit = await memu.fold.beforeWrite()
+        const permit = await memu.fold.beforeWrite({ throughSeq: seg.endSeq })
         if (!permit.ok) {
           memuStop = permit.reason
           break
@@ -2707,6 +2801,9 @@ export async function commitPendingCurationsOnTurnEnd(ctx, session, options = {}
   const sessionId = resolveSessionId(session)
   const normSid = normalizeSid(sessionId)
   if (!normSid) return { executed: false, reason: 'missing_session_id' }
+  if (isMemuInternalSession(sessionId, session)) {
+    return { executed: false, reason: 'memu_internal_session' }
+  }
 
   const dshHome = resolveDshHome(ctx, options.dshHome)
   const configPath = resolveConfigPath(ctx, { configPath: options.configPath, dshHome })
@@ -2812,6 +2909,9 @@ export async function runCurationCycleForSession(ctx, session, options = {}) {
   const cwd = resolveSessionCwd(session)
   const normSid = normalizeSid(sessionId)
   if (!normSid) return { executed: false, reason: 'missing_session_id' }
+  if (isMemuInternalSession(sessionId, session)) {
+    return { executed: false, reason: 'memu_internal_session' }
+  }
 
   const inFlight = getInFlightSet(options)
   const shouldLock = !options.lockHeldByCaller

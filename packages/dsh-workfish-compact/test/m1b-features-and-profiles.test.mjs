@@ -70,7 +70,7 @@ test('M1B-1: 动态窗口紧急穿透线公式验算（128k/200k/1M + reservedCo
       events: [{ seq: 1, type: 'request/header', data: { maxTokens: 999999 } }],
       contextWindow: 100000,
     }),
-    25000
+    50000
   )
   assert.equal(
     resolveReservedCompletionTokens({
@@ -176,6 +176,32 @@ test('M1B-3: 双作用域观察遮蔽（>16KB 无上限 + 320/240 摘录 + recal
 
     const cfgPath = path.join(tmp, 'config.json')
     saveConfig({ enabled: true, observationMaskingEnabled: true }, cfgPath)
+    const busyLink = createMemuLink()
+    let busyBeginCalls = 0
+    attachMemuService(busyLink, {
+      protocol: MEMU_COORDINATION_PROTOCOL,
+      version: MEMU_COORDINATION_VERSION,
+      getSessionSyncState: () => ({
+        bound: true,
+        checkedThroughSeq: 0,
+        consolidating: { active: true, kind: 'consolidate', leaseUntil: Date.now() + 60_000 },
+      }),
+      beginExternalCompaction: () => {
+        busyBeginCalls += 1
+        return { ok: false, reasonCode: 'lease-held' }
+      },
+      commitExternalCompaction: () => ({ ok: true }),
+      abortExternalCompaction: () => ({ ok: true }),
+    })
+    const busyRes = await runInTurnObservationMaskingForSession(
+      {},
+      { id: 'sess-in-turn', snapshotEvents: () => events },
+      { dshHome: tmp, configPath: cfgPath, step: 26, memuLink: busyLink, appendEvent: async () => {} }
+    )
+    assert.equal(busyRes.executed, false)
+    assert.equal(busyRes.reason, 'memu_consolidating')
+    assert.equal(busyBeginCalls, 0)
+
     const link = createMemuLink()
     let beginCalls = 0
     let commitCalls = 0
@@ -185,11 +211,12 @@ test('M1B-3: 双作用域观察遮蔽（>16KB 无上限 + 320/240 摘录 + recal
       getSessionSyncState: () => ({
         bound: true,
         checkedThroughSeq: 0,
-        consolidating: { active: true, kind: 'consolidate', leaseUntil: Date.now() + 60_000 },
+        consolidating: { active: false, kind: null, leaseUntil: null },
+        externalFold: { active: false, leaseUntil: null, throughSeq: null },
       }),
       beginExternalCompaction: () => {
         beginCalls += 1
-        return { ok: false, reasonCode: 'lease-held' }
+        return { ok: true, token: 'tok-in-turn', leaseUntil: Date.now() + 300_000 }
       },
       commitExternalCompaction: () => {
         commitCalls += 1
@@ -214,7 +241,7 @@ test('M1B-3: 双作用域观察遮蔽（>16KB 无上限 + 320/240 摘录 + recal
     assert.equal(res.executed, true)
     assert.equal(res.maskedCount, 20)
     assert.equal(beginCalls, 1)
-    assert.equal(commitCalls, 0)
+    assert.equal(commitCalls, 1)
 
     const maskedSeq = plan.items[0].targetSeq
     const combinedWithMask = [...events, ...appended.map((e, i) => ({ ...e, seq: seq + i }))]

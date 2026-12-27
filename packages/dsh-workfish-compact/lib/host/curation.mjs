@@ -311,7 +311,7 @@ export function buildCurationCatalog(events = [], state = null, rawConfig = {}, 
   const sorted = [...events]
     .filter((e) => e && typeof e.seq === 'number')
     .sort((a, b) => a.seq - b.seq)
-  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeSurface = getActiveSurfaceEvents(events)
   const activeChars = activeSurface.reduce((sum, e) => sum + getEventCharLength(e), 0)
 
   let lastOwnCompactSeq = -1
@@ -886,6 +886,7 @@ export async function applyPendingCurationsForSession({
   let rewritesApplied = 0
   const remainingRewrites = state.pendingRewrites.filter((r) => r.status !== 'pending')
 
+  let memuDenied = false
   for (let rwIdx = 0; rwIdx < readyRewrites.length; rwIdx += 1) {
     const rw = readyRewrites[rwIdx]
     const activeSurface = refreshLive()
@@ -895,9 +896,10 @@ export async function applyPendingCurationsForSession({
       continue
     }
     if (memu?.fold) {
-      const permit = await memu.fold.beforeWrite()
+      const permit = await memu.fold.beforeWrite({ throughSeq: rw.targetSeq })
       if (!permit?.ok) {
         log?.(`MemU 折叠许可未获批（${permit?.reason || 'denied'}），归队剩余重写并中止本轮`)
+        memuDenied = true
         for (let rem = rwIdx; rem < readyRewrites.length; rem += 1) {
           remainingRewrites.push(readyRewrites[rem])
         }
@@ -956,7 +958,8 @@ export async function applyPendingCurationsForSession({
   state.pendingRewrites = remainingRewrites
 
   let identityHeadArmed = false
-  if (readySync) {
+  if (readySync && !memuDenied) {
+    let syncAbortedByMemu = false
     const activeSurface = refreshLive()
     const { headIdx } = findProtectedSystemIndices(activeSurface)
     // 清除位于 head 之后的非空重复 system/message，使宿主在下一轮 startsRequestSeries=true 时
@@ -978,9 +981,13 @@ export async function applyPendingCurationsForSession({
       }
       for (const sysEv of trailingSysNodes) {
         if (memu?.fold) {
-      const permit = await memu.fold.beforeWrite()
-      if (!permit?.ok) break
-    }
+          const permit = await memu.fold.beforeWrite({ throughSeq: sysEv.seq })
+          if (!permit?.ok) {
+            log?.(`sync_identity_head 遭 MemU 折叠许可拒绝（${permit?.reason || 'denied'}），保持 pending 留待下轮重试`)
+            syncAbortedByMemu = true
+            break
+          }
+        }
         // 绝不写入 content: [] 空用户消息（防止 DeepSeek/Ark 等接口拒收空 content），用极短标记替代
         const dropTomb = {
           type: 'user/message',
@@ -1007,19 +1014,21 @@ export async function applyPendingCurationsForSession({
         }
       }
     }
-    state.pendingSyncIdentityHead = {
-      ...readySync,
-      status: 'armed',
-      armedForNextStep: true,
-      armedAt: Date.now(),
+    if (!syncAbortedByMemu) {
+      state.pendingSyncIdentityHead = {
+        ...readySync,
+        status: 'armed',
+        armedForNextStep: true,
+        armedAt: Date.now(),
+      }
+      identityHeadArmed = true
+      appendAudit(state, {
+        action: 'sync_identity_head',
+        origin: readySync.origin || 'fish',
+        mode: readySync.mode || 'instant',
+        reason: readySync.reason || '同步最新身份至开头快照',
+      })
     }
-    identityHeadArmed = true
-    appendAudit(state, {
-      action: 'sync_identity_head',
-      origin: readySync.origin || 'fish',
-      mode: readySync.mode || 'instant',
-      reason: readySync.reason || '同步最新身份至开头快照',
-    })
   }
 
   saveCurationState(curationDir, sessionId, state)
@@ -1312,11 +1321,11 @@ export async function foldCurationWakeTurn({
   for (let i = 0; i < segments.length; i += 1) {
     const balanced = trimBalancedRunEvents(segments[i])
     if (balanced.length === 0) continue
+    const seqs = balanced.map((e) => e.seq).sort((a, b) => a - b)
     if (memu?.fold) {
-      const permit = await memu.fold.beforeWrite()
+      const permit = await memu.fold.beforeWrite({ throughSeq: seqs[seqs.length - 1] })
       if (!permit?.ok) break
     }
-    const seqs = balanced.map((e) => e.seq).sort((a, b) => a - b)
     const tomb =
       i === 0
         ? {

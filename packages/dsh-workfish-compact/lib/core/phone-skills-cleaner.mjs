@@ -32,10 +32,7 @@ export function renderRuntimeContextText(sections, origText = '') {
  * 强制避开最后 1 条（最新 retained 快照）！
  */
 export function planPhoneSkillsStrip(events = []) {
-  const sorted = [...events]
-    .filter((e) => e && typeof e.seq === 'number')
-    .sort((a, b) => a.seq - b.seq)
-  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeSurface = getActiveSurfaceEvents(events)
 
   const rcIndices = []
   for (let i = 0; i < activeSurface.length; i += 1) {

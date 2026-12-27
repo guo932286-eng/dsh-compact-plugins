@@ -300,6 +300,18 @@ function normalizeRow(raw, workspace, archivedIds) {
     workspace?.path,
     workspace?.cwd
   )
+  const agentPreset = firstStr(
+    raw.agentPreset,
+    header?.agentPreset,
+    raw.session?.agentPreset,
+    raw.session?.header?.agentPreset
+  )
+  const effectiveHeader =
+    header && typeof header === 'object'
+      ? header
+      : raw.session?.header && typeof raw.session.header === 'object'
+        ? raw.session.header
+        : null
   return {
     sessionId,
     title: firstStr(
@@ -316,6 +328,8 @@ function normalizeRow(raw, workspace, archivedIds) {
     workspaceId: firstStr(raw.workspaceId, header?.workspaceId, workspace?.id, workspace?.wsId),
     state: firstStr(raw.state, raw.status, raw.live === true ? 'running' : ''),
     archived: raw.archived === true || archivedIds.has(sessionId),
+    ...(agentPreset ? { agentPreset } : {}),
+    ...(effectiveHeader ? { header: effectiveHeader } : {}),
     updatedAtMs: toMs(
       raw.updatedAt ??
         raw.updated_at ??
@@ -339,6 +353,12 @@ function mergeRow(prev, next) {
     workspaceId: prev.workspaceId || next.workspaceId,
     state: prev.state || next.state,
     archived: prev.archived || next.archived,
+    ...(prev.agentPreset || next.agentPreset
+      ? { agentPreset: prev.agentPreset || next.agentPreset }
+      : {}),
+    ...(prev.header || next.header
+      ? { header: { ...(next.header || {}), ...(prev.header || {}) } }
+      : {}),
     updatedAtMs: Math.max(prev.updatedAtMs, next.updatedAtMs),
   }
 }
@@ -429,10 +449,15 @@ export async function listSessions(ctx, options = {}) {
       if (existing.archived) continue
       const needRoute = !(existing.provider && existing.model)
       const needTitle = !existing.title
-      if (!needRoute && !needTitle && typeof titleService?.get !== 'function') continue
+      const needMeta = !existing.agentPreset && !existing.header
+      if (!needRoute && !needTitle && !needMeta && typeof titleService?.get !== 'function') continue
       try {
         const live = getLiveSessionById(sessionsService, id)
         if (!live) continue
+
+        const nextAgentPreset =
+          existing.agentPreset || firstStr(live.agentPreset, live.header?.agentPreset)
+        const nextHeader = existing.header || (live.header && typeof live.header === 'object' ? live.header : null)
 
         let nextTitle = existing.title
         if (titleService && typeof titleService.get === 'function') {
@@ -470,13 +495,17 @@ export async function listSessions(ctx, options = {}) {
         if (
           nextTitle !== existing.title ||
           nextProvider !== existing.provider ||
-          nextModel !== existing.model
+          nextModel !== existing.model ||
+          nextAgentPreset !== existing.agentPreset ||
+          nextHeader !== existing.header
         ) {
           rows.set(id, {
             ...existing,
             title: nextTitle,
             provider: nextProvider,
             model: nextModel,
+            ...(nextAgentPreset ? { agentPreset: nextAgentPreset } : {}),
+            ...(nextHeader ? { header: nextHeader } : {}),
           })
         }
       } catch {

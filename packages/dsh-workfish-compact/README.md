@@ -25,7 +25,7 @@
 
 ## 快速安装
 
-> 要求：DSH `>=0.2.0-rc.2 <0.5.0-0`，Node.js `>=22.15.0`。
+> 要求：DSH `>=0.2.1-rc.2 <0.5.0-0`，Node.js `>=22.15.0`。
 
 从下方任意镜像下载 `dsh-workfish-compact-0.6.0.tgz`：
 - **国内免梯子直链（Gitee 发行版）**：https://gitee.com/guo-yuxuan123456/dsh-compact-plugins/releases
@@ -39,7 +39,7 @@ dsh plugin --profile web add ./dsh-workfish-compact-0.6.0.tgz
 
 - **网页端设置页**：进入 DSH 设置 →「**工具鱼记忆压缩**」（受宿主 `WebServer` 认证与 `connection.admit` / `requestRejection`、同源 `Origin` 与 `Content-Type: application/json` 护栏保护），支持总开关、自动/仅手动模式切换、`hybrid / work / companion` 风格切换、跨会话检视与选区预览/压缩、**「🛡️ 尾巴筛查 / 防循环排毒」双模式清理（`彻底移除 0 Token 蒸发` + `强压选中尾巴` 含工程锚点补漏）**、**「🚀 一键检查更新/安全升级与 Gitee/GitHub 手动跳转下载」**、一键跨会话回查原话、一键零 Token 自检、二级合拢参数与调试日志（路径自动脱敏显示）。
 - **手机端 `dsh-go` 原生面板**：在会话页或功能抽屉打开「工具鱼记忆压缩」面板，一键开关、切档位（含「自检 2k / 2轮」）、一键自检、切手动模式或绑定会话。
-- **对话工具**：`workfish_compact_config`（支持 `status / on / off / bind / unbind / bind_workdir / unbind_workdir / set / compact_now / mask_now / recall / archive_list / archive_read / curate_status / curate_now / curate_pin / curate_unpin / self_check`；严格禁止跨会话读写，且 `set` 禁止模型改写 `targetMode / summaryPrompt / summarizationProvider / summarizationModel / ignoreSourceKinds` 等高敏感配置，相关高级项请在网页设置页修改）。
+- **对话工具**：`workfish_compact_config`（支持 `status / on / off / bind / unbind / bind_workdir / unbind_workdir / set / compact_now / mask_now / recall / archive_list / archive_read / curate_list / pin / unpin / rewrite_summary / mark_foldable / sync_identity_head / self_check`；严格禁止跨会话读写，且 `set` 禁止模型改写 `targetMode / summaryPrompt / summarizationProvider / summarizationModel / ignoreSourceKinds` 等高敏感配置，相关高级项请在网页设置页修改）。
 
 > **共存提醒**：若已安装纯陪伴版 `dsh-companion-compact` 或 `billion-context` / `dsh-world`，请避免在同一条会话上同时启用两套自动压缩，可在网页端按会话绑定/排除各自负责的窗口。
 
@@ -62,11 +62,11 @@ dsh plugin --profile web add ./dsh-workfish-compact-0.6.0.tgz
 | `excludeSessionIds` | `[]` | 明确排除的会话 ID 列表（优先级高于自动识别与手动直压） |
 | `workdirs` | `[]` | 绑定的工作区目录列表（支持 `~` 展开） |
 | `thresholdChars` | `70000` | 触发折叠的活跃上下文字符阈值（最小 `100`） |
-| `thresholdContextPercent` | `18` | 按当前模型上下文窗口百分比触发压缩的动态水位（`0` 关闭，范围 `0`–`85`） |
-| `contextPercentGraceTurns` | `15` | 启用百分比触发后，至少满多少轮才允许按窗口占比触发（范围 `0`–`200`） |
+| `thresholdContextPercent` | `18` | 按当前模型上下文窗口百分比触发压缩的动态水位（`0` 关闭，范围 `0`–`90`） |
+| `contextPercentGraceTurns` | `15` | 启用百分比触发后，至少满多少轮才允许按窗口占比触发（范围 `0`–`100`） |
 | `keepRecentTurns` | `8` | 严格保留最近多少轮原始对话不折叠（最小 `0`） |
 | `observationMaskingEnabled` | `true` | 步间 0-Token 观察遮蔽总开关：保护线前的超长旧 `tool/result` 原位折叠为紧凑指针，可通过 `recall` 单条 12k 无损回读 |
-| `observationMaskMinChars` | `1500` | 触发观察遮蔽的单条工具输出最小字符阈值（`200`–`50000`） |
+| `observationMaskMinChars` | `1200` | 触发观察遮蔽的单条工具输出最小字符阈值（`400`–`50000`） |
 | `phoneSkillsStripEnabled` | `true` | 自动折叠早期历史轮中重复注入的 `phone-skills` 引导块（保留最新一条） |
 | `anchoredSummaryEnabled` | `false`（`work` 档自动切为 `true`） | 五段式增量锚定摘要（目标/进展/改动/决策/待办）；切 `work` 档默认自动开启，也可在网页工作台手动开关 |
 | `memuEmergencyContextPercent` | `0` | MemU 协同超紧急穿透的窗口占比水位（`0` 表示按当前模型窗口与预留输出自动计算，严格低于宿主原生压缩线） |

@@ -58,7 +58,7 @@ test('M1B-1: 动态窗口紧急穿透线公式验算（128k/200k/1M + reservedCo
   )
   assert.equal(computeDynamicMemuEmergencyPercent({ contextWindow: 0 }), null)
 
-  // reservedCompletionTokens 解析顺序：request/header.maxTokens → llm.resolveModelInfo → 默认 16384（封顶 25%）
+  // reservedCompletionTokens 解析顺序：request/header.maxTokens → llm.resolveModelInfo → 默认 16384（封顶 50%）
   assert.equal(
     resolveReservedCompletionTokens({
       events: [{ seq: 1, type: 'request/header', data: { maxTokens: 32768 } }],
@@ -71,7 +71,7 @@ test('M1B-1: 动态窗口紧急穿透线公式验算（128k/200k/1M + reservedCo
       events: [{ seq: 1, type: 'request/header', data: { maxTokens: 999999 } }],
       contextWindow: 100000,
     }),
-    25000
+    50000
   )
   assert.equal(
     resolveReservedCompletionTokens({
@@ -177,9 +177,36 @@ test('M1B-3: 双作用域观察遮蔽（>16KB 无上限 + 320/240 摘录 + recal
     assert.ok(firstMaskedText.includes(uniqueTail), '尾段 240 字摘录应保留尾部线索')
     assert.ok(firstMaskedText.includes('includeTools=true'))
 
-    // 模拟 MemU 正在整理 + begin 拒绝：步间断路器走 emergency fail-open，让路次数 = 0，不提交/撤销通知
+    // 1) MemU 正在整理时：步间断路器严格遵守互斥红线让路，不申租约、不改写
     const cfgPath = path.join(tmp, 'config.json')
     saveConfig({ enabled: true, observationMaskingEnabled: true }, cfgPath)
+    const busyLink = createMemuLink()
+    let busyBeginCalls = 0
+    attachMemuService(busyLink, {
+      protocol: MEMU_COORDINATION_PROTOCOL,
+      version: MEMU_COORDINATION_VERSION,
+      getSessionSyncState: () => ({
+        bound: true,
+        checkedThroughSeq: 0,
+        consolidating: { active: true, kind: 'consolidate', leaseUntil: Date.now() + 60_000 },
+      }),
+      beginExternalCompaction: () => {
+        busyBeginCalls += 1
+        return { ok: false, reasonCode: 'lease-held' }
+      },
+      commitExternalCompaction: () => ({ ok: true }),
+      abortExternalCompaction: () => ({ ok: true }),
+    })
+    const busyRes = await runInTurnObservationMaskingForSession(
+      {},
+      { id: 'sess-in-turn', snapshotEvents: () => events },
+      { dshHome: tmp, configPath: cfgPath, step: 26, memuLink: busyLink, appendEvent: async () => {} }
+    )
+    assert.equal(busyRes.executed, false)
+    assert.equal(busyRes.reason, 'memu_consolidating')
+    assert.equal(busyBeginCalls, 0)
+
+    // 2) MemU 空闲并授出折叠许可时：步间断路器正常完成 20 条遮蔽并提交撤销通知
     const link = createMemuLink()
     let beginCalls = 0
     let commitCalls = 0
@@ -189,11 +216,12 @@ test('M1B-3: 双作用域观察遮蔽（>16KB 无上限 + 320/240 摘录 + recal
       getSessionSyncState: () => ({
         bound: true,
         checkedThroughSeq: 0,
-        consolidating: { active: true, kind: 'consolidate', leaseUntil: Date.now() + 60_000 },
+        consolidating: { active: false, kind: null, leaseUntil: null },
+        externalFold: { active: false, leaseUntil: null, throughSeq: null },
       }),
       beginExternalCompaction: () => {
         beginCalls += 1
-        return { ok: false, reasonCode: 'lease-held' }
+        return { ok: true, token: 'tok-in-turn', leaseUntil: Date.now() + 300_000 }
       },
       commitExternalCompaction: () => {
         commitCalls += 1
@@ -218,7 +246,7 @@ test('M1B-3: 双作用域观察遮蔽（>16KB 无上限 + 320/240 摘录 + recal
     assert.equal(res.executed, true)
     assert.equal(res.maskedCount, 20)
     assert.equal(beginCalls, 1)
-    assert.equal(commitCalls, 0)
+    assert.equal(commitCalls, 1)
 
     // 验证被遮蔽的 >16KB 工具结果经 recall(seq, seq, { includeTools: true }) 仍可 100% 字节无损读回原正文
     const maskedSeq = plan.items[0].targetSeq

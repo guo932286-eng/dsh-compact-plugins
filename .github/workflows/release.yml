@@ -21,7 +21,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
+
+      - name: Verify release tag matches package.json version
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          ROOT_VER=$(node -p "require('./package.json').version")
+          if [ "${RELEASE_TAG}" != "v${ROOT_VER}" ]; then
+            echo "ERROR: RELEASE_TAG (${RELEASE_TAG}) does not match package.json version (v${ROOT_VER})"
+            exit 1
+          fi
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4

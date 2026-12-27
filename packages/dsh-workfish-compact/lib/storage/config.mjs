@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { atomicWriteUtf8Sync, withFileLockSync } from './file-lock.mjs'
 import { safeGetService } from '../contracts/host-compat.mjs'
-import { PRESET } from '../contracts/preset.mjs'
+import { COMPACT_PROFILES, PRESET } from '../contracts/preset.mjs'
 import {
   DEFAULT_CONFIG,
   isMemuInternalSession,
@@ -244,9 +244,10 @@ export function saveConfig(patchOrUpdater = {}, configPath = resolveConfigPath()
     const patch =
       typeof patchOrUpdater === 'function' ? patchOrUpdater(current) : patchOrUpdater
     const patchObj = patch && typeof patch === 'object' ? { ...patch } : {}
-    // 切换 compactProfile 且未显式指定 anchoredSummaryEnabled 时，自动随新档位默认切换（仅 work 档默认开启）
+    // 仅在支持档位的插件且传入合法枚举切换 compactProfile 且未显式指定 anchoredSummaryEnabled 时自动联动
     if (
-      patchObj.compactProfile !== undefined &&
+      PRESET.supportProfiles &&
+      COMPACT_PROFILES.includes(patchObj.compactProfile) &&
       patchObj.compactProfile !== current.compactProfile &&
       patchObj.anchoredSummaryEnabled === undefined
     ) {

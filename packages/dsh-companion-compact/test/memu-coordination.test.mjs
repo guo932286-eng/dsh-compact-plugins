@@ -258,22 +258,36 @@ test('协同决策：未知状态有限让路、整理中让路/手动拒绝/紧
   const busy = { source: 'service', known: true, bound: true, internal: false, checkedThroughSeq: 10, consolidating: { active: true } }
   assert.equal(decideMemuGate(link, busy, { mode: 'auto' }).reason, 'memu_consolidating')
   assert.equal(decideMemuGate(link, busy, { mode: 'manual' }).proceed, false)
-  const emergency = decideMemuGate(link, busy, { mode: 'emergency' })
-  assert.equal(emergency.proceed, true)
-  assert.equal(emergency.coordinate, true)
+  // 协议红线：整理中即便关闭记忆或处于紧急水位，同样必须让路（不绕过互斥）
+  assert.equal(decideMemuGate(link, busy, { mode: 'emergency' }).proceed, false)
+  assert.equal(decideMemuGate(link, busy, { mode: 'emergency' }).reason, 'memu_consolidating')
+  assert.equal(
+    decideMemuGate(link, { ...busy, memoryActive: false, consolidationEligible: false }, { mode: 'auto' }).proceed,
+    false
+  )
 
   const idle = { ...busy, consolidating: { active: false } }
   assert.equal(decideMemuGate(link, idle, { mode: 'auto' }).cursorCap, 10)
+  assert.equal(decideMemuGate(link, { ...idle, checkedThroughSeq: 0 }, { mode: 'auto' }).cursorCap, 0, '0 是有效游标')
   assert.equal(decideMemuGate(link, idle, { mode: 'auto', config: { memuRespectCursor: false } }).cursorCap, null)
   assert.equal(decideMemuGate(link, { ...idle, checkedThroughSeq: null, pendingThroughSeq: 120 }, { mode: 'auto' }).cursorCap, -1)
+  // 旧版 v1 缺 consolidationEligible 字段：双空游标不得当通行证，必须暂缓（cursorCap=-1）
   const uninit = decideMemuGate(link, { ...idle, checkedThroughSeq: null, pendingThroughSeq: null }, { mode: 'auto' })
-  assert.equal(uninit.cursorCap, null)
+  assert.equal(uninit.cursorCap, -1)
   assert.equal(uninit.coordinate, true)
-  assert.equal(uninit.reason, 'cursor_uninitialized_bypass')
-  const inactive = decideMemuGate(link, { ...idle, checkedThroughSeq: null, memoryActive: false }, { mode: 'auto' })
-  assert.equal(inactive.cursorCap, null)
-  assert.equal(inactive.coordinate, false)
-  assert.equal(inactive.reason, 'memu_memory_inactive')
+  assert.equal(uninit.reason, 'cursor_capped')
+  // 新版 v1：consolidationEligible === false（关闭记忆或仅开全局记忆）按自身水位折叠，且仍须申请许可并提交结果
+  const closedMem = decideMemuGate(link, { ...idle, checkedThroughSeq: null, memoryActive: false, consolidationEligible: false }, { mode: 'auto' })
+  assert.equal(closedMem.cursorCap, null)
+  assert.equal(closedMem.coordinate, true)
+  assert.equal(closedMem.reason, 'memu_consolidation_ineligible')
+  const globalOnly = decideMemuGate(link, { ...idle, checkedThroughSeq: null, memoryActive: true, consolidationEligible: false }, { mode: 'auto' })
+  assert.equal(globalOnly.cursorCap, null)
+  assert.equal(globalOnly.coordinate, true)
+  assert.equal(globalOnly.reason, 'memu_consolidation_ineligible')
+  // 私有记忆刚开启（consolidationEligible: true）且尚无已核验游标：本轮暂缓
+  const privateNew = decideMemuGate(link, { ...idle, checkedThroughSeq: null, pendingThroughSeq: null, memoryActive: true, consolidationEligible: true }, { mode: 'auto' })
+  assert.equal(privateNew.cursorCap, -1)
   assert.equal(decideMemuGate(link, { ...idle, internal: true }, { mode: 'manual' }).reason, 'memu_internal_session')
   assert.equal(decideMemuGate(link, { ...idle, source: 'legacy' }, { mode: 'auto' }).coordinate, false)
 
@@ -356,17 +370,36 @@ test('官方通道：游标未覆盖时只折已整理部分 / 完全未整理�
     assert.equal(r2.res.reason, 'memu_cursor_wait')
     assert.equal(pendingWait.calls.begin.length, 0)
 
-    // 策略 B：MemU 默认关闭或从未排队整理（checked=null & pending=null）不死锁，照常申请折叠租约并保留原始日志
-    const defaultOff = fakeService({ state: { checkedThroughSeq: null, pendingThroughSeq: null } })
+    // 旧版 v1 缺 consolidationEligible 字段且双空游标：本轮暂缓，不误放行
+    const legacyUnverified = fakeService({ state: { checkedThroughSeq: null, pendingThroughSeq: null } })
+    const r2Legacy = await runAuto(dir, buildEvents(), linkWith(legacyUnverified.service))
+    assert.equal(r2Legacy.res.executed, false)
+    assert.equal(r2Legacy.res.reason, 'memu_cursor_wait')
+    assert.equal(legacyUnverified.calls.begin.length, 0)
+
+    // 新版 v1：关闭记忆（memoryActive:false, consolidationEligible:false）或仅全局记忆（memoryActive:true, consolidationEligible:false）
+    // 按自身水位折叠，且仍须申请折叠许可（含 throughSeq）并提交结果
+    const defaultOff = fakeService({
+      state: { checkedThroughSeq: null, pendingThroughSeq: null, memoryActive: false, consolidationEligible: false },
+    })
     const rawEvents = buildEvents()
     const r2b = await runAuto(dir, rawEvents, linkWith(defaultOff.service))
     assert.equal(r2b.res.executed, true)
     assert.equal(defaultOff.calls.begin.length, 1)
+    assert.ok(Number.isSafeInteger(defaultOff.calls.begin[0].opts?.throughSeq), 'beginExternalCompaction 必须传 throughSeq')
     assert.equal(defaultOff.calls.commit.length, 1)
     const combinedLog = [...rawEvents, ...r2b.appended]
     const rawHumanAfterFold = combinedLog.filter((e) => e.type === 'user/message' && e.data?.source?.kind === 'user')
     assert.ok(rawHumanAfterFold.length >= 6, '折叠后原始人类 user/message 仍在底层日志中，不丢失供 MemU 后续整理')
     assert.equal(rawHumanAfterFold.some((e) => String(e.data?.source?.kind || '').startsWith('plugin:')), false)
+
+    const globalOnly = fakeService({
+      state: { checkedThroughSeq: null, pendingThroughSeq: null, memoryActive: true, consolidationEligible: false },
+    })
+    const r2c = await runAuto(dir, buildEvents(), linkWith(globalOnly.service))
+    assert.equal(r2c.res.executed, true)
+    assert.equal(globalOnly.calls.begin.length, 1)
+    assert.equal(globalOnly.calls.commit.length, 1)
 
     const busy = fakeService({ state: { consolidating: { active: true, kind: 'consolidate', leaseUntil: Date.now() + 60_000 } } })
     const r3 = await runAuto(dir, buildEvents(), linkWith(busy.service))
@@ -374,16 +407,33 @@ test('官方通道：游标未覆盖时只折已整理部分 / 完全未整理�
     assert.equal(r3.appended.length, 0)
     assert.equal(busy.calls.begin.length, 0)
 
-    // 超紧急水位：穿透游标与整理让路；许可被拒时 fail-open 写入但不提交通知
+    // 超紧急水位：仅绕过游标，绝不绕过互斥（整理中或申请许可被拒均本轮让路）
     const emergencyCfg = writeConfig(dir, { thresholdChars: 1000, memuEmergencyPercent: 100 })
     const busy2 = fakeService({
       state: { checkedThroughSeq: null, consolidating: { active: true, kind: 'consolidate', leaseUntil: Date.now() + 60_000 } },
       begin: { ok: false, reasonCode: 'lease-held' },
     })
     const r4 = await runAuto(dir, buildEvents(), linkWith(busy2.service), { configPath: emergencyCfg })
-    assert.equal(r4.res.executed, true)
-    assert.equal(busy2.calls.begin.length, 1)
-    assert.equal(busy2.calls.commit.length, 0)
+    assert.equal(r4.res.executed, false)
+    assert.equal(r4.res.reason, 'memu_consolidating')
+    assert.equal(busy2.calls.begin.length, 0)
+
+    // 空闲但尚无已核验游标：超紧急水位允许绕过游标，申请许可并提交；但若申请被拒仍须让路
+    const emergencyOk = fakeService({ state: { checkedThroughSeq: null, consolidationEligible: true } })
+    const r4b = await runAuto(dir, buildEvents(), linkWith(emergencyOk.service), { configPath: emergencyCfg })
+    assert.equal(r4b.res.executed, true)
+    assert.equal(emergencyOk.calls.begin.length, 1)
+    assert.equal(emergencyOk.calls.commit.length, 1)
+
+    const emergencyRefused = fakeService({
+      state: { checkedThroughSeq: null, consolidationEligible: true },
+      begin: { ok: false, reasonCode: 'lease-held' },
+    })
+    const r4c = await runAuto(dir, buildEvents(), linkWith(emergencyRefused.service), { configPath: emergencyCfg })
+    assert.equal(r4c.res.executed, false)
+    assert.equal(r4c.res.reason, 'memu_lease_held')
+    assert.equal(emergencyRefused.calls.begin.length, 1)
+    assert.equal(emergencyRefused.calls.commit.length, 0)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -515,7 +565,8 @@ test('externalFold.active 提前让路、reservation-expired 补调通知、serv
   assert.equal(decideMemuGate(link, heldSync, { mode: 'auto' }).reason, 'memu_external_fold_held')
   assert.equal(decideMemuGate(link, heldSync, { mode: 'manual' }).proceed, false)
   assert.equal(decideMemuGate(link, heldSync, { mode: 'manual' }).reason, 'memu_external_fold_held')
-  assert.equal(decideMemuGate(link, heldSync, { mode: 'emergency' }).proceed, true)
+  assert.equal(decideMemuGate(link, heldSync, { mode: 'emergency' }).proceed, false)
+  assert.equal(decideMemuGate(link, heldSync, { mode: 'emergency' }).reason, 'memu_external_fold_held')
 
   // 2) commit 返回 reservation-expired 且已有成功写入时，自动补调一次幂等 notifyExternalCompaction
   const notifyCalls = []
@@ -624,6 +675,59 @@ test('MemU 1.6.x 适配：剥离 <memory-working>/<memory-continuity>/<memory-re
     )
     const legacy = readLegacyMemuSync('session-worker-owner-1', { memuDataDir: dir })
     assert.equal(legacy.internal, true)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('MemU v1 写入前重查 getSessionSyncState：长摘要期间开启私有记忆或绑定变化时放弃旧摘要', async () => {
+  const dir = tmpDir()
+  try {
+    // 场景 A：初始关闭记忆（consolidationEligible: false），长摘要期间用户开启私有记忆（consolidationEligible: true, checkedThroughSeq: null）
+    let currentState = {
+      bound: true,
+      internal: false,
+      memoryActive: false,
+      consolidationEligible: false,
+      checkedThroughSeq: null,
+      pendingThroughSeq: null,
+      consolidating: { active: false, kind: null, leaseUntil: null },
+      externalFold: { active: false, leaseUntil: null, throughSeq: null },
+    }
+    const beginCalls = []
+    const service = {
+      protocol: 'dsh.memu-coordination',
+      version: 1,
+      getSessionSyncState: () => ({ ...currentState }),
+      beginExternalCompaction: (sid, opts) => {
+        beginCalls.push({ sid, opts })
+        return { ok: true, token: 'tok-recheck', leaseUntil: Date.now() + 300_000 }
+      },
+      commitExternalCompaction: () => ({ ok: true }),
+      abortExternalCompaction: () => ({ ok: true }),
+    }
+    const { session, appended } = makeSession(buildEvents())
+    const res = await runCompactionForSession({}, session, {
+      configPath: writeConfig(dir, { useLlm: true }),
+      dshHome: dir,
+      forceTargetMatch: true,
+      autoTrigger: true,
+      memuLink: linkWith(service),
+      summarizer: async () => {
+        // 模拟长摘要耗时期间，用户开启了私有记忆且尚未完成核验
+        currentState = {
+          ...currentState,
+          memoryActive: true,
+          consolidationEligible: true,
+          checkedThroughSeq: null,
+        }
+        return { text: '- 一段完整的测试摘要，长度足够通过质量检查。' }
+      },
+    })
+    assert.equal(res.executed, false)
+    assert.equal(res.reason, 'memu_cursor_changed')
+    assert.equal(appended.length, 0)
+    assert.equal(beginCalls.length, 0, '写入前重查发现资格收紧时绝不申请许可或写入旧摘要')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

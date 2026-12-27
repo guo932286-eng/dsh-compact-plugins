@@ -190,6 +190,26 @@ export function getEventCharLength(event) {
 export const FAST_SURFACE_NODES_SYMBOL = Symbol.for('dsh.compact.fastSurfaceNodes')
 
 /**
+ * 过滤并按 seq 升序排序事件数组，同时透传 `FAST_SURFACE_NODES_SYMBOL` 权威表面序标记，
+ * 避免下游浅拷贝丢失快路径宿主 `surface.nodes` 顺序。
+ */
+export function sortEventsPreservingSurface(events = []) {
+  const arr = Array.isArray(events) ? events : []
+  const sorted = arr
+    .filter((e) => e && typeof e.seq === 'number')
+    .sort((a, b) => a.seq - b.seq)
+  const precomputed = arr?.[FAST_SURFACE_NODES_SYMBOL]
+  if (Array.isArray(precomputed)) {
+    Object.defineProperty(sorted, FAST_SURFACE_NODES_SYMBOL, {
+      value: precomputed,
+      enumerable: false,
+      configurable: true,
+    })
+  }
+  return sorted
+}
+
+/**
  * 严格按 DSH `foldSurface` 原位替换语义计算活跃 surface 节点序列（保持 surface 顺序）。
  * 若输入为 `buildFastSessionEventView` 构造的快路径视图（附带宿主权威 `session.surface.nodes` 顺序），
  * 直接按权威顺序 O(N_surface) 投影，彻底避免丢失被替换旧节点导致的乱序或静默删活节点。

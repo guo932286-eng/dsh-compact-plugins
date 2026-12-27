@@ -7,7 +7,10 @@ import zlib from 'node:zlib'
 
 import { PRESET } from '../lib/contracts/preset.mjs'
 import { getActiveSurfaceEvents } from '../lib/core/event-model.mjs'
-import { recallRawEvents } from '../lib/core/planner.mjs'
+import { inspectSessionSurface, planCompaction, recallRawEvents } from '../lib/core/planner.mjs'
+import { planObservationMasking } from '../lib/core/observation-masking.mjs'
+import { planPhoneSkillsStrip } from '../lib/core/phone-skills-cleaner.mjs'
+import { inspectTailSurface } from '../lib/core/tail-hygiene.mjs'
 import {
   buildFastSessionEventView,
   inspectLiveSessionFastState,
@@ -15,12 +18,16 @@ import {
 import { loadConfig, saveConfig } from '../lib/storage/config.mjs'
 import {
   clearZstdFrameIndexCache,
+  getOrUpdateZstdFrameIndexSync,
   readZstdSeqRangeSync,
 } from '../lib/storage/zstd-frame-index.mjs'
 import {
   applyPendingCurationsForSession,
+  loadCurationState,
   queueRewriteSummary,
+  requestSyncIdentityHead,
 } from '../lib/host/curation.mjs'
+import { listSessions } from '../lib/host/sessions.mjs'
 import {
   attachMemuService,
   computeDynamicMemuEmergencyPercent,
@@ -30,7 +37,11 @@ import {
   resolveReservedCompletionTokensAsync,
 } from '../lib/host/memu-coordination.mjs'
 import {
+  commitPendingCurationsOnTurnEnd,
+  runColdArchiveForSession,
   runCompactionForSession,
+  runCurationCycleForSession,
+  runInTurnObservationMaskingForSession,
   runObservationMaskAndCleanForSession,
 } from '../lib/application/runtime.mjs'
 import { API_PREFIX, createHandler } from '../lib/application/web-api.mjs'
@@ -176,8 +187,8 @@ test('Audit-P0-1: session-surface-adapter 快路径绝不重排或误删活 repl
   // 宿主权威活跃表面：0, 5, 7, 8（旧节点 1..4 与 6 已被替换，不在 surface.nodes 里）
   const session = makeMockLiveSession('sess-p0-1', events, [0, 5, 7, 8])
 
-  // 故意用极小 maxTailEvents=2 验证不会漏掉早期 seq 5 / seq 6
-  const view = buildFastSessionEventView(session, { maxTailEvents: 2 })
+  // 使用正确参数名 maxTailScan，并构造 >1500 事件长会话验证跨下游 9 处入口不丢失 FAST_SURFACE_NODES_SYMBOL
+  const view = buildFastSessionEventView(session, { maxTailScan: 1000 })
   assert.ok(Array.isArray(view), 'fast view should be built')
 
   const active = getActiveSurfaceEvents(view)
@@ -191,9 +202,74 @@ test('Audit-P0-1: session-surface-adapter 快路径绝不重排或误删活 repl
     'dropCarrier 指向的源事件 seq 6 必须保留在 fast view 中供回溯'
   )
 
-  // inspectLiveSessionFastState 尾部扫描窗小到漏过 seq 5 时，应回退扫描 surface.nodes 找到 lastOwnCompactSeq=5
-  const fastState = inspectLiveSessionFastState(session, 1)
-  assert.equal(fastState.lastOwnCompactSeq, 5)
+  // 长会话（>1600 事件）真实触及 >=200 / >=1000 回退分支，并验证下游 planner/inspect/masking/tail-hygiene 零活节点蒸发
+  const longEvents = [{ seq: 0, type: 'system/message', data: { content: 'sys' } }]
+  for (let i = 1; i <= 1550; i += 1) {
+    longEvents.push({
+      seq: i,
+      type: i % 2 === 1 ? 'user/message' : 'assistant/message',
+      data: { content: `msg-${i}` },
+    })
+  }
+  // 原位替换早期 [1..10]（墓碑 seq=1551 位于尾部但 surface.nodes 排在索引 1），及嵌套替换 [20..30]（seq=1552）
+  longEvents.push({
+    seq: 1551,
+    type: 'user/message',
+    surfaceOp: { op: 'replace', startSeq: 1, endSeq: 10 },
+    data: {
+      content: '[短期记忆摘要 seq 1-10 · 本地兜底]\n- 总结1',
+      source: { kind: PRESET.tombstoneSourceKind, form: 'snapshot', fish: 'compact' },
+      meta: { sourceEventSeqs: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    },
+  })
+  longEvents.push({
+    seq: 1552,
+    type: 'user/message',
+    surfaceOp: { op: 'replace', startSeq: 20, endSeq: 30 },
+    data: {
+      content: '[短期记忆摘要 seq 20-30 · 本地兜底]\n- 总结2',
+      source: { kind: PRESET.tombstoneSourceKind, form: 'snapshot', fish: 'compact' },
+      meta: { sourceEventSeqs: [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] },
+    },
+  })
+  // 在末尾再补 250 条非墓碑事件，确保 seq 1551/1552 落在 maxScan=200 之外，真正触发 surface.nodes 补扫分支
+  for (let i = 1553; i <= 1802; i += 1) {
+    longEvents.push({
+      seq: i,
+      type: i % 2 === 1 ? 'user/message' : 'assistant/message',
+      data: { content: `tail-${i}` },
+    })
+  }
+  const longSurfaceNodes = [
+    0,
+    1551,
+    ...Array.from({ length: 9 }, (_, k) => 11 + k),
+    1552,
+    ...Array.from({ length: 1550 - 30 }, (_, k) => 31 + k),
+    ...Array.from({ length: 250 }, (_, k) => 1553 + k),
+  ]
+  const longSession = makeMockLiveSession('sess-p0-long', longEvents, longSurfaceNodes)
+  const longView = buildFastSessionEventView(longSession, { maxTailScan: 1000 })
+  assert.equal(getActiveSurfaceEvents(longView).length, longSurfaceNodes.length)
+  const inspected = inspectSessionSurface(longView, { thresholdChars: 60000, keepRecentTurns: 4 })
+  assert.equal(
+    inspected.metrics.activeNodes,
+    longSurfaceNodes.length,
+    'inspectSessionSurface 消费 fast view 不得丢失 FAST_SURFACE_NODES_SYMBOL 或蒸发活节点'
+  )
+  assert.equal(
+    inspectTailSurface(longView, { keepRecentTurns: 4 }).metrics.activeNodes,
+    longSurfaceNodes.length,
+    'inspectTailSurface 消费 fast view 不得蒸发活节点'
+  )
+  // 验证 planCompaction / planObservationMasking / planPhoneSkillsStrip 可无损消费 fast view
+  assert.ok(planCompaction(longView, { thresholdChars: 60000, keepRecentTurns: 4 }))
+  assert.ok(Array.isArray(planObservationMasking(longView, { keepRecentTurns: 4 })))
+  assert.ok(Array.isArray(planPhoneSkillsStrip(longView)))
+
+  // maxScan=200 漏过 seq 1551/1552 时，inspectLiveSessionFastState 必须全扫 surface.nodes 找到最大摘要墓碑 seq=1552
+  const fastState = inspectLiveSessionFastState(longSession, 200)
+  assert.equal(fastState.lastOwnCompactSeq, 1552)
 })
 
 test('Audit-P1-1: DSH v4 request/header.config.maxTokens + 异步 llm.resolveModelInfo + 窄窗 128k/32k 硬封顶', async () => {
@@ -258,6 +334,15 @@ test('Audit-P1-1: DSH v4 request/header.config.maxTokens + 异步 llm.resolveMod
   assert.equal(
     computeDynamicMemuEmergencyPercent({ contextWindow: 200000, reservedCompletionTokens: 32768, thresholdContextPercent: 18 }),
     42
+  )
+  // 4) 200k / 64k 模型（宿主线 35.23%）不得被 25% 封顶误算为 38%，放宽至 50% 封顶后准确落到 31% < 35.23%
+  assert.equal(
+    computeDynamicMemuEmergencyPercent({
+      contextWindow: 200000,
+      reservedCompletionTokens: 64000,
+      thresholdContextPercent: 25,
+    }),
+    31
   )
   assert.equal(
     computeDynamicMemuEmergencyPercent({ contextWindow: 1000000, reservedCompletionTokens: 32768, thresholdContextPercent: 18 }),
@@ -331,7 +416,7 @@ test('Audit-P1-2: 并发摘要三项修复（anchored 串行递进 / memuStop �
       )
     }
 
-    // (b) memuStop 在首波写前 beginExternalCompaction 被拒时立即短路，绝不跑后续波次 LLM 或重复申请许可
+    // (b) memuStop 在真实 >=4 段写循环首段被 beginExternalCompaction 拒绝时立即短路，且首次 LLM 并发波次前不提前空占租约
     {
       saveConfig(
         {
@@ -350,16 +435,27 @@ test('Audit-P1-2: 并发摘要三项修复（anchored 串行递进 / memuStop �
         },
         configPath
       )
-      const events = makeMultiTurnEvents(14, 2400)
-      for (const splitTurn of [3, 6, 9]) {
+      const events = makeMultiTurnEvents(20, 2400)
+      for (const splitTurn of [3, 6, 9, 12]) {
         const idx = events.findIndex((e) => e.type === 'turn/start' && e.data?.turn === splitTurn)
-        if (idx > 0) events.splice(idx, 0, { seq: 0, type: 'system/message', data: { content: `boundary-${splitTurn}` } })
+        if (idx > 0) {
+          events.splice(idx, 0, {
+            seq: 0,
+            type: 'user/message',
+            surfaceOp: { op: 'replace', startSeq: 0, endSeq: 0 },
+            data: {
+              content: `[短期记忆摘要 seq 0-0 · 模型]\n- 已有阶段摘要分隔点 ${splitTurn}，保留独立边界。`,
+              source: { kind: PRESET.tombstoneSourceKind, form: 'snapshot', fish: 'compact' },
+            },
+          })
+        }
       }
       events.forEach((e, idx) => { e.seq = idx })
       const session = makeMockLiveSession('sess-memu-stop', events)
       const memuLink = createMemuLink()
       let beginCalls = 0
       let llmCalls = 0
+      let beginDuringLlm = false
       attachMemuService(memuLink, {
         protocol: MEMU_COORDINATION_PROTOCOL,
         version: MEMU_COORDINATION_VERSION,
@@ -372,7 +468,7 @@ test('Audit-P1-2: 并发摘要三项修复（anchored 串行递进 / memuStop �
         }),
         beginExternalCompaction: () => {
           beginCalls += 1
-          return { ok: false, reason: 'busy' }
+          return { ok: false, reasonCode: 'busy' }
         },
         commitExternalCompaction: () => ({ ok: true }),
         abortExternalCompaction: () => ({ ok: true }),
@@ -382,14 +478,18 @@ test('Audit-P1-2: 并发摘要三项修复（anchored 串行递进 / memuStop �
         configPath,
         dshHome: tmp,
         memuLink,
+        manualTrigger: true,
         summarizer: async () => {
+          if (beginCalls > 0) beginDuringLlm = true
           llmCalls += 1
           return { text: '- 摘要内容足够长以通过质检校验并保留核心上下文信息。' }
         },
       })
       assert.equal(res.tombstones?.length ?? 0, 0)
-      assert.equal(beginCalls, 1, 'beginExternalCompaction 拒绝后必须立即短路，不得反复申请')
-      assert.ok(llmCalls <= 2, `首波被拒后绝不继续跑第 2 波 LLM（实际 llmCalls=${llmCalls}）`)
+      assert.ok((res.plan?.runs?.length ?? 0) >= 4, `必须切出 >=4 段以覆盖多波并发，实际=${res.plan?.runs?.length}`)
+      assert.equal(beginDuringLlm, false, 'LLM 并发生成阶段不得提前预占租约')
+      assert.equal(beginCalls, 1, '写前 beginExternalCompaction 拒绝后必须立即短路，不得反复申请')
+      assert.equal(res.reason, 'memu_busy')
     }
 
     // (c) callerSignal 在 LLM 摘要途中 abort 时，绝不退回本地兜底写入墓碑
@@ -802,6 +902,173 @@ test('Audit-P2: memu-fork-* 手动/遮蔽全入口拦截 + curation beforeWrite 
         session.events.length > events.length,
         '2 轮大工具载荷超窗失败后必须写入遮蔽或紧急压缩事件'
       )
+    }
+
+    // 4) 第二轮盲审 P1-1：爆窗自救绝不越权改写排除会话/subagent，且单轮（1 open turn）大工具链爆窗能回落步间观察遮蔽自救
+    {
+      saveConfig(
+        {
+          enabled: true,
+          autoCompact: true,
+          targetMode: 'all',
+          observationMaskingEnabled: true,
+          excludeSessionIds: ['sess-excluded-overflow'],
+        },
+        configPath
+      )
+      const excludedEvents = [
+        { seq: 0, type: 'system/message', data: { content: 'sys' } },
+        { seq: 1, type: 'turn/start', data: { turn: 0 } },
+        { seq: 2, type: 'user/message', data: { content: 'huge' } },
+        { seq: 3, type: 'tool/result', data: { name: 'read_file', content: 'EXCLUDED_'.repeat(600) } },
+      ]
+      const excludedSession = makeMockLiveSession('sess-excluded-overflow', excludedEvents)
+      const subagentSession = makeMockLiveSession('sess-subagent-overflow', excludedEvents, undefined, {
+        origin: 'subagent',
+      })
+      const singleTurnEvents = [
+        { seq: 0, type: 'system/message', data: { content: 'sys' } },
+        { seq: 1, type: 'turn/start', data: { turn: 0 } },
+        { seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: 'analyze single open turn' }] } },
+        {
+          seq: 3,
+          type: 'assistant/message',
+          data: {
+            turn: 0,
+            step: 1,
+            role: 'assistant',
+            content: [{ type: 'tool-call', id: 'tc-single-1', name: 'read_file', arguments: { path: 'a.log' } }],
+          },
+        },
+        {
+          seq: 4,
+          type: 'tool/result',
+          data: {
+            turn: 0,
+            step: 1,
+            role: 'tool',
+            toolCallId: 'tc-single-1',
+            name: 'read_file',
+            content: [{ type: 'text', text: 'SINGLE_TURN_LOG\n'.repeat(300) }],
+          },
+        },
+        {
+          seq: 5,
+          type: 'assistant/message',
+          data: { turn: 0, step: 2, role: 'assistant', content: [{ type: 'text', text: 'step 2' }] },
+        },
+      ]
+      const singleTurnSession = makeMockLiveSession('sess-single-turn-overflow', singleTurnEvents)
+      const listeners = new Map()
+      const ctx = {
+        sessions: new Map([
+          [excludedSession.id, excludedSession],
+          [subagentSession.id, subagentSession],
+          [singleTurnSession.id, singleTurnSession],
+        ]),
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, [])
+          listeners.get(ev).push(fn)
+          return () => {}
+        },
+        inject() {},
+      }
+      apply(ctx, { configPath, dshHome: tmp, disableCurationScheduler: true })
+      const handler = (listeners.get('agent/request-error') || [])[0]
+      assert.ok(handler)
+
+      const dExcluded = await handler(
+        { agent: { id: excludedSession.id, session: excludedSession }, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal: { aborted: false } },
+        async () => ({ kind: 'fail' })
+      )
+      assert.equal(dExcluded?.kind, 'fail', '排除会话绝不允许爆窗自救越权改写')
+      assert.equal(excludedSession.events.length, excludedEvents.length)
+
+      const dSub = await handler(
+        { agent: { id: subagentSession.id, session: subagentSession }, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal: { aborted: false } },
+        async () => ({ kind: 'fail' })
+      )
+      assert.equal(dSub?.kind, 'fail', '未入白名单的 subagent 绝不允许爆窗自救越权改写')
+      assert.equal(subagentSession.events.length, excludedEvents.length)
+
+      const dSingle = await handler(
+        { agent: { id: singleTurnSession.id, session: singleTurnSession }, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal: { aborted: false } },
+        async () => ({ kind: 'fail' })
+      )
+      assert.equal(dSingle?.kind, 'retry', '单轮 open turn 爆窗必须回落步间 0-Token 观察遮蔽并返回 retry')
+      assert.ok(singleTurnSession.events.length > singleTurnEvents.length)
+    }
+
+    // 5) 第二轮盲审 P1-2：listSessions 拦截无前缀 UUID + agentPreset=memu-fork-*，且 runtime 4 入口直拦
+    {
+      const forkUuid = 'session-11111111-2222-3333-4444-555555555555'
+      const fakeCtx = {
+        get: (name) => {
+          if (name === 'sessionQuery') {
+            return {
+              listSessions: async () => [
+                { sessionId: forkUuid, cwd: '/tmp/ws', header: { id: forkUuid, agentPreset: 'memu-fork-consolidation' } },
+              ],
+            }
+          }
+          return null
+        },
+      }
+      const listed = await listSessions(fakeCtx, { config: { targetMode: 'all' }, dshHome: tmp })
+      assert.equal(listed.length, 1)
+      assert.equal(listed[0].matched, false)
+      assert.equal(listed[0].matchReason, 'memu_internal_session')
+
+      const forkSession = makeMockLiveSession(forkUuid, [{ seq: 0, type: 'system/message', data: { content: 'sys' } }], undefined, {
+        agentPreset: 'memu-fork-consolidation',
+      })
+      assert.equal((await runInTurnObservationMaskingForSession({}, forkSession, { dshHome: tmp, configPath })).reason, 'memu_internal_session')
+      assert.equal((await runColdArchiveForSession({}, forkSession, { dshHome: tmp, configPath, manualTrigger: true })).reason, 'memu_internal_session')
+      assert.equal((await commitPendingCurationsOnTurnEnd({}, forkSession, { dshHome: tmp, configPath })).reason, 'memu_internal_session')
+      assert.equal((await runCurationCycleForSession({}, forkSession, { dshHome: tmp, configPath, forceRun: true })).reason, 'memu_internal_session')
+    }
+
+    // 6) 第二轮盲审 P1-4：sync_identity_head 在 beforeWrite 拒写时绝不误置 armed，保持 pending 留待下轮重试
+    {
+      const curDir = path.join(tmp, 'curations-sync-head')
+      const events = [
+        { seq: 0, type: 'system/message', data: { content: '=== identity ===\nold head' } },
+        { seq: 1, type: 'user/message', data: { content: 'hello' } },
+        { seq: 2, type: 'system/message', data: { content: '=== identity ===\nduplicate trailing sys' } },
+      ]
+      const session = makeMockLiveSession('sess-sync-head-deny', events)
+      const curCfg = { ...loadConfig(configPath), curatePolicy: 'auto' }
+      const reqRes = requestSyncIdentityHead(curDir, session.id, events, curCfg, { reason: 'refresh' })
+      assert.equal(reqRes.ok, true, `requestSyncIdentityHead failed: ${JSON.stringify(reqRes)}`)
+      const denied = await applyPendingCurationsForSession({
+        session,
+        sessionId: session.id,
+        events: session.events,
+        config: curCfg,
+        curationDir: curDir,
+        appendTombstone: async () => ({ appended: true }),
+        memu: { fold: { beforeWrite: async () => ({ ok: false, reason: 'memu_busy' }), recordWrite: () => {} } },
+      })
+      assert.equal(denied.identityHeadArmed, false, 'beforeWrite 拒写时绝不得置为 armed')
+      const stAfterDeny = loadCurationState(curDir, session.id)
+      assert.equal(stAfterDeny.pendingSyncIdentityHead?.status, 'pending')
+    }
+
+    // 7) 第二轮盲审 P2-2：zstd 帧索引遇 0 字节空帧不撕裂跨帧折行，且近期写入（ageMs < 25）校验头哈希可复用缓存
+    if (typeof zlib.zstdCompressSync === 'function') {
+      clearZstdFrameIndexCache()
+      const zPath = path.join(tmp, 'empty-frame-split.jsonl.zstd')
+      const f1 = zlib.zstdCompressSync(Buffer.from('{"seq":1,"type":"user/message","data":{"content":"part1'))
+      const fEmpty = zlib.zstdCompressSync(Buffer.alloc(0))
+      const f2 = zlib.zstdCompressSync(Buffer.from('part2"}}\n{"seq":2,"type":"user/message","data":{"content":"ok"}}\n'))
+      fs.writeFileSync(zPath, Buffer.concat([f1, fEmpty, f2]))
+      const idx1 = getOrUpdateZstdFrameIndexSync(zPath)
+      assert.ok(idx1 && idx1.frames.length === 3)
+      assert.equal(idx1.frames[1].cleanBoundary, false, '夹在跨帧折行中的 0 字节空帧不得误标 cleanBoundary=true')
+      const idx2 = getOrUpdateZstdFrameIndexSync(zPath)
+      assert.equal(idx2, idx1, '刚写入不久但内容/头哈希未变的文件应命中帧索引缓存')
+      const ranged = readZstdSeqRangeSync(zPath, 1, 2)
+      assert.ok(ranged && ranged.some((ev) => JSON.stringify(ev).includes('part1part2')))
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

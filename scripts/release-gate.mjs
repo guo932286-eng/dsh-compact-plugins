@@ -90,7 +90,7 @@ execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'sync-to-fish-suite.m
 })
 console.log('[Gate 4] Bundled scripts/* self-consistency PASS')
 
-execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'pack-all.mjs')], {
+execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'pack-all.mjs'), '--strict'], {
   cwd: ROOT,
   stdio: 'inherit',
 })

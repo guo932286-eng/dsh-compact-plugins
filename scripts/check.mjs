@@ -74,11 +74,18 @@ for (const file of runtimeFiles) {
   }
 }
 
-// 2b. Tests & docs LF + privacy scan
+// 2b. Tests, docs, workflows & manifests LF + privacy scan
 const extraTextFiles = [
   ...walkJsFiles(path.join(ROOT, 'packages', 'dsh-companion-compact', 'test')),
   ...walkJsFiles(path.join(ROOT, 'packages', 'dsh-workfish-compact', 'test')),
   ...walkFiles(path.join(ROOT, 'docs'), /\.md$/),
+  ...walkFiles(path.join(ROOT, '.github', 'workflows'), /\.ya?ml$/),
+  path.join(ROOT, 'package.json'),
+  path.join(ROOT, 'packages', 'compact-core', 'package.json'),
+  path.join(ROOT, 'packages', 'dsh-companion-compact', 'package.json'),
+  path.join(ROOT, 'packages', 'dsh-companion-compact', 'cordis.patch.yml'),
+  path.join(ROOT, 'packages', 'dsh-workfish-compact', 'package.json'),
+  path.join(ROOT, 'packages', 'dsh-workfish-compact', 'cordis.patch.yml'),
   path.join(ROOT, 'README.md'),
   path.join(ROOT, 'CHANGELOG.md'),
   path.join(ROOT, 'NOTICE'),

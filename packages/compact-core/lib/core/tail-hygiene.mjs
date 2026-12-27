@@ -384,7 +384,7 @@ export function inspectTailSurface(events = [], rawConfig = {}, tailOptions = {}
     .filter((e) => e && typeof e.seq === 'number')
     .sort((a, b) => a.seq - b.seq)
 
-  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeSurface = getActiveSurfaceEvents(events)
   const activeChars = activeSurface.reduce((sum, e) => sum + getEventCharLength(e), 0)
   const activeReasoningChars = activeSurface.reduce(
     (sum, e) => sum + (e.type === 'assistant/message' ? extractAssistantReasoningText(e).length : 0),
@@ -968,7 +968,7 @@ export function planTailPrune(events = [], rawSeqs = [], rawConfig = {}, pruneOp
     }
   }
 
-  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeSurface = getActiveSurfaceEvents(events)
   const idxBySeq = new Map(activeSurface.map((e, i) => [e.seq, i]))
   const protectedMap = computeProtectedSurfaceIndices(activeSurface, openTurnStartSeq, config)
   const { groupBySurfaceIdx } = buildSurfaceToolPairGroups(activeSurface, protectedMap)

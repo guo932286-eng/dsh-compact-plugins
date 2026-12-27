@@ -158,7 +158,9 @@ function decompressSingleFrameSync(fd, start, end, maxOutputBytes = MAX_FRAME_OU
 function extractFrameSeqBounds(text, prevLeftover = '') {
   let minSeq = Infinity
   let maxSeq = -1
-  const cleanBoundary = text.length === 0 || text.charCodeAt(text.length - 1) === 10
+  // 0 字节空帧不改变跨帧边界状态，避免撕裂被空帧隔开的跨帧折行
+  const cleanBoundary =
+    text.length === 0 ? prevLeftover.length === 0 : text.charCodeAt(text.length - 1) === 10
   const combined = prevLeftover ? prevLeftover + text : text
   let lineStart = 0
   let lastLineStart = 0
@@ -168,8 +170,14 @@ function extractFrameSeqBounds(text, prevLeftover = '') {
     let nl = combined.indexOf('\n', lineStart)
     if (nl === -1) nl = len
     if (nl > lineStart) {
-      const line = combined.slice(lineStart, Math.min(nl, lineStart + 512))
-      const m = line.match(/"seq"\s*:\s*(\d+)/)
+      const head = combined.slice(lineStart, Math.min(nl, lineStart + 512))
+      let m = head.match(/"seq"\s*:\s*(\d+)/)
+      if (!m && nl - lineStart > 512) {
+        const seqKeyIdx = combined.indexOf('"seq"', lineStart)
+        if (seqKeyIdx !== -1 && seqKeyIdx < nl) {
+          m = combined.slice(seqKeyIdx, Math.min(nl, seqKeyIdx + 64)).match(/"seq"\s*:\s*(\d+)/)
+        }
+      }
       if (m) {
         const s = Number(m[1])
         if (Number.isSafeInteger(s)) {
@@ -235,15 +243,14 @@ export function getOrUpdateZstdFrameIndexSync(filePath, options = {}) {
   const fd = fs.openSync(filePath, 'r')
   try {
     const headerHash64 = readHeaderHash64Sync(fd, fileSize)
-    // 同毫秒/近期写入但内容未变：验证 headerHash64 + mtimeNs + ctimeNs 后可安全复用
+    // 同毫秒/近期写入（ageMs < 25）但内容未变：验证 headerHash64 + mtimeNs + ctimeNs 后安全复用
     if (
       existing &&
       existing.ino === stat.ino &&
       existing.fileSize === fileSize &&
       existing.mtimeNs === stat.mtimeNs &&
       existing.ctimeNs === stat.ctimeNs &&
-      existing.headerHash64 === headerHash64 &&
-      ageMs >= 25
+      existing.headerHash64 === headerHash64
     ) {
       touchCacheEntry(filePath, existing)
       return existing

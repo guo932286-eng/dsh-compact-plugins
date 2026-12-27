@@ -225,7 +225,7 @@ export function planObservationMasking(events = [], config = {}, options = {}) {
   const sorted = [...events]
     .filter((e) => e && typeof e.seq === 'number')
     .sort((a, b) => a.seq - b.seq)
-  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeSurface = getActiveSurfaceEvents(events)
   if (activeSurface.length === 0) return []
 
   const pinnedSet =
@@ -379,14 +379,14 @@ export function planInTurnObservationMasking(events = [], config = {}, options =
 
   const currentStep = Number.isFinite(options.currentStep) ? Math.floor(options.currentStep) : 0
   const minStepsBehind = Math.max(
-    1,
+    0,
     Number.isFinite(options.minStepsBehind) ? Math.floor(options.minStepsBehind) : 3
   )
   if (currentStep <= minStepsBehind) {
     return { items: [], inTurnToolChars: 0, openTurnStartSeq }
   }
 
-  const activeSurface = getActiveSurfaceEvents(sorted)
+  const activeSurface = getActiveSurfaceEvents(events)
   const inTurnEvents = activeSurface.filter((ev) => ev && ev.seq > openTurnStartSeq)
   if (inTurnEvents.length === 0) {
     return { items: [], inTurnToolChars: 0, openTurnStartSeq }
