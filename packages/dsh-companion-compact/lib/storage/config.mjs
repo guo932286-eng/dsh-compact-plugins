@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { atomicWriteUtf8Sync, withFileLockSync } from './file-lock.mjs'
+import { safeGetService } from '../contracts/host-compat.mjs'
+import { PRESET } from '../contracts/preset.mjs'
 import {
   DEFAULT_CONFIG,
   isMemuInternalSession,
@@ -10,10 +12,94 @@ import {
   normalizeDirForCompare,
   normalizeDirPath,
   normalizeSid,
-  resolveConfigPath,
-  resolveDshHome,
 } from '../contracts/config-normalize.mjs'
 export * from '../contracts/config-normalize.mjs'
+
+export function maskDisplayPath(rawPath, dshHome = '') {
+  const raw = String(rawPath ?? '').trim()
+  if (!raw) return ''
+  const norm = raw.replace(/\\/g, '/')
+  const normCmp = normalizeDirForCompare(raw)
+  if (typeof dshHome === 'string' && dshHome.trim()) {
+    const homeDir = path.resolve(dshHome.trim())
+    const homeCmp = normalizeDirForCompare(homeDir)
+    if (normCmp === homeCmp) return '$DSH_HOME'
+    if (normCmp.startsWith(`${homeCmp}/`)) {
+      const baseLen = homeDir.replace(/\\/g, '/').replace(/\/+$/, '').length
+      return `$DSH_HOME${norm.slice(baseLen)}`
+    }
+  }
+  const osHome = os.homedir()
+  if (osHome) {
+    const osHomeNorm = osHome.replace(/\\/g, '/').replace(/\/+$/, '')
+    const osHomeCmp = normalizeDirForCompare(osHome)
+    if (normCmp === osHomeCmp) return '~'
+    if (normCmp.startsWith(`${osHomeCmp}/`)) {
+      return `~${norm.slice(osHomeNorm.length)}`
+    }
+  }
+  return norm.replace(
+    /^(?:file:\/\/\/?)?(?:\/(?:r[o]ot|home\/[^/]+|Users\/[^/]+|storage\/emulated\/\d+)|[A-Za-z]:\/Users\/[^/]+)(?=\/|$)/i,
+    '~'
+  )
+}
+
+export function resolveDshHome(ctx = null, explicitDshHome = '') {
+  if (typeof explicitDshHome === 'string' && explicitDshHome.trim()) {
+    return path.resolve(explicitDshHome.trim())
+  }
+  try {
+    const p = safeGetService(ctx, 'dshHomePath')
+    const val = typeof p === 'function' ? p() : p
+    if (typeof val === 'string' && val.trim()) {
+      return path.resolve(val.trim())
+    }
+  } catch {
+    // 忽略宿主 dshHomePath 读取异常，继续按环境变量和主目录兜底
+  }
+  if (typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.trim()) {
+    return path.resolve(process.env.DSH_HOME.trim())
+  }
+  return path.join(os.homedir(), '.dsh')
+}
+
+export function resolveStateDir(ctx = null, options = {}) {
+  if (typeof options?.configPath === 'string' && options.configPath.trim()) {
+    return path.dirname(options.configPath.trim())
+  }
+  return path.join(resolveDshHome(ctx, options?.dshHome), PRESET.configDirName)
+}
+
+export function resolveConfigPath(ctx = null, options = {}) {
+  if (typeof options?.configPath === 'string' && options.configPath.trim()) {
+    return options.configPath.trim()
+  }
+  return path.join(resolveStateDir(ctx, options), 'config.json')
+}
+
+export function resolveDebugLogPath(ctx = null, config = {}, options = {}) {
+  if (options?.debugLogPath === null || options?.debugLogPath === false) return null
+  if (typeof options?.debugLogPath === 'string' && options.debugLogPath.trim()) {
+    return options.debugLogPath.trim()
+  }
+  if (process.env.NODE_TEST_CONTEXT) return null
+  if (config?.debug !== true) return null
+  return path.join(resolveStateDir(ctx, options), 'debug.log')
+}
+
+export function resolveDefaultColdArchiveRoot(ctx = null, options = {}) {
+  if (typeof options?.coldArchiveRoot === 'string' && options.coldArchiveRoot.trim()) {
+    return normalizeDirPath(options.coldArchiveRoot) || options.coldArchiveRoot.trim()
+  }
+  return path.join(resolveStateDir(ctx, options), 'cold-archives')
+}
+
+export function resolveCurationDir(ctx = null, options = {}) {
+  if (typeof options?.curationDir === 'string' && options.curationDir.trim()) {
+    return normalizeDirPath(options.curationDir) || options.curationDir.trim()
+  }
+  return path.join(resolveStateDir(ctx, options), 'curations')
+}
 
 const corruptedConfigMap = new Map()
 const MAX_CONFIG_CACHE = 16
@@ -157,9 +243,18 @@ export function saveConfig(patchOrUpdater = {}, configPath = resolveConfigPath()
 
     const patch =
       typeof patchOrUpdater === 'function' ? patchOrUpdater(current) : patchOrUpdater
+    const patchObj = patch && typeof patch === 'object' ? { ...patch } : {}
+    // 切换 compactProfile 且未显式指定 anchoredSummaryEnabled 时，自动随新档位默认切换（仅 work 档默认开启）
+    if (
+      patchObj.compactProfile !== undefined &&
+      patchObj.compactProfile !== current.compactProfile &&
+      patchObj.anchoredSummaryEnabled === undefined
+    ) {
+      patchObj.anchoredSummaryEnabled = patchObj.compactProfile === 'work'
+    }
     const next = normalizeConfig({
       ...current,
-      ...(patch && typeof patch === 'object' ? patch : {}),
+      ...patchObj,
     })
 
     atomicWriteUtf8Sync(absPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })

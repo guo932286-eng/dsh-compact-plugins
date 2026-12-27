@@ -50,7 +50,7 @@ function safeSidFilename(sessionId) {
 export function curationStatePath(curationDir, sessionId) {
   const safe = safeSidFilename(sessionId)
   if (!curationDir || !safe) return ''
-  return path.join(curationDir, `${safe}.json`)
+  return path.resolve(curationDir, `${safe}.json`)
 }
 
 export function createEmptyCurationState(sessionId = '') {
@@ -117,7 +117,10 @@ export function loadCurationState(curationDir, sessionId) {
   }
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'))
-    if (!raw || typeof raw !== 'object') return empty
+    if (!raw || typeof raw !== 'object') {
+      curationStateCache.delete(filePath)
+      return empty
+    }
     const normalized = {
       ...empty,
       ...raw,
@@ -883,7 +886,8 @@ export async function applyPendingCurationsForSession({
   let rewritesApplied = 0
   const remainingRewrites = state.pendingRewrites.filter((r) => r.status !== 'pending')
 
-  for (const rw of readyRewrites) {
+  for (let rwIdx = 0; rwIdx < readyRewrites.length; rwIdx += 1) {
+    const rw = readyRewrites[rwIdx]
     const activeSurface = refreshLive()
     const targetEv = activeSurface.find((e) => e?.seq === rw.targetSeq)
     if (!targetEv || !isSummaryOwnTombstone(targetEv)) {
@@ -893,9 +897,11 @@ export async function applyPendingCurationsForSession({
     if (memu?.fold) {
       const permit = await memu.fold.beforeWrite()
       if (!permit?.ok) {
-        log?.(`MemU 折叠许可未获批（${permit?.reason || 'denied'}），暂停剩余重写`)
-        remainingRewrites.push(rw)
-        continue
+        log?.(`MemU 折叠许可未获批（${permit?.reason || 'denied'}），归队剩余重写并中止本轮`)
+        for (let rem = rwIdx; rem < readyRewrites.length; rem += 1) {
+          remainingRewrites.push(readyRewrites[rem])
+        }
+        break
       }
     }
     const previousOrigin = resolveTombstoneOrigin(targetEv, rw.beforeText)

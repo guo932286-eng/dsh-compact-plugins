@@ -490,7 +490,12 @@ export async function listSessions(ctx, options = {}) {
     if (row.archived) continue
     const sid = normalizeSid(row.sessionId)
     const match = matchTargetSession(
-      { sessionId: row.sessionId, cwd: row.cwd },
+      {
+        sessionId: row.sessionId,
+        cwd: row.cwd,
+        header: row.header,
+        agentPreset: row.agentPreset ?? row.header?.agentPreset,
+      },
       config,
       { ctx, dshHome, discovery }
     )

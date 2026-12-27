@@ -187,10 +187,34 @@ export function getEventCharLength(event) {
   return extractEventText(event).length
 }
 
+export const FAST_SURFACE_NODES_SYMBOL = Symbol.for('dsh.compact.fastSurfaceNodes')
+
 /**
  * 严格按 DSH `foldSurface` 原位替换语义计算活跃 surface 节点序列（保持 surface 顺序）。
+ * 若输入为 `buildFastSessionEventView` 构造的快路径视图（附带宿主权威 `session.surface.nodes` 顺序），
+ * 直接按权威顺序 O(N_surface) 投影，彻底避免丢失被替换旧节点导致的乱序或静默删活节点。
  */
 export function getActiveSurfaceEvents(events = []) {
+  const precomputedNodes = events?.[FAST_SURFACE_NODES_SYMBOL]
+  if (Array.isArray(precomputedNodes)) {
+    const bySeq = new Map()
+    for (const ev of events) {
+      if (ev && typeof ev.seq === 'number' && !bySeq.has(ev.seq)) {
+        bySeq.set(ev.seq, ev)
+      }
+    }
+    const projected = []
+    for (const seq of precomputedNodes) {
+      const ev = bySeq.get(seq)
+      if (ev && isSurfaceEvent(ev)) {
+        projected.push(ev)
+      }
+    }
+    if (projected.length === precomputedNodes.length) {
+      return projected
+    }
+  }
+
   const sorted = [...events]
     .filter((e) => e && typeof e.seq === 'number')
     .sort((a, b) => a.seq - b.seq)

@@ -51,7 +51,7 @@ export const PRESET = Object.freeze({
   toolDescription:
     '管理工具鱼（干活+陪伴双轨）短期记忆压缩插件（dsh-workfish-compact）并支持回查原话与自主记忆自理：当需要翻回被折叠的历史原话时调 recall；当对方纠正你的语气/称呼/设定、你发现旧摘要明显端着或失真、或想钉住刚达成的重要共识原话时，可调 curate_list / pin / unpin / rewrite_summary / mark_foldable / sync_identity_head 整理记忆（普通日常闲聊不要频繁调用）；也支持只读体检、切换 hybrid/work/companion 档位、状态查询与排队立即压缩。',
   useLlmDescription:
-    '摘要路径总控开关：是否启用原生模型生成摘要（默认 true；设为 false 时直接走本地规则，summaryPrompt、工具精华/锚点补漏与模型路由项不生效，本地摘要信息量改由 maxSummaryChars 控制）。',
+    '摘要路径总控开关：是否启用原生模型生成摘要（默认 true；设为 false 时直接走本地规则，summaryPrompt、折后锚点补漏与模型路由项不生效，本地摘要由 maxSummaryChars、compactProfile 与 includeToolDigest 控制）。',
   selfCheckSummaryTags: '三档分化 / 多帧 .zstd / 信号防误报正常',
   ui: Object.freeze({
     ns: 'dsh-workfish-compact',

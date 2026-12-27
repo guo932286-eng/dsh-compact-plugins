@@ -1,6 +1,6 @@
 # dsh-companion-compact
 
-适用于 **DSH 0.2.x / 0.3.x（Node 22.15+）** 的通用陪伴 / 养鱼长对话短期记忆压缩插件。零第三方依赖，不侵入其他插件源码，跨 Windows / macOS / Linux / Android `dsh-go` 通用。
+适用于 **DSH 0.2.x / 0.3.x / 0.4.x（Node 22.15+）** 的通用陪伴 / 养鱼长对话短期记忆压缩插件。零第三方依赖，不侵入其他插件源码，跨 Windows / macOS / Linux / Android `dsh-go` 通用。
 
 ---
 
@@ -49,7 +49,7 @@
 
 ## 安装方法
 
-> 要求：DSH `>=0.2.0-rc.2 <0.4.0-0`，Node.js `>=22.15.0`（低版本 Node 22.0–22.14 会自动降级为仅压缩内存活跃事件，无法回读 `.zstd` 冷历史文件）。
+> 要求：DSH `>=0.2.0-rc.2 <0.5.0-0`，Node.js `>=22.15.0`（低版本 Node 22.0–22.14 会自动降级为仅压缩内存活跃事件，无法回读 `.zstd` 冷历史文件）。
 
 ### 方式一：下载 Release `.tgz` 离线包安装（推荐）
 
@@ -59,7 +59,7 @@
 下载后执行：
 
 ```sh
-dsh plugin --profile web add ./dsh-companion-compact-0.4.1.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.6.0.tgz
 ```
 
 ### 方式二：从本地目录链接安装
@@ -89,7 +89,7 @@ dsh plugin --profile web add dsh-companion-compact
 2. **手机 `dsh-go` 原生面板**：在对话详情页「插件」或「全部功能」里打开「**短期记忆压缩**」
    - 支持直接开关总控与「切为仅手动 / 开启自动触发」、绑定/排除当前会话与切换常用档位。
 3. **对话工具 `companion_compact_config`**：在聊天里让助手操作**当前对话会话**
-   - 支持 `action`: `status` / `on` / `off` / `bind` / `unbind` / `bind_workdir` / `unbind_workdir` / `set` / `compact_now` / `recall` / `self_check`；网页设置页与手机面板均支持「自检 2k / 2轮」快捷档位与「一键自检」（零 Token 只读验机）。
+   - 支持 `action`: `status` / `on` / `off` / `bind` / `unbind` / `bind_workdir` / `unbind_workdir` / `set` / `compact_now` / `mask_now` / `recall` / `archive_list` / `archive_read` / `curate_status` / `curate_now` / `curate_pin` / `curate_unpin` / `self_check`；网页设置页与手机面板均支持「自检 2k / 2轮」快捷档位与「一键自检」（零 Token 只读验机）。
    - **安全边界**：模型可调用工具中的 `compact_now`、`recall`、`bind`、`unbind` 与 `bind_workdir` / `unbind_workdir` 严格锁定仅允许读写**当前对话会话及其所属工作区**，且 `set` 禁止模型改写 `targetMode`、`summaryPrompt`、`summarizationProvider`、`summarizationModel` 与 `ignoreSourceKinds`；跨会话统一管理、跨会话检视/回查与高敏感路由配置保留给受宿主 `WebServer` 认证与 `connection.admit` / `requestRejection`、同源校验及 `Content-Type: application/json` 护栏保护的网页工作台。
    - *提示*：如果使用 `@ssamurias/dsh-fish` 且开启了 `tools.restrict: true`，需在 `tools.allow` 中放行 `companion_compact_config` 才能通过对话调用该工具（不放行也不影响自动压缩本身及网页/手机面板操作）。
 
@@ -109,7 +109,14 @@ dsh plugin --profile web add dsh-companion-compact
 | `excludeSessionIds` | `[]` | 明确排除的会话 ID 列表（优先级高于自动识别与手动直压） |
 | `workdirs` | `[]` | 绑定的工作区目录列表（支持 `~` 展开） |
 | `thresholdChars` | `60000` | 活跃上下文超过该字符数后触发折叠（最小 `100`） |
+| `thresholdContextPercent` | `18` | 按当前模型上下文窗口百分比触发压缩的动态水位（`0` 关闭，范围 `0`–`85`） |
+| `contextPercentGraceTurns` | `15` | 启用百分比触发后，至少满多少轮才允许按窗口占比触发（范围 `0`–`200`） |
 | `keepRecentTurns` | `8` | 严格保留最近多少轮原始对话不折叠（最小 `0`） |
+| `observationMaskingEnabled` | `false` | 陪伴版默认关闭；开启后在保护线前对超长旧工具输出做 0-Token 原位观察遮蔽 |
+| `observationMaskMinChars` | `1500` | 触发观察遮蔽的单条工具输出最小字符阈值（`200`–`50000`） |
+| `phoneSkillsStripEnabled` | `true` | 自动折叠早期历史轮中重复注入的 `phone-skills` 引导块（保留最新一条） |
+| `anchoredSummaryEnabled` | `false` | 是否启用五段式增量锚定摘要（陪伴版默认关闭，可在网页端按需开启） |
+| `memuEmergencyContextPercent` | `0` | MemU 协同超紧急穿透的窗口占比水位（`0` 表示按当前模型窗口与预留输出自动计算，严格低于宿主原生压缩线） |
 | `maxSummaryChars` | `4000` | 单条摘要的最大字数上限（模型与本地规则模式均生效，最小 `100`；放宽默认预算以避免长对话下用户发言占满配额导致助手回复被挤空） |
 | `replyMaxChars` | `300` | 本地摘要与模型回退兜底时，单条助手回复保留的最大字数（范围 `40`–`2000`，网页设置页与工具均已直接暴露可调） |
 | `replySentenceLimit` | `2` | 本地摘要与模型回退兜底时，单条助手回复最多保留的完整句数（范围 `1`–`10`，配合自动计算的预裁剪窗口，消除多层叠加截断） |

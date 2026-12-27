@@ -3,6 +3,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { safeGetService } from '../contracts/host-compat.mjs'
 import {
+  isMemuInternalSession,
   isPathInside,
   loadConfig,
   matchTargetSession,
@@ -75,7 +76,7 @@ import {
   describeMemuLinkage,
   getDefaultMemuLink,
   getMemuSyncState,
-  resolveReservedCompletionTokens,
+  resolveReservedCompletionTokensAsync,
 } from '../host/memu-coordination.mjs'
 
 export { hasActiveHostCompaction }
@@ -211,6 +212,7 @@ function slimParsedSessionEvent(parsed, maxSeqExclusive) {
         ? {
             ...(cfg.provider !== undefined ? { provider: cfg.provider } : {}),
             ...(cfg.model !== undefined ? { model: cfg.model } : {}),
+            ...(Number.isFinite(cfg.maxTokens) ? { maxTokens: cfg.maxTokens } : {}),
           }
         : {}
     return {
@@ -324,8 +326,14 @@ function resolveSessionArchivePath(sid, sessionsRoot) {
 function readCachedSessionEvents(targetFile, stat) {
   const hit = sessionEventsCache.get(targetFile)
   if (!hit) return null
-  if (hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) {
-    // LRU 刷新
+  const ageMs = Date.now() - Number(stat.mtimeMs)
+  if (
+    ageMs >= 25 &&
+    hit.mtimeNs === stat.mtimeNs &&
+    hit.ctimeNs === stat.ctimeNs &&
+    hit.size === stat.size &&
+    hit.ino === stat.ino
+  ) {
     sessionEventsCache.delete(targetFile)
     sessionEventsCache.set(targetFile, hit)
     return hit.events.slice()
@@ -344,8 +352,10 @@ function writeCachedSessionEvents(targetFile, stat, events) {
     if (oldest !== undefined) sessionEventsCache.delete(oldest)
   }
   sessionEventsCache.set(targetFile, {
-    mtimeMs: stat.mtimeMs,
+    mtimeNs: stat.mtimeNs,
+    ctimeNs: stat.ctimeNs,
     size: stat.size,
+    ino: stat.ino,
     events: events.slice(),
   })
 }
@@ -376,7 +386,7 @@ export function readSessionFileEvents(sessionId, dshHome, options = {}) {
     let fileStat = null
     if (cacheEligible) {
       try {
-        fileStat = fs.statSync(targetFile)
+        fileStat = fs.statSync(targetFile, { bigint: true })
         const cached = readCachedSessionEvents(targetFile, fileStat)
         if (cached) return cached
       } catch {
@@ -958,7 +968,8 @@ export async function applyInPlacePrunesToSession(
         wireEvent,
         replaceOpts,
         fallbackEvents: item.event ? [item.event] : liveSnapshot,
-        forceEmitPrune: true,
+        // 对旧 0.2.x 非原子多参宿主保守跳过 compaction/prune，避免半成半败留下孤立 claim；原生批写宿主自动原子写 prune，单参/mock 仍写 prune
+        forceEmitPrune: !isDshMultiArgSession(session) || isNativeBatchCapableSession(session),
       },
       customAppendEvent
     )
@@ -1057,7 +1068,7 @@ export async function runInTurnObservationMaskingForSession(ctx, session, option
     }
     const dynEmergencyPct = computeDynamicMemuEmergencyPercent({
       contextWindow,
-      reservedCompletionTokens: resolveReservedCompletionTokens({
+      reservedCompletionTokens: await resolveReservedCompletionTokensAsync({
         events,
         contextWindow,
         llm: options.llm ?? safeGetService(ctx, 'llm'),
@@ -1125,6 +1136,9 @@ export async function runInTurnObservationMaskingForSession(ctx, session, option
 export async function runObservationMaskAndCleanForSession(ctx, session, options = {}) {
   const sessionId = resolveSessionId(session)
   const normSid = normalizeSid(sessionId)
+  if (normSid && isMemuInternalSession(sessionId, session)) {
+    return { executed: false, reason: 'memu_internal_session', phoneStrippedCount: 0, maskedCount: 0, savedChars: 0 }
+  }
   const inFlight = getInFlightSet(options)
   const shouldAcquireLock = Boolean(normSid && options.lockHeldByCaller !== true)
   if (shouldAcquireLock) {
@@ -1326,6 +1340,14 @@ export async function runCompactionForSession(ctx, session, options = {}) {
         tombstones: [],
       }
     }
+    if (isMemuInternalSession(sessionId, session)) {
+      return {
+        executed: false,
+        reason: 'memu_internal_session',
+        matchReason: 'memu_internal_session',
+        tombstones: [],
+      }
+    }
 
     let matchReason = 'forced'
     if (!options.forceTargetMatch) {
@@ -1484,7 +1506,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       )
       const dynamicEmergencyPct = computeDynamicMemuEmergencyPercent({
         contextWindow: ctxWindow,
-        reservedCompletionTokens: resolveReservedCompletionTokens({
+        reservedCompletionTokens: await resolveReservedCompletionTokensAsync({
           events,
           contextWindow: ctxWindow,
           llm: options.llm ?? safeGetService(ctx, 'llm'),
@@ -1724,12 +1746,13 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       }
     }
 
-    const LLM_CONCURRENCY = 2
+    // 开启五段式增量锚定摘要时必须串行，确保后段可继承前段新生成的锚点基线；否则 2 路受控并发
+    const LLM_CONCURRENCY = effectiveConfig.anchoredSummaryEnabled === true ? 1 : 2
     const callerSignal = options.signal ?? null
     const fallbackToLocalOnLlmError = options.fallbackToLocalOnLlmError !== false
     const precomputedSummaries = new Array(runsToDo.length).fill(null)
 
-    if (effectiveSummarizer && runsToDo.length > 1) {
+    if (effectiveSummarizer && runsToDo.length > 1 && LLM_CONCURRENCY > 1) {
       // 按波次（每波 2 路）受控并发生成摘要：每波前检查取消信号与 MemU 租约续期
       for (let waveStart = 0; waveStart < runsToDo.length; waveStart += LLM_CONCURRENCY) {
         if (callerSignal?.aborted) break
@@ -1767,10 +1790,18 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       }
     }
 
+    let chainedAnchorText = ''
     for (const [i, run] of runsToDo.entries()) {
+      if (memuStop) {
+        dbg(`第 ${i + 1}/${runsToDo.length} 段前因 MemU 租约终止（${memuStop}），短路停止后续摘要与落盘`)
+        break
+      }
       if (callerSignal?.aborted) {
         dbg(`第 ${i + 1}/${runsToDo.length} 段前收到取消信号，停止后续落盘`)
         break
+      }
+      if (effectiveConfig.anchoredSummaryEnabled === true && run.kind === 'summarize' && chainedAnchorText) {
+        run.priorAnchorText = chainedAnchorText
       }
       dbg(`第 ${i + 1}/${runsToDo.length} 段开始 seq ${run.startSeq}-${run.endSeq} (${run.kind})`)
       let summaryResult
@@ -1792,6 +1823,10 @@ export async function runCompactionForSession(ctx, session, options = {}) {
           (await buildSummaryDetailed(run, effectiveConfig, effectiveSummarizer, {
             signal: callerSignal,
           }))
+        if (callerSignal?.aborted) {
+          dbg(`第 ${i + 1}/${runsToDo.length} 段摘要期间收到取消信号，放弃写入本地兜底与落盘`)
+          break
+        }
         if (
           !fallbackToLocalOnLlmError &&
           effectiveSummarizer &&
@@ -1811,6 +1846,11 @@ export async function runCompactionForSession(ctx, session, options = {}) {
         }
       }
 
+      if (callerSignal?.aborted) {
+        dbg(`第 ${i + 1}/${runsToDo.length} 段落盘前收到取消信号，停止写入`)
+        break
+      }
+
       const tombstone = buildTombstoneEvent(run, summaryResult.text, {
         summarizer: summaryResult.summarizer,
         origin: summaryResult.origin,
@@ -1826,6 +1866,10 @@ export async function runCompactionForSession(ctx, session, options = {}) {
         dshHome,
         options
       )
+      if (callerSignal?.aborted) {
+        dbg(`第 ${i + 1}/${runsToDo.length} 段实时校验后收到取消信号，停止写入`)
+        break
+      }
       if (!Array.isArray(liveEvents) || liveEvents.length === 0) {
         dbg(`中止写入 seq ${run.startSeq}-${run.endSeq}：无法获取实时事件以校验并发状态（fail-closed）`)
         return {
@@ -1886,13 +1930,21 @@ export async function runCompactionForSession(ctx, session, options = {}) {
 
       tombstones.push(tombstone)
       memu?.fold.recordWrite(tombstone)
+      if (effectiveConfig.anchoredSummaryEnabled === true && run.kind === 'summarize' && summaryResult?.text) {
+        chainedAnchorText = String(summaryResult.text)
+          .split(/\r?\n/)
+          .filter((l) => !/^\[(?:短期记忆摘要|阶段记忆总览)/.test(l.trim()) && !l.includes('不作当前说话语气参考'))
+          .join('\n')
+          .trim()
+          .slice(0, 2400)
+      }
       dbg(`第 ${i + 1} 段写入成功，摘要 ${summaryResult.text.length} 字`)
     }
 
     if (tombstones.length === 0) {
       return {
         executed: false,
-        reason: memuStop ?? 'skipped_contended_or_changed',
+        reason: callerSignal?.aborted ? 'aborted' : (memuStop ?? 'skipped_contended_or_changed'),
         plan,
         tombstones,
       }
@@ -2233,6 +2285,14 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
         executed: false,
         reason: 'not_target_session',
         matchReason: 'missing_session_id',
+        tombstones: [],
+      }
+    }
+    if (isMemuInternalSession(sessionId, session)) {
+      return {
+        executed: false,
+        reason: 'memu_internal_session',
+        matchReason: 'memu_internal_session',
         tombstones: [],
       }
     }
@@ -2912,7 +2972,9 @@ export async function runCurationCycleForSession(ctx, session, options = {}) {
           config: effectiveConfig,
           curationDir,
           appendTombstone: (tomb) =>
-            appendTombstoneToSession(ctx, session, sessionId, tomb, options.appendEvent),
+            appendTombstoneToSession(ctx, session, sessionId, tomb, options.appendEvent, {
+              liveEvents: events,
+            }),
           memu,
           log: dbg,
         })

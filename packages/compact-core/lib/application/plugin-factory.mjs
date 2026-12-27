@@ -1748,7 +1748,25 @@ export function apply(ctx, options = {}) {
       if (inFlightSessions.has(normSid)) return invokeNext()
       inFlightSessions.add(normSid)
       try {
-        const res = await runCompactionForSession(ctx, session, {
+        // 1) 若当前处于少轮长工具链爆窗，先尝试 0-Token 观察遮蔽减压（emergency fail-open）
+        let freedByMask = false
+        if (cfg.observationMaskingEnabled === true) {
+          try {
+            const maskRes = await runObservationMaskAndCleanForSession(ctx, session, {
+              ...options,
+              inFlightSessions,
+              force: true,
+              lockHeldByCaller: true,
+              keepRecentTurns: 0,
+            })
+            if (maskRes?.executed && Number(maskRes?.savedChars) >= 4000) {
+              freedByMask = true
+            }
+          } catch {
+            // fail-open
+          }
+        }
+        let res = await runCompactionForSession(ctx, session, {
           ...options,
           inFlightSessions,
           autoTrigger: true,
@@ -1760,7 +1778,22 @@ export function apply(ctx, options = {}) {
           signal: norm?.signal,
           llm: options.llm ?? llmRef.current,
         })
-        if (!norm?.signal?.aborted && res?.executed === true) {
+        // 少于 4 轮即爆窗时，退一步压缩保留 0 历史轮（仍硬保护当前未闭合 open turn）
+        if (!norm?.signal?.aborted && !res?.executed && res?.reason === 'insufficient_turns') {
+          res = await runCompactionForSession(ctx, session, {
+            ...options,
+            inFlightSessions,
+            autoTrigger: true,
+            emergency: true,
+            ignoreBatchGate: true,
+            ignoreThreshold: true,
+            keepRecentTurns: 0,
+            lockHeldByCaller: true,
+            signal: norm?.signal,
+            llm: options.llm ?? llmRef.current,
+          })
+        }
+        if (!norm?.signal?.aborted && (res?.executed === true || freedByMask)) {
           overflowRecoveries.set(normSid, (overflowRecoveries.get(normSid) ?? 0) + 1)
           return { kind: 'retry' }
         }

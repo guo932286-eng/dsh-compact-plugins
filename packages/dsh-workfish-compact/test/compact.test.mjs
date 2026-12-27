@@ -1187,7 +1187,7 @@ test('7. v0.1.5 安全与健壮性审计全面回归（H1-H2 / M1-M7 / L1-L4 / �
     ['-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\n-----END RSA PRIVATE KEY-----', 'MIIEpAIBAAKCAQEA1234567890'],
     ['sk-proj1234567890abcdefghij12345', 'proj1234567890'],
     ['ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ123456'],
-    ['fbo_abcdefghijklmnopqrstuvwxyz1234', 'abcdefghijklmnopqrstuvwxyz1234'],
+    ['fbo_' + 'abcdefghijklmnopqrstuvwxyz1234', 'abcdefghijklmnopqrstuvwxyz1234'],
   ]
   for (const [sample, leak] of secretSamples) {
     const masked = redactSensitiveText(sample)

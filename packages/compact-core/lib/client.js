@@ -1558,6 +1558,24 @@
                     ),
                   ])
                 : null,
+              h(
+                'button',
+                {
+                  key: 'btn-anchored',
+                  type: 'button',
+                  className: 'dcc-btn ' + (cfg.anchoredSummaryEnabled === true ? 'primary' : ''),
+                  disabled: Boolean(busy),
+                  title: '五段式增量锚定摘要（work 档默认开，hybrid/companion 默认关）',
+                  onClick: () =>
+                    runAction(
+                      'anchored',
+                      '/config',
+                      { anchoredSummaryEnabled: !(cfg.anchoredSummaryEnabled === true) },
+                      '已更新五段式锚定摘要开关'
+                    ),
+                },
+                '五段式锚定摘要：' + (cfg.anchoredSummaryEnabled === true ? '开' : '关')
+              ),
               h('div', { className: 'dcc-field', key: 'mode', style: { minWidth: '215px' } }, [
                 h(
                   'select',

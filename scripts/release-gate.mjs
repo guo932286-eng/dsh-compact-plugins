@@ -76,7 +76,7 @@ for (const entry of fs.readdirSync(scriptsDir)) {
   if (!entry.endsWith('.mjs')) continue
   const full = path.join(scriptsDir, entry)
   execFileSync(process.execPath, ['--check', full], { stdio: 'pipe' })
-  if (entry === 'release-gate.mjs' || entry === 'sync-to-fish-suite.mjs') continue
+  if (entry === 'release-gate.mjs') continue
   const text = fs.readFileSync(full, 'utf8')
   for (const re of brokenScriptRefs) {
     if (re.test(text)) {
@@ -84,6 +84,10 @@ for (const entry of fs.readdirSync(scriptsDir)) {
     }
   }
 }
+execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'sync-to-fish-suite.mjs'), '--check'], {
+  cwd: ROOT,
+  stdio: 'inherit',
+})
 console.log('[Gate 4] Bundled scripts/* self-consistency PASS')
 
 execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'pack-all.mjs')], {
@@ -104,6 +108,20 @@ for (const line of checksumText.trim().split('\n')) {
 
 const PRIVACY_RE = /\/root\/(?:\.dsh|workspace)|\/storage\/emulated\/\d+\/|\b(?:SESSDATA\s*=\s*[A-Za-z0-9%_-]{8,}|bili_jct\s*=\s*[0-9a-fA-F]{12,}|fbo_[A-Za-z0-9_-]{8,})\b/
 const EXPECTED_FILES_WHITELIST = ['lib', 'cordis.patch.yml', 'README.md', 'LICENSE', 'NOTICE']
+
+const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
+const srcZipName = `dsh-compact-plugins-v${rootPkg.version}-src.zip`
+const srcZipPath = path.join(distDir, srcZipName)
+if (!fs.existsSync(srcZipPath)) {
+  throw new Error(`Missing clean source archive ${srcZipPath}`)
+}
+const actualZipSha = crypto.createHash('sha256').update(fs.readFileSync(srcZipPath)).digest('hex')
+if (expectedSums.get(srcZipName) !== actualZipSha) {
+  throw new Error(`SHA256SUMS mismatch for ${srcZipName}`)
+}
+console.log(
+  `[Gate 4] Clean source archive PASS: ${srcZipName} (${(fs.statSync(srcZipPath).size / 1024).toFixed(1)} KB)`
+)
 
 for (const pkgName of ['dsh-companion-compact', 'dsh-workfish-compact']) {
   const pkgJson = JSON.parse(

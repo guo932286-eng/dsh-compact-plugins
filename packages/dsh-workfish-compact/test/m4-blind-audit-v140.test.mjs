@@ -1,0 +1,780 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import zlib from 'node:zlib'
+
+import { PRESET } from '../lib/contracts/preset.mjs'
+import { getActiveSurfaceEvents } from '../lib/core/event-model.mjs'
+import { recallRawEvents } from '../lib/core/planner.mjs'
+import {
+  buildFastSessionEventView,
+  inspectLiveSessionFastState,
+} from '../lib/core/session-surface-adapter.mjs'
+import { loadConfig, saveConfig } from '../lib/storage/config.mjs'
+import {
+  clearZstdFrameIndexCache,
+  readZstdSeqRangeSync,
+} from '../lib/storage/zstd-frame-index.mjs'
+import {
+  applyPendingCurationsForSession,
+  queueRewriteSummary,
+} from '../lib/host/curation.mjs'
+import {
+  attachMemuService,
+  computeDynamicMemuEmergencyPercent,
+  createMemuLink,
+  MEMU_COORDINATION_PROTOCOL,
+  MEMU_COORDINATION_VERSION,
+  resolveReservedCompletionTokensAsync,
+} from '../lib/host/memu-coordination.mjs'
+import {
+  runCompactionForSession,
+  runObservationMaskAndCleanForSession,
+} from '../lib/application/runtime.mjs'
+import { API_PREFIX, createHandler } from '../lib/application/web-api.mjs'
+import { apply } from '../lib/index.js'
+
+function mkTmp(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+}
+
+function makeMockLiveSession(id, initialEvents, surfaceNodes, header = {}) {
+  const SURFACE_TYPES = new Set([
+    'system/message',
+    'developer/message',
+    'user/message',
+    'assistant/message',
+    'tool/result',
+  ])
+  const events = initialEvents.map((e) => ({
+    ...e,
+    ...(SURFACE_TYPES.has(e.type) && e.surfaceOp === undefined ? { surfaceOp: { op: 'append' } } : {}),
+  }))
+  const nodes = Array.isArray(surfaceNodes)
+    ? [...surfaceNodes]
+    : events.filter((e) => e.surfaceOp !== undefined).map((e) => e.seq)
+  const session = {
+    id,
+    header: { id, workdir: '/tmp/test-ws', ...header },
+    get seq() {
+      return events.length > 0 ? events[events.length - 1].seq + 1 : 0
+    },
+    get events() {
+      return events
+    },
+    surface: {
+      get nodes() {
+        return nodes
+      },
+    },
+    eventAt(seq) {
+      return events.find((e) => e.seq === seq) || null
+    },
+    append(typeOrBatch, data, opts = {}) {
+      const items = Array.isArray(typeOrBatch) ? typeOrBatch : [[typeOrBatch, data, opts]]
+      const appended = []
+      for (const [type, d, o = {}] of items) {
+        const nextSeq = session.seq
+        const surfaceOp =
+          typeof o.surfaceOp === 'object' && o.surfaceOp
+            ? o.surfaceOp
+            : o.surfaceOp === 'replace' && o.target
+              ? { op: 'replace', startSeq: o.target.startSeq, endSeq: o.target.endSeq }
+              : o.surfaceOp === 'append' || (!o.surfaceOp && SURFACE_TYPES.has(type))
+                ? { op: 'append' }
+                : undefined
+        const ev = {
+          seq: nextSeq,
+          type,
+          timestamp: new Date().toISOString(),
+          data: d,
+          ...(surfaceOp ? { surfaceOp } : {}),
+        }
+        events.push(ev)
+        if (surfaceOp?.op === 'replace') {
+          const startSeq = surfaceOp.startSeq
+          const endSeq = surfaceOp.endSeq
+          const idx = nodes.findIndex((s) => s >= startSeq && s <= endSeq)
+          const filtered = nodes.filter((s) => s < startSeq || s > endSeq)
+          nodes.length = 0
+          if (idx >= 0) {
+            filtered.splice(Math.min(idx, filtered.length), 0, nextSeq)
+          } else {
+            filtered.push(nextSeq)
+          }
+          nodes.push(...filtered)
+        } else if (surfaceOp?.op === 'append') {
+          nodes.push(nextSeq)
+        }
+        appended.push(ev)
+      }
+      return Array.isArray(typeOrBatch) ? appended : appended[0]
+    },
+  }
+  return session
+}
+
+function makeMultiTurnEvents(turnCount = 6, bodyLen = 350) {
+  const events = []
+  let seq = 0
+  events.push({ seq: seq++, type: 'system/message', data: { content: 'System prompt' } })
+  for (let t = 0; t < turnCount; t += 1) {
+    events.push({ seq: seq++, type: 'turn/start', data: { turn: t } })
+    events.push({
+      seq: seq++,
+      type: 'user/message',
+      data: {
+        id: `u-${t}`,
+        content: `第 ${t + 1} 轮重要对话内容：` + `讨论架构方案与实现细节第${t + 1}条。`.repeat(Math.ceil(bodyLen / 16)),
+      },
+    })
+    events.push({
+      seq: seq++,
+      type: 'assistant/message',
+      data: {
+        id: `a-${t}`,
+        content: `第 ${t + 1} 轮回复结论：` + `已确认方案并记录关键步骤第${t + 1}项。`.repeat(Math.ceil(bodyLen / 16)),
+      },
+    })
+    events.push({ seq: seq++, type: 'turn/end', data: { turn: t } })
+  }
+  return events
+}
+
+test('Audit-P0-1: session-surface-adapter 快路径绝不重排或误删活 replace 节点，且完整保留 dropCarrier 源链', () => {
+  const events = [
+    { seq: 0, type: 'system/message', data: { content: 'sys' } },
+    { seq: 1, type: 'user/message', data: { content: 'old u1' } },
+    { seq: 2, type: 'assistant/message', data: { content: 'old a1' } },
+    { seq: 3, type: 'user/message', data: { content: 'old u2' } },
+    { seq: 4, type: 'assistant/message', data: { content: 'old a2' } },
+    {
+      seq: 5,
+      type: 'user/message',
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 4 },
+      data: {
+        content: `[短期记忆摘要 seq 1-4 · 本地兜底]\n- 总结`,
+        source: { kind: PRESET.tombstoneSourceKind, form: 'snapshot', fish: 'compact' },
+        meta: { sourceEventSeqs: [1, 2, 3, 4] },
+      },
+    },
+    { seq: 6, type: 'user/message', data: { content: [{ type: 'text', text: 'drop origin human text' }], source: { kind: 'user' } } },
+    {
+      seq: 7,
+      type: 'user/message',
+      surfaceOp: { op: 'replace', startSeq: 6, endSeq: 6 },
+      sourceEventSeqs: [6],
+      data: {
+        content: [{ type: 'text', text: 'drop origin human text' }],
+        source: { kind: 'user' },
+      },
+    },
+    { seq: 8, type: 'user/message', data: { content: 'latest user msg' } },
+  ]
+  const session = makeMockLiveSession('sess-p0-1', events, [0, 5, 7, 8])
+
+  const view = buildFastSessionEventView(session, { maxTailEvents: 2 })
+  assert.ok(Array.isArray(view), 'fast view should be built')
+
+  const active = getActiveSurfaceEvents(view)
+  assert.deepEqual(
+    active.map((e) => e.seq),
+    [0, 5, 7, 8],
+    'getActiveSurfaceEvents 必须严格按宿主 surface.nodes 原序返回，绝不能误删 seq 5 或重排'
+  )
+  assert.ok(
+    view.some((e) => e.seq === 6),
+    'dropCarrier 指向的源事件 seq 6 必须保留在 fast view 中供回溯'
+  )
+
+  const fastState = inspectLiveSessionFastState(session, 1)
+  assert.equal(fastState.lastOwnCompactSeq, 5)
+})
+
+test('Audit-P1-1: DSH v4 request/header.config.maxTokens + 异步 llm.resolveModelInfo + 窄窗 128k/32k 硬封顶', async () => {
+  const v4Reserved = await resolveReservedCompletionTokensAsync({
+    events: [
+      {
+        seq: 1,
+        type: 'request/header',
+        data: {
+          header: {
+            provider: 'deepseek-official',
+            model: 'deepseek-chat',
+            config: { maxTokens: 32000 },
+          },
+        },
+      },
+    ],
+    contextWindow: 200000,
+  })
+  assert.equal(v4Reserved, 32000)
+
+  let resolvedArgs = null
+  const asyncReserved = await resolveReservedCompletionTokensAsync({
+    events: [
+      {
+        seq: 2,
+        type: 'request/header',
+        data: { header: { provider: 'deepseek-official', model: 'deepseek-reasoner', config: {} } },
+      },
+    ],
+    contextWindow: 200000,
+    llm: {
+      async resolveModelInfo(provider, model) {
+        resolvedArgs = { provider, model }
+        return { maxOutputTokens: 16384 }
+      },
+    },
+  })
+  assert.deepEqual(resolvedArgs, { provider: 'deepseek-official', model: 'deepseek-reasoner' })
+  assert.equal(asyncReserved, 16384)
+
+  assert.equal(
+    computeDynamicMemuEmergencyPercent({
+      contextWindow: 128000,
+      reservedCompletionTokens: 32000,
+      thresholdContextPercent: 18,
+    }),
+    19
+  )
+  assert.equal(
+    computeDynamicMemuEmergencyPercent({ contextWindow: 131072, reservedCompletionTokens: 16384, thresholdContextPercent: 18 }),
+    33
+  )
+  assert.equal(
+    computeDynamicMemuEmergencyPercent({ contextWindow: 200000, reservedCompletionTokens: 16384, thresholdContextPercent: 18 }),
+    51
+  )
+  assert.equal(
+    computeDynamicMemuEmergencyPercent({ contextWindow: 200000, reservedCompletionTokens: 32768, thresholdContextPercent: 18 }),
+    42
+  )
+  assert.equal(
+    computeDynamicMemuEmergencyPercent({ contextWindow: 1000000, reservedCompletionTokens: 32768, thresholdContextPercent: 18 }),
+    70
+  )
+})
+
+test('Audit-P1-2: 并发摘要三项修复（anchored 串行递进 / memuStop 短路 / callerSignal 中途取消绝不写兜底墓碑）', async () => {
+  const tmp = mkTmp('m4-p1-2-')
+  try {
+    const configPath = path.join(tmp, 'config.json')
+
+    {
+      saveConfig(
+        {
+          enabled: true,
+          autoCompact: true,
+          useLlm: true,
+          anchoredSummaryEnabled: true,
+          thresholdChars: 500,
+          minBatchChars: 100,
+          minBatchTurns: 1,
+          keepRecentTurns: 1,
+          maxRunsPerTurn: 2,
+          memuCoordination: 'off',
+        },
+        configPath
+      )
+      const events = makeMultiTurnEvents(8, 2200)
+      const midIdx = events.findIndex((e) => e.type === 'turn/start' && e.data?.turn === 3)
+      events.splice(midIdx, 0, { seq: 0, type: 'system/message', data: { content: 'Mid-session boundary' } })
+      events.forEach((e, idx) => { e.seq = idx })
+      const session = makeMockLiveSession('sess-anchor-chain', events)
+      let inFlight = 0
+      let maxInFlight = 0
+      const capturedPrompts = []
+      const ctx = {
+        sessions: new Map([[session.id, session]]),
+        llm: {
+          async createChat() {
+            return {}
+          },
+        },
+      }
+      const res = await runCompactionForSession(ctx, session, {
+        configPath,
+        dshHome: tmp,
+        manualTrigger: true,
+        summarizer: async ({ run }) => {
+          inFlight += 1
+          if (inFlight > maxInFlight) maxInFlight = inFlight
+          try {
+            await new Promise((r) => setTimeout(r, 15))
+            capturedPrompts.push(String(run.priorAnchorText || ''))
+            return {
+              text: `## 当前目标\n阶段${capturedPrompts.length}唯一标记-ANCHOR_${capturedPrompts.length}\n## 进展\n完成第${capturedPrompts.length}批核心讨论并达成架构共识。`,
+            }
+          } finally {
+            inFlight -= 1
+          }
+        },
+      })
+      assert.equal(res.executed, true)
+      assert.ok((res.tombstones?.length ?? 0) >= 2, `expected >= 2 anchored runs, got ${res.tombstones?.length}`)
+      assert.equal(maxInFlight, 1, 'anchoredSummaryEnabled=true 必须串行执行（maxInFlight=1）')
+      assert.ok(
+        capturedPrompts[1].includes('ANCHOR_1'),
+        `第 2 段 priorAnchorText 必须包含第 1 段新生成的锚定摘要，实际: ${capturedPrompts[1]}`
+      )
+    }
+
+    {
+      saveConfig(
+        {
+          enabled: true,
+          autoCompact: true,
+          targetMode: 'all',
+          useLlm: true,
+          anchoredSummaryEnabled: false,
+          thresholdChars: 500,
+          minBatchChars: 100,
+          minBatchTurns: 1,
+          keepRecentTurns: 1,
+          maxRunsPerTurn: 4,
+          memuCoordination: 'auto',
+          memuRespectCursor: false,
+        },
+        configPath
+      )
+      const events = makeMultiTurnEvents(14, 2400)
+      for (const splitTurn of [3, 6, 9]) {
+        const idx = events.findIndex((e) => e.type === 'turn/start' && e.data?.turn === splitTurn)
+        if (idx > 0) events.splice(idx, 0, { seq: 0, type: 'system/message', data: { content: `boundary-${splitTurn}` } })
+      }
+      events.forEach((e, idx) => { e.seq = idx })
+      const session = makeMockLiveSession('sess-memu-stop', events)
+      const memuLink = createMemuLink()
+      let beginCalls = 0
+      let llmCalls = 0
+      attachMemuService(memuLink, {
+        protocol: MEMU_COORDINATION_PROTOCOL,
+        version: MEMU_COORDINATION_VERSION,
+        getSessionSyncState: () => ({
+          bound: true,
+          checkedThroughSeq: 999,
+          pendingThroughSeq: null,
+          consolidating: { active: false },
+          consolidationFork: false,
+        }),
+        beginExternalCompaction: () => {
+          beginCalls += 1
+          return { ok: false, reason: 'busy' }
+        },
+        commitExternalCompaction: () => ({ ok: true }),
+        abortExternalCompaction: () => ({ ok: true }),
+      })
+      const ctx = { sessions: new Map([[session.id, session]]) }
+      const res = await runCompactionForSession(ctx, session, {
+        configPath,
+        dshHome: tmp,
+        memuLink,
+        summarizer: async () => {
+          llmCalls += 1
+          return { text: '- 摘要内容足够长以通过质检校验并保留核心上下文信息。' }
+        },
+      })
+      assert.equal(res.tombstones?.length ?? 0, 0)
+      assert.equal(beginCalls, 1, 'beginExternalCompaction 拒绝后必须立即短路，不得反复申请')
+      assert.ok(llmCalls <= 2, `首波被拒后绝不继续跑第 2 波 LLM（实际 llmCalls=${llmCalls}）`)
+    }
+
+    {
+      saveConfig(
+        {
+          enabled: true,
+          autoCompact: true,
+          useLlm: true,
+          thresholdChars: 500,
+          minBatchChars: 100,
+          minBatchTurns: 1,
+          keepRecentTurns: 1,
+          maxRunsPerTurn: 2,
+          memuCoordination: 'off',
+        },
+        configPath
+      )
+      const events = makeMultiTurnEvents(6, 1500)
+      const beforeLen = events.length
+      const session = makeMockLiveSession('sess-abort-midflight', events)
+      const ac = new AbortController()
+      const ctx = { sessions: new Map([[session.id, session]]) }
+      const res = await runCompactionForSession(ctx, session, {
+        configPath,
+        dshHome: tmp,
+        manualTrigger: true,
+        signal: ac.signal,
+        summarizer: async () => {
+          ac.abort(new Error('user cancelled'))
+          throw new Error('aborted')
+        },
+      })
+      assert.equal(res.executed, false)
+      assert.equal(res.tombstones?.length ?? 0, 0)
+      assert.equal(res.reason, 'aborted')
+      assert.equal(session.events.length, beforeLen, '中途取消绝不能向会话写入任何兜底墓碑')
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Audit-P1-3: 单条工具 recall 默认 12k 无损保代码块/JSON/换行且仍脱敏，Web /session/recall 不走快路径', async () => {
+  const codeBlock = [
+    '```js',
+    'export function demo() {',
+    '  const payload = { "type": "tool_use", "ok": true }',
+    '  return payload',
+    '}',
+    '```',
+  ].join('\n')
+  const fakeSecret = 'sk-' + 'AbCdEfGhIjKlMnOpQrStUvWxYz123456'
+  const bigBody =
+    codeBlock +
+    '\n' +
+    `API_TOKEN=${fakeSecret}\n` +
+    Array.from({ length: 140 }, (_, i) => `line-${i}: ${'payload_data_0123456789_'.repeat(3)}`).join('\n')
+  assert.ok(bigBody.length > 9000, 'fixture body should exceed 9000 chars')
+
+  const events = [
+    { seq: 0, type: 'user/message', surfaceOp: 'append', data: { content: 'read big file' } },
+    {
+      seq: 1,
+      type: 'tool/result',
+      surfaceOp: 'append',
+      data: { name: 'read_file', content: bigBody },
+    },
+  ]
+
+  const recalled = recallRawEvents(events, { startSeq: 1, endSeq: 1, includeTools: true })
+  assert.equal(recalled.ok, true)
+  assert.ok(recalled.text.length > 8000, `expected >8000 chars lossless recall, got ${recalled.text.length}`)
+  assert.ok(recalled.text.includes('```js\nexport function demo()'), '必须无损保留代码块与换行')
+  assert.ok(recalled.text.includes('"type": "tool_use"'), '必须无损保留 JSON "type": 字段')
+  assert.ok(!recalled.text.includes(fakeSecret), '无损回查仍必须脱敏敏感密钥')
+
+  const tmp = mkTmp('m4-web-recall-')
+  try {
+    const configPath = path.join(tmp, 'config.json')
+    saveConfig({ enabled: true, targetMode: 'all' }, configPath)
+    const oldEvents = [
+      { seq: 0, type: 'system/message', data: { content: 'sys' } },
+      { seq: 1, type: 'user/message', data: { content: 'VERY_OLD_UNIQUE_MARKER_SEQ_1' } },
+      {
+        seq: 2,
+        type: 'user/message',
+        surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 },
+        sourceEventSeqs: [1],
+        data: {
+          content: '[短期记忆摘要 seq 1-1 · 本地兜底]\n- 已折',
+          source: { kind: PRESET.tombstoneSourceKind, form: 'snapshot', fish: 'compact' },
+        },
+      },
+    ]
+    for (let s = 3; s <= 1605; s += 1) {
+      oldEvents.push({ seq: s, type: 'turn/end', data: { turn: s } })
+    }
+    oldEvents.push({ seq: 1606, type: 'user/message', data: { content: 'recent' } })
+    const session = makeMockLiveSession('sess-web-recall', oldEvents, [0, 2, 1606])
+    const ctx = {
+      sessions: new Map([[session.id, session]]),
+      connection: { admit: () => ({ peer: { id: 'test-peer', disposed: false } }) },
+    }
+    const handler = createHandler(ctx, { configPath, dshHome: tmp })
+    const req = {
+      method: 'GET',
+      url: `${API_PREFIX}/session/recall?sessionId=${encodeURIComponent(session.id)}&startSeq=1&endSeq=1&includeTools=false`,
+      headers: { host: '127.0.0.1:3000' },
+    }
+    let statusCode = 0
+    let respText = ''
+    const res = {
+      writeHead(code) {
+        statusCode = code
+      },
+      end(chunk = '') {
+        respText += String(chunk)
+      },
+    }
+    await handler(req, res)
+    assert.equal(statusCode, 200)
+    const resp = JSON.parse(respText)
+    assert.equal(resp.ok, true)
+    const recalledText = String(resp.data?.text || resp.text || resp.content || '')
+    assert.ok(
+      recalledText.includes('VERY_OLD_UNIQUE_MARKER_SEQ_1'),
+      `Web /session/recall 必须绕过 fastSurface 读取完整原始事件，实际返回: ${respText.slice(0, 300)}`
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Audit-P1-4: saveConfig 切档位自动同步 anchoredSummaryEnabled，显式覆盖优先', () => {
+  const tmp = mkTmp('m4-p1-4-')
+  try {
+    const configPath = path.join(tmp, 'config.json')
+    if (PRESET.supportProfiles) {
+      const c1 = saveConfig({ debug: false }, configPath)
+      assert.equal(c1.compactProfile, 'hybrid')
+      assert.equal(c1.anchoredSummaryEnabled, false)
+
+      const c2 = saveConfig({ compactProfile: 'work' }, configPath)
+      assert.equal(c2.compactProfile, 'work')
+      assert.equal(c2.anchoredSummaryEnabled, true)
+
+      const c3 = saveConfig({ compactProfile: 'hybrid' }, configPath)
+      assert.equal(c3.anchoredSummaryEnabled, false)
+
+      const c4 = saveConfig({ compactProfile: 'work', anchoredSummaryEnabled: false }, configPath)
+      assert.equal(c4.compactProfile, 'work')
+      assert.equal(c4.anchoredSummaryEnabled, false)
+    } else {
+      const c1 = saveConfig({ anchoredSummaryEnabled: true }, configPath)
+      assert.equal(c1.anchoredSummaryEnabled, true)
+      const c2 = saveConfig({ debug: false }, configPath)
+      assert.equal(c2.anchoredSummaryEnabled, true)
+      assert.equal(loadConfig(configPath).anchoredSummaryEnabled, true)
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Audit-P1-5: zstd-frame-index 跨帧折行 / 损坏中间帧断界隔离 / 同毫秒等长原地覆写失效', () => {
+  if (typeof zlib.zstdCompressSync !== 'function') return
+  const tmp = mkTmp('m4-zstd-idx-')
+  try {
+    clearZstdFrameIndexCache()
+
+    {
+      const fp = path.join(tmp, 'split-line.jsonl.zstd')
+      const f0 = zlib.zstdCompressSync(
+        Buffer.from('{"seq":1,"type":"user/message","data":{"content":"one"}}\n{"seq":2', 'utf8')
+      )
+      const f1 = zlib.zstdCompressSync(
+        Buffer.from(',"type":"user/message","data":{"content":"two-across-frames"}}\n', 'utf8')
+      )
+      fs.writeFileSync(fp, Buffer.concat([f0, f1]))
+      const hit = readZstdSeqRangeSync(fp, 2, 2)
+      assert.equal(hit.length, 1)
+      assert.equal(hit[0].seq, 2)
+      assert.equal(hit[0].data.content, 'two-across-frames')
+    }
+
+    {
+      const fp = path.join(tmp, 'corrupt-mid.jsonl.zstd')
+      const f0 = zlib.zstdCompressSync(
+        Buffer.from('{"seq":1,"type":"user/message","data":{"content":"ok1"}}\n{"broken_prefix', 'utf8')
+      )
+      const f1Good = zlib.zstdCompressSync(
+        Buffer.from('{"seq":2,"type":"user/message","data":{"content":"' + 'X'.repeat(200) + '"}}\n', 'utf8')
+      )
+      const f1Corrupt = Buffer.from(f1Good)
+      f1Corrupt[f1Corrupt.length - 1] ^= 0xff
+      f1Corrupt[f1Corrupt.length - 2] ^= 0xff
+      const f2 = zlib.zstdCompressSync(
+        Buffer.from('{"seq":3,"type":"user/message","data":{"content":"ok3-clean"}}\n', 'utf8')
+      )
+      fs.writeFileSync(fp, Buffer.concat([f0, f1Corrupt, f2]))
+      const hit = readZstdSeqRangeSync(fp, 1, 3)
+      assert.ok(
+        hit.some((e) => e.seq === 3 && e.data.content === 'ok3-clean'),
+        `损坏中间帧不能把前帧 leftover 污染到 seq 3，实际读到: ${JSON.stringify(hit)}`
+      )
+    }
+
+    {
+      const fp = path.join(tmp, 'same-ms-overwrite.jsonl.zstd')
+      const makeRawZstd = (tag) =>
+        zlib.zstdCompressSync(
+          Buffer.from(`{"seq":1,"type":"user/message","data":{"content":"${tag}"}}\n`, 'utf8')
+        )
+      const b1 = makeRawZstd('AAAA_1111')
+      const b2 = makeRawZstd('BBBB_2222')
+      fs.writeFileSync(fp, b1)
+      const r1 = readZstdSeqRangeSync(fp, 1, 1)
+      assert.equal(r1[0].data.content, 'AAAA_1111')
+
+      const fd = fs.openSync(fp, 'r+')
+      try {
+        fs.ftruncateSync(fd, 0)
+        fs.writeSync(fd, b2, 0, b2.length, 0)
+      } finally {
+        fs.closeSync(fd)
+      }
+      const r2 = readZstdSeqRangeSync(fp, 1, 1)
+      assert.equal(r2[0].data.content, 'BBBB_2222', '同毫秒原地覆写绝不能返回过期缓存')
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Audit-P2: memu-fork-* 手动/遮蔽全入口拦截 + curation beforeWrite 拒写零丢队 + request/failure 少轮大载荷恢复', async () => {
+  const tmp = mkTmp('m4-p2-')
+  try {
+    const configPath = path.join(tmp, 'config.json')
+    saveConfig(
+      {
+        enabled: true,
+        autoCompact: true,
+        targetMode: 'all',
+        thresholdChars: 200,
+        minBatchChars: 100,
+        minBatchTurns: 1,
+        keepRecentTurns: 8,
+        observationMaskingEnabled: true,
+        observationMaskMinChars: 200,
+        memuCoordination: 'off',
+      },
+      configPath
+    )
+
+    {
+      const events = makeMultiTurnEvents(4, 400)
+      const forkSession = makeMockLiveSession('opaque-fork-sid', events, null, {
+        agentPreset: 'memu-fork-consolidator',
+      })
+      const ctx = { sessions: new Map([[forkSession.id, forkSession]]) }
+      const r1 = await runCompactionForSession(ctx, forkSession, {
+        configPath,
+        dshHome: tmp,
+        manualTrigger: true,
+      })
+      assert.equal(r1.executed, false)
+      assert.equal(r1.reason, 'memu_internal_session')
+
+      const r2 = await runObservationMaskAndCleanForSession(ctx, forkSession, {
+        configPath,
+        dshHome: tmp,
+        force: true,
+        keepRecentTurns: 0,
+      })
+      assert.equal(r2.executed, false)
+      assert.equal(r2.reason, 'memu_internal_session')
+    }
+
+    {
+      const curDir = path.join(tmp, 'curations')
+      const evs = [
+        { seq: 0, type: 'user/message', data: { content: 'raw 0' } },
+        {
+          seq: 1,
+          type: 'user/message',
+          surfaceOp: { op: 'replace', startSeq: 0, endSeq: 0 },
+          sourceEventSeqs: [0],
+          data: {
+            content: '[短期记忆摘要 seq 0-0 · 本地兜底]\n- 一',
+            source: { kind: PRESET.tombstoneSourceKind, form: 'snapshot', fish: 'compact' },
+          },
+        },
+        { seq: 2, type: 'user/message', data: { content: 'raw 2' } },
+        {
+          seq: 3,
+          type: 'user/message',
+          surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 },
+          sourceEventSeqs: [2],
+          data: {
+            content: '[短期记忆摘要 seq 2-2 · 本地兜底]\n- 二',
+            source: { kind: PRESET.tombstoneSourceKind, form: 'snapshot', fish: 'compact' },
+          },
+        },
+      ]
+      const session = makeMockLiveSession('sess-cur-requeue', evs, [1, 3])
+      const curCfg = { curatePolicy: 'auto', curateMaxRewritesPerPass: 3 }
+      const q1 = queueRewriteSummary(curDir, session.id, session.events, curCfg, {
+        targetSeq: 1,
+        newText: '- 新一摘要内容足够完整',
+      })
+      const q2 = queueRewriteSummary(curDir, session.id, session.events, curCfg, {
+        targetSeq: 3,
+        newText: '- 新二摘要内容足够完整',
+      })
+      assert.equal(q1.ok, true)
+      assert.equal(q2.ok, true)
+
+      let written = 0
+      const fakeAppend = (tombstone) => {
+        written += 1
+        return { appended: true, seq: 100 + written, tombstone }
+      }
+
+      const denied = await applyPendingCurationsForSession({
+        session,
+        sessionId: session.id,
+        events: session.events,
+        config: curCfg,
+        curationDir: curDir,
+        appendTombstone: fakeAppend,
+        memu: { fold: { beforeWrite: async () => ({ ok: false, reason: 'busy' }) } },
+      })
+      assert.equal(denied.rewritesApplied, 0)
+      assert.equal(written, 0)
+
+      const allowed = await applyPendingCurationsForSession({
+        session,
+        sessionId: session.id,
+        events: session.events,
+        config: curCfg,
+        curationDir: curDir,
+        appendTombstone: fakeAppend,
+        memu: { fold: { beforeWrite: async () => ({ ok: true }), recordWrite: () => {} } },
+      })
+      assert.equal(allowed.rewritesApplied, 2, 'beforeWrite 拒写后 2 条改写必须全部完好退回队列')
+      assert.equal(written, 2)
+    }
+
+    {
+      const events = [
+        { seq: 0, type: 'system/message', data: { content: 'sys' } },
+        { seq: 1, type: 'turn/start', data: { turn: 0 } },
+        { seq: 2, type: 'user/message', data: { content: 'analyze huge log' } },
+        {
+          seq: 3,
+          type: 'tool/result',
+          data: { name: 'read_file', content: 'HUGE_LOG_LINE\n'.repeat(400) },
+        },
+        { seq: 4, type: 'assistant/message', data: { content: 'done reading' } },
+        { seq: 5, type: 'turn/end', data: { turn: 0 } },
+        { seq: 6, type: 'turn/start', data: { turn: 1 } },
+        { seq: 7, type: 'user/message', data: { content: 'next step' } },
+        { seq: 8, type: 'assistant/message', data: { content: 'ok' } },
+        { seq: 9, type: 'turn/end', data: { turn: 1 } },
+      ]
+      const session = makeMockLiveSession('sess-fail-overflow', events)
+      const listeners = new Map()
+      const ctx = {
+        sessions: new Map([[session.id, session]]),
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, [])
+          listeners.get(ev).push(fn)
+          return () => {}
+        },
+        inject() {},
+      }
+      apply(ctx, { configPath, dshHome: tmp, disableCurationScheduler: true })
+      const handlers = listeners.get('agent/request-error') || []
+      assert.ok(handlers.length > 0, 'should register agent/request-error listener')
+      const decision = await handlers[0](
+        {
+          agent: { id: session.id, session },
+          attemptId: 'att-overflow-1',
+          failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'maximum context length exceeded' },
+          signal: { aborted: false },
+        },
+        async () => ({ kind: 'fail' })
+      )
+      assert.equal(decision?.kind, 'retry', '2 轮大工具载荷超窗失败后必须触发紧急观察遮蔽或 keepRecentTurns=0 兜底恢复并返回 retry')
+      assert.ok(
+        session.events.length > events.length,
+        '2 轮大工具载荷超窗失败后必须写入遮蔽或紧急压缩事件'
+      )
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

@@ -66,9 +66,9 @@
 下载后执行安装（二选一）：
 
 ```bash
-dsh plugin --profile web add ./dsh-companion-compact-0.4.1.tgz
+dsh plugin --profile web add ./dsh-companion-compact-0.6.0.tgz
 # 或
-dsh plugin --profile web add ./dsh-workfish-compact-0.4.1.tgz
+dsh plugin --profile web add ./dsh-workfish-compact-0.6.0.tgz
 ```
 
 ### 方式二：从 npm 安装（发布 npm 后支持，国内走 npmmirror 免梯子）
@@ -90,11 +90,23 @@ dsh plugin --profile web add dsh-workfish-compact
 要求 **Node.js >= 22.15.0**（使用内置 `node:test` 与 `zlib.zstdDecompressSync`，零第三方依赖）：
 
 ```bash
+# 从 packages/compact-core 同步两包生成文件并重新打包客户端脚本
+npm run sync:core
+
+# 静态语法 / LF / 五层 DAG / 循环依赖 / Schema / 零隐私门禁
+npm run check
+
 # 运行两套插件全部单元测试
 npm test
 
-# 一键测试并生成 dist/*.tgz Release 安装包与 SHA256SUMS.txt
+# 运行六维真实压力测试（10w 帧索引、大载荷观察遮蔽、高并发锁、冷归档等）
+npm run stress
+
+# 打包双形态产物（运行时 .tgz + 纯净源码 .zip + SHA256SUMS.txt）
 npm run pack:all
+
+# 一键运行全五道发版门禁（Gate 0–4）
+npm run release:gate
 ```
 
 ---

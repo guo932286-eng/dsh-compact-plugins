@@ -511,7 +511,12 @@ async function loadSessionViewContext(ctx, rawSessionId, options = {}) {
     }
   }
   const match = matchTargetSession(
-    { sessionId: effectiveId, cwd },
+    {
+      sessionId: effectiveId,
+      cwd,
+      header: live?.header,
+      agentPreset: live?.agentPreset ?? live?.header?.agentPreset,
+    },
     config,
     { ctx, dshHome, discovery }
   )
@@ -698,7 +703,10 @@ const ROUTES = [
         events = readSessionSeqRangeEvents(rawSid, dshHome, startSeq, endSeq, { ...options, ctx })
       }
       if (!Array.isArray(events) || events.length === 0) {
-        const snap = await loadReadOnlySessionSnapshot(ctx, rawSid, options)
+        const snap = await loadReadOnlySessionSnapshot(ctx, rawSid, {
+          ...options,
+          preferFastSurface: false,
+        })
         events = snap.events
       }
       if (!Array.isArray(events) || events.length === 0) {
@@ -1337,7 +1345,12 @@ const ROUTES = [
       const { live, events } = await loadReadOnlySessionSnapshot(ctx, rawSid, options)
       const state = loadCurationState(curationDir, rawSid)
       const match = matchTargetSession(
-        { sessionId: rawSid, cwd: live?.header?.cwd ?? live?.cwd ?? '' },
+        {
+          sessionId: rawSid,
+          cwd: live?.header?.cwd ?? live?.cwd ?? '',
+          header: live?.header,
+          agentPreset: live?.agentPreset ?? live?.header?.agentPreset,
+        },
         config,
         { ctx, dshHome }
       )

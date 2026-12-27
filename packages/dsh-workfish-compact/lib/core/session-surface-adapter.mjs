@@ -9,6 +9,7 @@
  * 3. 无原生 surface.nodes / eventAt 的测试桩或离线文件场景自动返回 null，由调用方透明回退全量路径。
  */
 
+import { FAST_SURFACE_NODES_SYMBOL } from './event-model.mjs'
 import { isDropCarrier, isOwnTombstone } from './rules.mjs'
 
 const DEFAULT_MAX_TAIL_SCAN = 6000
@@ -83,6 +84,22 @@ export function inspectLiveSessionFastState(session, maxScan = DEFAULT_MAX_TAIL_
     }
   }
 
+  // 若最近 6000 事件内无本插件墓碑，补扫当前活跃 surface.nodes（通常数十至数百条）避免返回 -1
+  if (lastOwnCompactSeq === -1 && Array.isArray(session.surface?.nodes)) {
+    const nodes = session.surface.nodes
+    for (let i = nodes.length - 1; i >= 0; i -= 1) {
+      try {
+        const ev = session.eventAt(nodes[i])
+        if (ev && isOwnTombstone(ev)) {
+          lastOwnCompactSeq = ev.seq
+          break
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   return {
     openTurn,
     openTurnStartSeq,
@@ -119,8 +136,28 @@ export function buildFastSessionEventView(session, options = {}) {
     }
   }
 
-  // 第一段：O(N_surface) 读取全部活跃 surface 节点（并按需补齐 drop 载体源事件）
+  // 第一段：O(N_surface) 读取全部活跃 surface 节点（并递归补齐 drop 载体源事件链）
   const nodes = session.surface.nodes
+  const dropOriginSeqs = new Set()
+  const collectDropOriginChain = (carrierEv, depth = 0) => {
+    if (!carrierEv || depth > 16 || !Array.isArray(carrierEv.sourceEventSeqs)) return
+    for (const srcSeq of carrierEv.sourceEventSeqs) {
+      if (typeof srcSeq !== 'number' || srcSeq < 0 || srcSeq >= totalSeq) continue
+      if (dropOriginSeqs.has(srcSeq)) continue
+      try {
+        const srcEv = session.eventAt(srcSeq)
+        if (!srcEv || srcEv.type !== 'user/message') continue
+        dropOriginSeqs.add(srcSeq)
+        addEv(srcEv)
+        if (isDropCarrier(srcEv)) {
+          collectDropOriginChain(srcEv, depth + 1)
+        }
+      } catch {
+        // 忽略越界
+      }
+    }
+  }
+
   let minActiveSeq = totalSeq
   for (let i = 0; i < nodes.length; i += 1) {
     const seq = nodes[i]
@@ -133,19 +170,8 @@ export function buildFastSessionEventView(session, options = {}) {
     if (!ev) return null
     addEv(ev)
     if (seq < minActiveSeq) minActiveSeq = seq
-    if (isDropCarrier(ev) && Array.isArray(ev.sourceEventSeqs)) {
-      let checked = 0
-      for (const srcSeq of ev.sourceEventSeqs) {
-        if (checked >= 8) break
-        if (typeof srcSeq !== 'number' || srcSeq < 0 || srcSeq >= totalSeq || bySeq.has(srcSeq)) continue
-        checked += 1
-        try {
-          const srcEv = session.eventAt(srcSeq)
-          if (srcEv?.type === 'user/message') addEv(srcEv)
-        } catch {
-          // 忽略越界
-        }
-      }
+    if (isDropCarrier(ev)) {
+      collectDropOriginChain(ev, 0)
     }
   }
 
@@ -226,6 +252,9 @@ export function buildFastSessionEventView(session, options = {}) {
     }
     if (ev.surfaceOp === undefined || activeSet.has(ev.seq)) {
       result.push(ev)
+    } else if (dropOriginSeqs.has(ev.seq)) {
+      // 保留 dropCarrier 源事件（供 indexDropCarrierOrigins 精准回溯原始 seq 与时间）
+      result.push(ev)
     } else if (ev.type === 'assistant/message' && ev.surfaceOp === 'append') {
       result.push({
         seq: ev.seq,
@@ -237,5 +266,11 @@ export function buildFastSessionEventView(session, options = {}) {
   }
 
   result.sort((a, b) => a.seq - b.seq)
+  // 附带宿主权威 surface.nodes 顺序（不可枚举），保证 getActiveSurfaceEvents 100% 与宿主一致、不乱序不丢节点
+  Object.defineProperty(result, FAST_SURFACE_NODES_SYMBOL, {
+    value: [...nodes],
+    enumerable: false,
+    configurable: true,
+  })
   return result
 }

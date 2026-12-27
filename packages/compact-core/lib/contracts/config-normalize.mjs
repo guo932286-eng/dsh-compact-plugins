@@ -148,35 +148,6 @@ export function normalizeDirPath(dir) {
   return s
 }
 
-export function maskDisplayPath(rawPath, dshHome = '') {
-  const raw = String(rawPath ?? '').trim()
-  if (!raw) return ''
-  const norm = raw.replace(/\\/g, '/')
-  const normCmp = normalizeDirForCompare(raw)
-  if (typeof dshHome === 'string' && dshHome.trim()) {
-    const homeDir = path.resolve(dshHome.trim())
-    const homeCmp = normalizeDirForCompare(homeDir)
-    if (normCmp === homeCmp) return '$DSH_HOME'
-    if (normCmp.startsWith(`${homeCmp}/`)) {
-      const baseLen = homeDir.replace(/\\/g, '/').replace(/\/+$/, '').length
-      return `$DSH_HOME${norm.slice(baseLen)}`
-    }
-  }
-  const osHome = os.homedir()
-  if (osHome) {
-    const osHomeNorm = osHome.replace(/\\/g, '/').replace(/\/+$/, '')
-    const osHomeCmp = normalizeDirForCompare(osHome)
-    if (normCmp === osHomeCmp) return '~'
-    if (normCmp.startsWith(`${osHomeCmp}/`)) {
-      return `~${norm.slice(osHomeNorm.length)}`
-    }
-  }
-  return norm.replace(
-    /^(?:file:\/\/\/?)?(?:\/(?:r[o]ot|home\/[^/]+|Users\/[^/]+|storage\/emulated\/\d+)|[A-Za-z]:\/Users\/[^/]+)(?=\/|$)/i,
-    '~'
-  )
-}
-
 export function normalizeDirForCompare(p) {
   let s = String(p ?? '').trim().replace(/\\/g, '/')
   if (!s) return ''
@@ -222,63 +193,6 @@ function normalizeIgnoreSourceKinds(list) {
     if (out.length >= 50) break
   }
   return out
-}
-
-export function resolveDshHome(ctx = null, explicitDshHome = '') {
-  if (typeof explicitDshHome === 'string' && explicitDshHome.trim()) {
-    return path.resolve(explicitDshHome.trim())
-  }
-  try {
-    const p = ctx?.get?.('dshHomePath') ?? ctx?.dshHomePath
-    const val = typeof p === 'function' ? p() : p
-    if (typeof val === 'string' && val.trim()) {
-      return path.resolve(val.trim())
-    }
-  } catch {
-    // 忽略宿主 dshHomePath 读取异常，继续按环境变量和主目录兜底
-  }
-  if (typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.trim()) {
-    return path.resolve(process.env.DSH_HOME.trim())
-  }
-  return path.join(os.homedir(), '.dsh')
-}
-
-export function resolveStateDir(ctx = null, options = {}) {
-  if (typeof options?.configPath === 'string' && options.configPath.trim()) {
-    return path.dirname(options.configPath.trim())
-  }
-  return path.join(resolveDshHome(ctx, options?.dshHome), PRESET.configDirName)
-}
-
-export function resolveConfigPath(ctx = null, options = {}) {
-  if (typeof options?.configPath === 'string' && options.configPath.trim()) {
-    return options.configPath.trim()
-  }
-  return path.join(resolveStateDir(ctx, options), 'config.json')
-}
-
-export function resolveDebugLogPath(ctx = null, config = {}, options = {}) {
-  if (options?.debugLogPath === null || options?.debugLogPath === false) return null
-  if (typeof options?.debugLogPath === 'string' && options.debugLogPath.trim()) {
-    return options.debugLogPath.trim()
-  }
-  if (process.env.NODE_TEST_CONTEXT) return null
-  if (config?.debug !== true) return null
-  return path.join(resolveStateDir(ctx, options), 'debug.log')
-}
-
-export function resolveDefaultColdArchiveRoot(ctx = null, options = {}) {
-  if (typeof options?.coldArchiveRoot === 'string' && options.coldArchiveRoot.trim()) {
-    return normalizeDirPath(options.coldArchiveRoot) || options.coldArchiveRoot.trim()
-  }
-  return path.join(resolveStateDir(ctx, options), 'cold-archives')
-}
-
-export function resolveCurationDir(ctx = null, options = {}) {
-  if (typeof options?.curationDir === 'string' && options.curationDir.trim()) {
-    return normalizeDirPath(options.curationDir) || options.curationDir.trim()
-  }
-  return path.join(resolveStateDir(ctx, options), 'curations')
 }
 
 function normalizeClockHm(value, fallback) {

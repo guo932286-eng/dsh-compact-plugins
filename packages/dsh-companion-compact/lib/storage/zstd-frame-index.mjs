@@ -155,16 +155,20 @@ function decompressSingleFrameSync(fd, start, end, maxOutputBytes = MAX_FRAME_OU
   return out
 }
 
-function extractFrameSeqBounds(text) {
+function extractFrameSeqBounds(text, prevLeftover = '') {
   let minSeq = Infinity
   let maxSeq = -1
+  const cleanBoundary = text.length === 0 || text.charCodeAt(text.length - 1) === 10
+  const combined = prevLeftover ? prevLeftover + text : text
   let lineStart = 0
-  const len = text.length
+  let lastLineStart = 0
+  const len = combined.length
   while (lineStart < len) {
-    let nl = text.indexOf('\n', lineStart)
+    lastLineStart = lineStart
+    let nl = combined.indexOf('\n', lineStart)
     if (nl === -1) nl = len
     if (nl > lineStart) {
-      const line = text.slice(lineStart, Math.min(nl, lineStart + 512))
+      const line = combined.slice(lineStart, Math.min(nl, lineStart + 512))
       const m = line.match(/"seq"\s*:\s*(\d+)/)
       if (m) {
         const s = Number(m[1])
@@ -176,10 +180,14 @@ function extractFrameSeqBounds(text) {
     }
     lineStart = nl + 1
   }
+  const nextLeftover = cleanBoundary
+    ? ''
+    : combined.slice(lastLineStart, Math.min(len, lastLineStart + 512))
   return {
     minSeq: Number.isFinite(minSeq) ? minSeq : -1,
     maxSeq,
-    cleanBoundary: len === 0 || text.charCodeAt(len - 1) === 10,
+    cleanBoundary,
+    nextLeftover,
   }
 }
 
@@ -199,23 +207,26 @@ export function getOrUpdateZstdFrameIndexSync(filePath, options = {}) {
   if (!filePath || typeof zlib.zstdDecompressSync !== 'function') return null
   let stat
   try {
-    stat = fs.statSync(filePath)
+    stat = fs.statSync(filePath, { bigint: true })
   } catch {
     frameIndexCache.delete(filePath)
     return null
   }
-  const fileSize = Number(stat.size || 0)
+  const fileSize = Number(stat.size || 0n)
   const maxCompressed = Number.isFinite(options?.maxCompressedBytes)
     ? options.maxCompressedBytes
     : MAX_ZSTD_COMPRESSED_BYTES
   if (fileSize <= 0 || fileSize > maxCompressed) return null
 
   const existing = frameIndexCache.get(filePath)
+  const ageMs = Date.now() - Number(stat.mtimeMs)
   if (
     existing &&
+    ageMs >= 25 &&
     existing.ino === stat.ino &&
     existing.fileSize === fileSize &&
-    existing.mtimeMs === stat.mtimeMs
+    existing.mtimeNs === stat.mtimeNs &&
+    existing.ctimeNs === stat.ctimeNs
   ) {
     touchCacheEntry(filePath, existing)
     return existing
@@ -224,6 +235,20 @@ export function getOrUpdateZstdFrameIndexSync(filePath, options = {}) {
   const fd = fs.openSync(filePath, 'r')
   try {
     const headerHash64 = readHeaderHash64Sync(fd, fileSize)
+    // 同毫秒/近期写入但内容未变：验证 headerHash64 + mtimeNs + ctimeNs 后可安全复用
+    if (
+      existing &&
+      existing.ino === stat.ino &&
+      existing.fileSize === fileSize &&
+      existing.mtimeNs === stat.mtimeNs &&
+      existing.ctimeNs === stat.ctimeNs &&
+      existing.headerHash64 === headerHash64 &&
+      ageMs >= 25
+    ) {
+      touchCacheEntry(filePath, existing)
+      return existing
+    }
+
     const canIncremental = Boolean(
       existing &&
         existing.ino === stat.ino &&
@@ -238,34 +263,54 @@ export function getOrUpdateZstdFrameIndexSync(filePath, options = {}) {
       ? Math.max(16, Math.floor(options.maxFrames))
       : MAX_INDEXED_FRAMES
 
+    let runningMaxSeq =
+      frames.length > 0 ? frames[frames.length - 1].prefixMaxSeq : -1
+    let indexLeftover = canIncremental ? (existing.tailLeftover || '') : ''
+
     const scanned = scanFramesFromOffsetSync(fd, fileSize, scanFrom)
     for (const f of scanned.frames) {
       if (frames.length >= maxFrames) {
-        // 超过单会话帧元数据硬上限，停止缓存并交由流式全扫兜底
         frameIndexCache.delete(filePath)
         return null
       }
       try {
         const out = decompressSingleFrameSync(fd, f.start, f.end)
         const text = out.toString('utf8')
-        const bounds = extractFrameSeqBounds(text)
+        const bounds = extractFrameSeqBounds(text, indexLeftover)
+        indexLeftover = bounds.nextLeftover
+        if (bounds.maxSeq > runningMaxSeq) runningMaxSeq = bounds.maxSeq
         frames.push({
           start: f.start,
           end: f.end,
           minSeq: bounds.minSeq,
           maxSeq: bounds.maxSeq,
+          prefixMaxSeq: runningMaxSeq,
           cleanBoundary: bounds.cleanBoundary,
+          corrupt: false,
         })
       } catch {
-        // 跳过损坏帧
+        indexLeftover = ''
+        // 损坏帧显式记录为断界占位（cleanBoundary=true, corrupt=true），防止前帧半截 leftover 污染后续合法帧
+        frames.push({
+          start: f.start,
+          end: f.end,
+          minSeq: -1,
+          maxSeq: -1,
+          prefixMaxSeq: runningMaxSeq,
+          cleanBoundary: true,
+          corrupt: true,
+        })
       }
     }
     const entry = {
       ino: stat.ino,
       fileSize,
-      mtimeMs: stat.mtimeMs,
+      mtimeMs: Number(stat.mtimeMs),
+      mtimeNs: stat.mtimeNs,
+      ctimeNs: stat.ctimeNs,
       headerHash64,
       parsedBytes: scanned.nextOffset,
+      tailLeftover: indexLeftover,
       frames,
     }
     touchCacheEntry(filePath, entry)
@@ -286,14 +331,13 @@ export function readZstdSeqRangeSync(filePath, startSeq, endSeq, options = {}) {
   if (!index || index.frames.length === 0) return null
 
   const { frames } = index
+  // 基于单调非降的 prefixMaxSeq 做二分查找，彻底免疫中间无 seq 帧或跨帧折行
   let firstIdx = -1
-  let lastIdx = -1
   let left = 0
   let right = frames.length - 1
   while (left <= right) {
     const mid = (left + right) >>> 1
-    const f = frames[mid]
-    if (f.maxSeq >= lo) {
+    if (frames[mid].prefixMaxSeq >= lo) {
       firstIdx = mid
       right = mid - 1
     } else {
@@ -302,17 +346,18 @@ export function readZstdSeqRangeSync(filePath, startSeq, endSeq, options = {}) {
   }
   if (firstIdx === -1) return []
 
-  while (firstIdx > 0 && frames[firstIdx - 1].cleanBoundary === false) {
+  // 若前一帧非干净换行结尾（且非损坏断界），向前扩帧避免跨帧折行丢失
+  while (firstIdx > 0 && frames[firstIdx - 1].cleanBoundary === false && !frames[firstIdx - 1].corrupt) {
     firstIdx -= 1
   }
 
-  lastIdx = firstIdx
+  let lastIdx = firstIdx
   for (let i = firstIdx; i < frames.length; i += 1) {
     const f = frames[i]
     if (f.minSeq !== -1 && f.minSeq > hi) break
     lastIdx = i
   }
-  while (lastIdx + 1 < frames.length && frames[lastIdx].cleanBoundary === false) {
+  while (lastIdx + 1 < frames.length && frames[lastIdx].cleanBoundary === false && !frames[lastIdx].corrupt) {
     lastIdx += 1
   }
 
@@ -322,6 +367,10 @@ export function readZstdSeqRangeSync(filePath, startSeq, endSeq, options = {}) {
   try {
     for (let i = firstIdx; i <= lastIdx; i += 1) {
       const f = frames[i]
+      if (f.corrupt) {
+        leftover = ''
+        continue
+      }
       let out
       try {
         out = decompressSingleFrameSync(fd, f.start, f.end)

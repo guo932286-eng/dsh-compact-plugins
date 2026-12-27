@@ -7,7 +7,7 @@ import {
   hasToolCall,
   isSurfaceEvent,
 } from "./event-model.mjs"
-import { clampText, formatTimePlus8, sanitizeTranscriptText } from "./redact.mjs"
+import { clampText, formatTimePlus8, redactSensitiveText, sanitizeTranscriptText } from "./redact.mjs"
 import {
   isAnyTombstone,
   isDropCarrier,
@@ -22,7 +22,7 @@ export function recallRawEvents(events = [], options = {}) {
     endSeq,
     query = '',
     includeTools = false,
-    maxChars = 6000,
+    maxChars,
     config: rawConfig = {},
   } = options
   const config = normalizeConfig(rawConfig)
@@ -138,7 +138,11 @@ export function recallRawEvents(events = [], options = {}) {
         pendingTools += 1
         continue
       }
-      const txt = sanitizeTranscriptText(extractEventText(ev))
+      // 单条工具定点回读（观察遮蔽指针）：仅做凭据脱敏，绝不折叠代码块/压平换行/替换 JSON 结构，保证无损回读
+      const rawToolText = extractEventText(ev)
+      const txt = isSingleToolPinpoint
+        ? redactSensitiveText(rawToolText).trim()
+        : sanitizeTranscriptText(rawToolText)
       if (!txt) continue
       matchedCount += 1
       const toolLimit = isSingleToolPinpoint ? Math.max(400, budget - 200) : 400

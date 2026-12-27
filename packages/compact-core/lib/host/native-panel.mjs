@@ -69,21 +69,20 @@ function presetFor(config) {
   return hit ? hit.value : ''
 }
 
-function resolveScopeCwd(ctx, sessionId) {
+function resolveScopeSession(ctx, sessionId) {
   const sid = normalizeSid(sessionId)
-  if (!sid) return ''
+  if (!sid) return null
   try {
     const sessionsSvc = safeGetService(ctx, 'sessions')
-    const live =
+    return (
       sessionsSvc?.get?.(sessionId) ??
       sessionsSvc?.get?.(`session-${sid}`) ??
-      sessionsSvc?.get?.(sid)
-    const cwd = live?.header?.cwd ?? live?.cwd ?? ''
-    if (typeof cwd === 'string' && cwd.trim()) return cwd.trim()
+      sessionsSvc?.get?.(sid) ??
+      null
+    )
   } catch {
-    // 忽略读取异常
+    return null
   }
-  return ''
 }
 
 function buildPanelSnapshot(ctx, scope, options, locale) {
@@ -100,9 +99,19 @@ function buildPanelSnapshot(ctx, scope, options, locale) {
     lockJsonPath: options?.lockJsonPath,
   })
   const sid = normalizeSid(scope?.sessionId)
-  const cwd = sid ? resolveScopeCwd(ctx, scope?.sessionId) : ''
+  const liveSess = sid ? resolveScopeSession(ctx, scope?.sessionId) : null
+  const cwd = String(liveSess?.header?.cwd ?? liveSess?.cwd ?? '').trim()
   const match = sid
-    ? matchTargetSession({ sessionId: sid, cwd }, config, { ctx, dshHome, discovery })
+    ? matchTargetSession(
+        {
+          sessionId: sid,
+          cwd,
+          header: liveSess?.header,
+          agentPreset: liveSess?.agentPreset ?? liveSess?.header?.agentPreset,
+        },
+        config,
+        { ctx, dshHome, discovery }
+      )
     : null
 
   const autoCount = discovery.bySessionId.size

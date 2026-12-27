@@ -22,6 +22,9 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
+      - name: Run static checks, DAG, cycle & privacy gate
+        run: npm run check
+
       - name: Run unit tests for all packages
         shell: bash
         run: |
@@ -32,12 +35,10 @@ jobs:
             exit 1
           fi
 
-      - name: Pack release tarballs
-        run: npm run pack:all
+      - name: Run 6-axis stress suite
+        run: npm run stress
 
-      - name: Verify no hardcoded personal paths
+      - name: Pack release artifacts and verify SHA256SUMS
         run: |
-          if grep -rn "/root/" packages/*/lib/; then
-            echo "Found hardcoded /root/ path!"
-            exit 1
-          fi
+          npm run pack:all
+          (cd dist && sha256sum -c SHA256SUMS.txt)

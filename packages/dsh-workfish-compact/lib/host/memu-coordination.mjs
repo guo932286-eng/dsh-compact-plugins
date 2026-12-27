@@ -20,9 +20,41 @@ export const DEFAULT_HOST_HEADROOM_TOKENS = 65536
 export const DEFAULT_HOST_THRESHOLD_RATIO = 0.8
 export const DEFAULT_RESERVED_COMPLETION_TOKENS = 16384
 
+function extractEventMaxTokens(ev) {
+  const mt =
+    ev?.data?.header?.config?.maxTokens ??
+    ev?.data?.config?.maxTokens ??
+    ev?.data?.maxTokens ??
+    ev?.maxTokens
+  return Number.isFinite(mt) && mt > 0 ? Math.floor(mt) : null
+}
+
+function extractLatestProviderModel(events = []) {
+  if (!Array.isArray(events)) return { provider: '', model: '' }
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]
+    if (!ev) continue
+    if (ev.type === 'request/header') {
+      const cfg = ev?.data?.header?.config ?? ev?.data?.config
+      const provider = String(
+        cfg?.provider || ev?.data?.header?.provider || ev?.data?.provider || ''
+      ).trim()
+      const model = String(
+        cfg?.model || ev?.data?.header?.model || ev?.data?.model || ''
+      ).trim()
+      if (provider && model) return { provider, model }
+    } else if (ev.type === 'model/selection') {
+      const provider = String(ev?.data?.provider || ev?.data?.selection?.provider || '').trim()
+      const model = String(ev?.data?.model || ev?.data?.selection?.model || '').trim()
+      if (provider && model) return { provider, model }
+    }
+  }
+  return { provider: '', model: '' }
+}
+
 /**
- * 解析当前会话的模型输出预留 token（reservedCompletionTokens）：
- * 顺序：最近 request/header.maxTokens → llm.resolveModelInfo().maxTokens（封顶 contextWindow*0.25）→ 16384。
+ * 同步解析当前会话的模型输出预留 token（reservedCompletionTokens）：
+ * 顺序：最近 request/header（兼容 data.header.config.maxTokens / data.maxTokens）→ 同步 resolveModelInfo → 16384。
  */
 export function resolveReservedCompletionTokens({
   events = [],
@@ -38,17 +70,67 @@ export function resolveReservedCompletionTokens({
     for (let i = events.length - 1; i >= 0; i -= 1) {
       const ev = events[i]
       if (!ev || ev.type !== 'request/header') continue
-      const mt = ev?.data?.maxTokens ?? ev?.maxTokens
-      if (Number.isFinite(mt) && mt > 0) {
-        return Math.min(cap, Math.floor(mt))
-      }
+      const mt = extractEventMaxTokens(ev)
+      if (mt !== null) return Math.min(cap, mt)
       break
     }
   }
-  if (llm && typeof llm.resolveModelInfo === 'function' && provider && model) {
+  let effProvider = String(provider || '').trim()
+  let effModel = String(model || '').trim()
+  if (!effProvider || !effModel) {
+    const inferred = extractLatestProviderModel(events)
+    if (!effProvider) effProvider = inferred.provider
+    if (!effModel) effModel = inferred.model
+  }
+  if (llm && typeof llm.resolveModelInfo === 'function' && effProvider && effModel) {
     try {
-      const info = llm.resolveModelInfo(provider, model)
-      const mt = info?.maxTokens ?? info?.defaultMaxTokens
+      const info = llm.resolveModelInfo(effProvider, effModel)
+      if (info && typeof info.then !== 'function') {
+        const mt = info?.maxTokens ?? info?.defaultMaxTokens ?? info?.maxOutputTokens
+        if (Number.isFinite(mt) && mt > 0) {
+          return Math.min(cap, Math.floor(mt))
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return Math.min(cap, DEFAULT_RESERVED_COMPLETION_TOKENS)
+}
+
+/**
+ * 异步解析模型输出预留 token（完整兼容真实宿主 async dsh-llm resolveModelInfo）。
+ */
+export async function resolveReservedCompletionTokensAsync({
+  events = [],
+  contextWindow = 0,
+  llm = null,
+  provider = '',
+  model = '',
+} = {}) {
+  const cap = Number.isFinite(contextWindow) && contextWindow > 0
+    ? Math.max(1024, Math.floor(contextWindow * 0.25))
+    : 65536
+  if (Array.isArray(events)) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]
+      if (!ev || ev.type !== 'request/header') continue
+      const mt = extractEventMaxTokens(ev)
+      if (mt !== null) return Math.min(cap, mt)
+      break
+    }
+  }
+  let effProvider = String(provider || '').trim()
+  let effModel = String(model || '').trim()
+  if (!effProvider || !effModel) {
+    const inferred = extractLatestProviderModel(events)
+    if (!effProvider) effProvider = inferred.provider
+    if (!effModel) effModel = inferred.model
+  }
+  if (llm && typeof llm.resolveModelInfo === 'function' && effProvider && effModel) {
+    try {
+      const info = await llm.resolveModelInfo(effProvider, effModel)
+      const mt = info?.maxTokens ?? info?.defaultMaxTokens ?? info?.maxOutputTokens
       if (Number.isFinite(mt) && mt > 0) {
         return Math.min(cap, Math.floor(mt))
       }
@@ -62,7 +144,8 @@ export function resolveReservedCompletionTokens({
 /**
  * 对照宿主 @deepseek-ai/dsh-compaction-basic 公式动态计算 MemU 紧急穿透上下文占比：
  * hostTokens = Math.min(contextWindow * 0.8, Math.max(0, contextWindow - reservedCompletionTokens - 65536))
- * emergencyPct = clamp(Math.floor(hostCeilingPct - 8), thresholdContextPercent + 15, 70)
+ * 常规窗口：clamp(Math.floor(hostCeilingPct - 8), thresholdContextPercent + 15, 70)
+ * 紧窗口硬封顶：绝不超过 Math.floor(hostCeilingPct - 4)，确保始终早于宿主 compaction-basic 触发。
  */
 export function computeDynamicMemuEmergencyPercent({
   contextWindow = 0,
@@ -90,8 +173,10 @@ export function computeDynamicMemuEmergencyPercent({
   const baseThreshold = Number.isFinite(thresholdContextPercent) && thresholdContextPercent > 0
     ? thresholdContextPercent
     : 18
-  const floorPct = Math.max(20, Math.floor(baseThreshold) + 15)
-  return Math.max(floorPct, Math.min(70, Math.floor(hostCeilingPct - 8)))
+  const desiredFloor = Math.max(20, Math.floor(baseThreshold) + 15)
+  const safeCeiling = Math.max(15, Math.min(70, Math.floor(hostCeilingPct - 8)))
+  const hardCap = Math.max(15, Math.min(70, Math.floor(hostCeilingPct - 4)))
+  return Math.min(hardCap, Math.max(desiredFloor, safeCeiling))
 }
 
 const DEFAULT_FOLD_LEASE_MS = 300_000
@@ -169,14 +254,24 @@ const jsonCache = new Map()
 function readJsonCached(filePath) {
   let stat
   try {
-    stat = fs.statSync(filePath)
+    stat = fs.statSync(filePath, { bigint: true })
   } catch {
     jsonCache.delete(filePath)
     return { status: 'missing', data: null }
   }
   if (!stat.isFile()) return { status: 'corrupt', data: null, reason: 'not a regular file' }
   const hit = jsonCache.get(filePath)
-  if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.result
+  const ageMs = Date.now() - Number(stat.mtimeMs)
+  if (
+    hit &&
+    ageMs >= 25 &&
+    hit.mtimeNs === stat.mtimeNs &&
+    hit.ctimeNs === stat.ctimeNs &&
+    hit.size === stat.size &&
+    hit.ino === stat.ino
+  ) {
+    return hit.result
+  }
   let result
   try {
     result = { status: 'ok', data: JSON.parse(fs.readFileSync(filePath, 'utf8')) }
@@ -187,7 +282,13 @@ function readJsonCached(filePath) {
     const oldest = jsonCache.keys().next().value
     if (oldest !== undefined) jsonCache.delete(oldest)
   }
-  jsonCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, result })
+  jsonCache.set(filePath, {
+    mtimeNs: stat.mtimeNs,
+    ctimeNs: stat.ctimeNs,
+    size: stat.size,
+    ino: stat.ino,
+    result,
+  })
   return result
 }
 
