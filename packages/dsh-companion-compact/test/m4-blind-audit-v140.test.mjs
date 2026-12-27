@@ -1108,18 +1108,42 @@ test('Audit-P2: memu-fork-* 手动/遮蔽全入口拦截 + curation beforeWrite 
       assert.equal((await runColdArchiveForSession({}, forkSession, { dshHome: tmp, configPath, manualTrigger: true })).reason, 'memu_internal_session')
       assert.equal((await commitPendingCurationsOnTurnEnd({}, forkSession, { dshHome: tmp, configPath })).reason, 'memu_internal_session')
       assert.equal((await runCurationCycleForSession({}, forkSession, { dshHome: tmp, configPath, forceRun: true })).reason, 'memu_internal_session')
+
+      // mask_now（runObservationMaskAndCleanForSession）必须拦截 excludeSessionIds
+      const exclMaskRes = await runObservationMaskAndCleanForSession(
+        {},
+        makeMockLiveSession('sess-excluded-overflow', [{ seq: 0, type: 'system/message', data: { content: 'sys' } }]),
+        { dshHome: tmp, configPath }
+      )
+      assert.equal(exclMaskRes.executed, false)
+      assert.equal(exclMaskRes.reason, 'session_excluded')
     }
 
-    // 6) 第二轮盲审 P1-4：sync_identity_head 在 beforeWrite 拒写时透传 throughSeq 且绝不误置 armed
+    // 6) 第二轮/第三轮盲审 P1-4：sync_identity_head 拒写不误置 armed + 合并批（rewrite + sync）首次 beforeWrite 覆盖全局最大 seq
     {
       const curDir = path.join(tmp, 'curations-sync-head')
       const events = [
         { seq: 0, type: 'system/message', data: { content: '=== identity ===\nold head' } },
-        { seq: 1, type: 'user/message', data: { content: 'hello' } },
-        { seq: 2, type: 'system/message', data: { content: '=== identity ===\nduplicate trailing sys' } },
+        {
+          seq: 1,
+          type: 'user/message',
+          surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 },
+          data: {
+            content: '[短期记忆摘要 seq 1-1 · 模型]\n- 旧摘要',
+            source: { kind: PRESET.tombstoneSourceKind, form: 'snapshot', fish: 'compact' },
+          },
+        },
+        { seq: 2, type: 'user/message', data: { content: 'hello' } },
+        { seq: 5, type: 'system/message', data: { content: '=== identity ===\nduplicate trailing sys' } },
       ]
       const session = makeMockLiveSession('sess-sync-head-deny', events)
       const curCfg = { ...loadConfig(configPath), curatePolicy: 'auto' }
+      const rwQueued = queueRewriteSummary(curDir, session.id, events, curCfg, {
+        targetSeq: 1,
+        newText: '[短期记忆摘要 seq 1-1 · 模型]\n- 修订后摘要',
+        reason: 'fix',
+      })
+      assert.equal(rwQueued.ok, true)
       const reqRes = requestSyncIdentityHead(curDir, session.id, events, curCfg, { reason: 'refresh' })
       assert.equal(reqRes.ok, true, `requestSyncIdentityHead failed: ${JSON.stringify(reqRes)}`)
       let capturedBeforeWriteOpts = null
@@ -1133,7 +1157,7 @@ test('Audit-P2: memu-fork-* 手动/遮蔽全入口拦截 + curation beforeWrite 
         memu: {
           fold: {
             beforeWrite: async (opts) => {
-              capturedBeforeWriteOpts = opts
+              if (!capturedBeforeWriteOpts) capturedBeforeWriteOpts = opts
               return { ok: false, reason: 'memu_busy' }
             },
             recordWrite: () => {},
@@ -1141,12 +1165,16 @@ test('Audit-P2: memu-fork-* 手动/遮蔽全入口拦截 + curation beforeWrite 
         },
       })
       assert.equal(denied.identityHeadArmed, false, 'beforeWrite 拒写时绝不得置为 armed')
-      assert.equal(capturedBeforeWriteOpts?.throughSeq, 2, 'sync_identity_head 必须传 throughSeq=2')
+      assert.equal(
+        capturedBeforeWriteOpts?.throughSeq,
+        5,
+        'rewrite(seq=1) + sync_identity_head(seq=5) 合并批首次 beforeWrite 必须上报全局最大 throughSeq=5'
+      )
       const stAfterDeny = loadCurationState(curDir, session.id)
       assert.equal(stAfterDeny.pendingSyncIdentityHead?.status, 'pending')
     }
 
-    // 7) 第二轮盲审 P2-2 + 同毫秒原地覆写防护：0 字节空帧不撕裂跨帧折行 + 单行 >512B 后置 "seq" 识别 + ageMs<25 不返回脏缓存
+    // 7) 第二轮/第三轮盲审：0 字节空帧不撕裂跨帧折行 + 单行 >512B 后置 "seq" 识别 + 同毫秒原地覆写不读脏缓存（无慢机 flaky）
     if (typeof zlib.zstdCompressSync === 'function') {
       clearZstdFrameIndexCache()
       const zPath = path.join(tmp, 'empty-frame-split.jsonl.zstd')
@@ -1154,19 +1182,26 @@ test('Audit-P2: memu-fork-* 手动/遮蔽全入口拦截 + curation beforeWrite 
       const f1 = zlib.zstdCompressSync(Buffer.from('{"seq":1,"type":"user/message","data":{"content":"part1'))
       const fEmpty = zlib.zstdCompressSync(Buffer.alloc(0))
       const f2 = zlib.zstdCompressSync(
-        Buffer.from(`part2"}}\n{"type":"user/message","pad":"${longPad}","seq":2,"data":{"content":"late-seq"}}\n`)
+        Buffer.from(`part2"}}\n{"type":"user/message","pad":"${longPad}","seq":2,"data":{"content":"late-old"}}\n`)
       )
       fs.writeFileSync(zPath, Buffer.concat([f1, fEmpty, f2]))
       const idx1 = getOrUpdateZstdFrameIndexSync(zPath)
       assert.ok(idx1 && idx1.frames.length === 3)
       assert.equal(idx1.frames[1].cleanBoundary, false, '夹在跨帧折行中的 0 字节空帧不得误标 cleanBoundary=true')
       assert.equal(idx1.frames[2].maxSeq, 2, '单行 >512B 且 "seq" 在 512 字节后时仍必须准确提取 maxSeq=2')
-      const ranged = readZstdSeqRangeSync(zPath, 1, 2)
-      assert.ok(ranged && ranged.some((ev) => JSON.stringify(ev).includes('part1part2')))
-      assert.ok(ranged && ranged.some((ev) => ev.seq === 2 && ev.data?.content === 'late-seq'))
-      // 同毫秒（ageMs < 25）原地覆写同尺寸但后半段不同内容：不得命中脏缓存
-      const idxFresh = getOrUpdateZstdFrameIndexSync(zPath)
-      assert.notEqual(idxFresh, idx1, 'ageMs < 25 窗口内不得盲目复用旧帧索引，防止同 tick 原地覆写脏读')
+      const ranged1 = readZstdSeqRangeSync(zPath, 1, 2)
+      assert.ok(ranged1 && ranged1.some((ev) => JSON.stringify(ev).includes('part1part2')))
+      assert.ok(ranged1 && ranged1.some((ev) => ev.seq === 2 && ev.data?.content === 'late-old'))
+      // 同毫秒原地覆写后半段（前 64B 完全相同，改写尾帧内容）必须立刻读到新数据，杜绝同 tick 脏读
+      const f2New = zlib.zstdCompressSync(
+        Buffer.from(`part2"}}\n{"type":"user/message","pad":"${longPad}","seq":2,"data":{"content":"late-new"}}\n`)
+      )
+      fs.writeFileSync(zPath, Buffer.concat([f1, fEmpty, f2New]))
+      const ranged2 = readZstdSeqRangeSync(zPath, 1, 2)
+      assert.ok(
+        ranged2 && ranged2.some((ev) => ev.seq === 2 && ev.data?.content === 'late-new'),
+        '原地覆写后半段内容后必须立即读到最新事件，绝不返回旧缓存'
+      )
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

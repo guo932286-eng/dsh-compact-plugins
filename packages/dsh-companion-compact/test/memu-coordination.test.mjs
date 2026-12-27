@@ -788,6 +788,53 @@ test('MemU v1 写入前重查 getSessionSyncState：长摘要期间开启私有�
     assert.equal(resD.executed, false)
     assert.equal(resD.reason, 'memu_consolidating')
     assert.equal(sD.appended.length, 0)
+
+    // 场景 E（P1-1 + P1-3 + P2-2 + P1-7）：
+    // 1) attachMemuService 拒绝缺少 beginExternalCompaction 的残缺服务
+    assert.equal(
+      attachMemuService(createMemuLink(), {
+        protocol: 'dsh.memu-coordination',
+        version: 1,
+        getSessionSyncState: () => ({ bound: true }),
+      }),
+      false
+    )
+    // 2) 服务返回值缺 boolean bound 且 consolidating.active=true 时，绝不当未绑定放行，必须让路
+    const missingBoundLink = linkWith({
+      protocol: 'dsh.memu-coordination',
+      version: 1,
+      getSessionSyncState: () => ({ consolidating: { active: true }, checkedThroughSeq: 5 }),
+      beginExternalCompaction: () => ({ ok: true, token: 't' }),
+      commitExternalCompaction: () => ({ ok: true }),
+      abortExternalCompaction: () => ({ ok: true }),
+    })
+    const missingBoundSync = getMemuSyncState(missingBoundLink, SID)
+    assert.equal(missingBoundSync.known, false)
+    assert.equal(decideMemuGate(missingBoundLink, missingBoundSync, { mode: 'emergency' }).proceed, false)
+    assert.equal(decideMemuGate(missingBoundLink, missingBoundSync, { mode: 'emergency' }).reason, 'memu_consolidating')
+
+    // 3) beginExternalCompaction 抛异常时本轮让路，绝不改走无许可写入
+    const throwBeginLink = linkWith({
+      protocol: 'dsh.memu-coordination',
+      version: 1,
+      getSessionSyncState: () => ({ bound: true, consolidationEligible: false, consolidating: { active: false } }),
+      beginExternalCompaction: () => { throw new Error('boom') },
+      commitExternalCompaction: () => ({ ok: true }),
+      abortExternalCompaction: () => ({ ok: true }),
+    })
+    const throwFold = createMemuFoldSession({
+      link: throwBeginLink,
+      sessionId: SID,
+      events: buildEvents(),
+      gate: { coordinate: true },
+    })
+    const throwPermit = await throwFold.beforeWrite({ throughSeq: 10 })
+    assert.equal(throwPermit.ok, false)
+    assert.equal(throwPermit.reason, 'memu_begin_error')
+    assert.equal(throwFold.status.outcome, 'begin_error')
+
+    // 4) isMemuInternalSession 识别 header.memoryOwnerSessionId（与 sessions.mjs normalizeRow 对齐）
+    assert.equal(isMemuInternalSession('uuid-worker-header', { header: { memoryOwnerSessionId: 'owner-1' } }), true)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

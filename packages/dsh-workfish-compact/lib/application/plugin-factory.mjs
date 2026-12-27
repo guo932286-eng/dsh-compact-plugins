@@ -602,6 +602,7 @@ export function createConfigToolDefinition({
   pendingManualCompactions = new Map(),
   getEvents = null,
   memuLink = null,
+  memuDataDir = undefined,
 } = {}) {
   const getPaths = () => {
     const effectiveDshHome = resolveDshHome(ctx, dshHome)
@@ -669,7 +670,11 @@ export function createConfigToolDefinition({
             const link = memuLink ?? getDefaultMemuLink()
             try {
               const sync = callerSid
-                ? getMemuSyncState(link, callerSid, { config, dshHome: effDshHome })
+                ? getMemuSyncState(link, callerSid, {
+                    config,
+                    dshHome: effDshHome,
+                    memuDataDir,
+                  })
                 : null
               return describeMemuLinkage(link, sync)
             } catch {
@@ -1411,6 +1416,7 @@ export function apply(ctx, options = {}) {
       pendingManualCompactions,
       getEvents: options.getEvents,
       memuLink: options.memuLink ?? null,
+      memuDataDir: options.memuDataDir,
     })
 
     ctx.inject(['tools'], (injectedCtx) => {

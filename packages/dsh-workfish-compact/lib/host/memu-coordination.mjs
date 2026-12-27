@@ -206,7 +206,8 @@ export function attachMemuService(link, service) {
     !service ||
     service.protocol !== MEMU_COORDINATION_PROTOCOL ||
     service.version !== MEMU_COORDINATION_VERSION ||
-    typeof service.getSessionSyncState !== 'function'
+    typeof service.getSessionSyncState !== 'function' ||
+    typeof service.beginExternalCompaction !== 'function'
   ) {
     link.service = null
     link.protocolMismatch = Boolean(service)
@@ -427,8 +428,9 @@ function normalizeServiceState(raw) {
   const serviceMemoryActive = typeof raw.memoryActive === 'boolean' ? raw.memoryActive : null
   const serviceConsolidationEligible =
     typeof raw.consolidationEligible === 'boolean' ? raw.consolidationEligible : null
+  const serviceBound = typeof raw.bound === 'boolean' ? raw.bound : null
   return {
-    bound: raw.bound === true,
+    bound: serviceBound,
     ...(serviceInternal !== null ? { internal: serviceInternal } : {}),
     ...(serviceMemoryActive !== null ? { memoryActive: serviceMemoryActive } : {}),
     ...(serviceConsolidationEligible !== null
@@ -492,6 +494,16 @@ export function getMemuSyncState(link, sessionId, options = {}) {
     const internal =
       internalById ||
       (typeof state.internal === 'boolean' ? state.internal : readLegacy().internal)
+    if (typeof state.bound !== 'boolean') {
+      return {
+        source: 'service',
+        known: false,
+        degraded: 'service missing boolean bound',
+        ...state,
+        bound: false,
+        internal,
+      }
+    }
     return { source: 'service', known: true, degraded: null, ...state, internal }
   }
   const legacy = readLegacy()
@@ -508,6 +520,13 @@ export function decideMemuGate(link, sync, { mode = 'auto', config = {}, session
   if (!sync) return pass
   if (sync.internal) return { ...pass, proceed: false, reason: 'memu_internal_session' }
   if (sync.source === 'none') return pass
+  // 互斥红线最高优先：哪怕 sync.known=false 或 bound 缺失，只要观测到在途整理/外部折叠即一律让路
+  if (sync.consolidating?.active) {
+    return { ...pass, proceed: false, reason: 'memu_consolidating' }
+  }
+  if (sync.externalFold?.active) {
+    return { ...pass, proceed: false, reason: 'memu_external_fold_held' }
+  }
   const unknownSince = link?.unknownSince
   if (!sync.known) {
     if (mode !== 'auto') return { ...pass, coordinate: false, reason: 'memu_state_unknown_bypass' }
@@ -518,15 +537,9 @@ export function decideMemuGate(link, sync, { mode = 'auto', config = {}, session
     return { ...pass, reason: 'memu_state_unknown_timeout' }
   }
   unknownSince?.delete(sessionKey)
-  if (!sync.bound) return pass
+  if (sync.bound === false) return pass
+  if (sync.bound !== true) return { ...pass, proceed: false, reason: 'memu_state_unknown' }
   const coordinate = sync.source === 'service'
-  // 互斥红线：在途整理或已有外部折叠占锁时，任何模式（含紧急保护、即便记忆已关）均须让路
-  if (sync.consolidating?.active) {
-    return { ...pass, proceed: false, reason: 'memu_consolidating' }
-  }
-  if (sync.externalFold?.active) {
-    return { ...pass, proceed: false, reason: 'memu_external_fold_held' }
-  }
   if (mode === 'auto' && config.memuRespectCursor !== false) {
     // 仅当 MemU 明确返回 consolidationEligible === false（如关闭记忆或仅开全局记忆）时，
     // 才按自身水位折叠且仍需申请折叠许可并提交结果；旧版 v1 缺失该字段不得当作 false。
@@ -636,10 +649,9 @@ export function createMemuFoldSession({ link, sessionId, events = [], gate, mode
           ...(throughSeq !== null ? { throughSeq } : {}),
         })
       } catch (err) {
-        say(`申请折叠许可异常，按 fail-open 继续且不提交通知：${err?.message ?? String(err)}`)
-        coordinate = false
+        say(`申请折叠许可异常，本轮让路（绝不改走无许可分支）：${err?.message ?? String(err)}`)
         status.outcome = 'begin_error'
-        return { ok: true }
+        return { ok: false, reason: 'memu_begin_error' }
       }
       if (res?.ok && typeof res.token === 'string') {
         token = res.token

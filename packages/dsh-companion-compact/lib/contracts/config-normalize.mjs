@@ -110,7 +110,8 @@ export function isMemuInternalSession(sessionId, raw = null) {
     if (
       raw.consolidationFork === true ||
       raw.header?.consolidationFork === true ||
-      Boolean(raw.memoryOwnerSessionId)
+      Boolean(raw.memoryOwnerSessionId) ||
+      Boolean(raw.header?.memoryOwnerSessionId)
     ) {
       return true
     }

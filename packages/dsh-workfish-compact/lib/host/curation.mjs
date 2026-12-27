@@ -850,6 +850,7 @@ export async function applyPendingCurationsForSession({
   appendTombstone,
   memu = null,
   log = null,
+  extraPlannedThroughSeq = 0,
 } = {}) {
   const config = normalizeConfig(rawConfig)
   const state = loadCurationState(curationDir, sessionId)
@@ -886,9 +887,38 @@ export async function applyPendingCurationsForSession({
   let rewritesApplied = 0
   const remainingRewrites = state.pendingRewrites.filter((r) => r.status !== 'pending')
 
+  const collectTrailingSysNodes = (activeSurface) => {
+    const { headIdx } = findProtectedSystemIndices(activeSurface)
+    if (headIdx < 0) return []
+    const headSections = extractSystemSectionKeys(activeSurface[headIdx])
+    const out = []
+    for (let i = headIdx + 1; i < activeSurface.length; i += 1) {
+      const ev = activeSurface[i]
+      if (ev?.type !== 'system/message' || extractEventText(ev).trim().length === 0) continue
+      const evSections = extractSystemSectionKeys(ev)
+      const sameScope =
+        headSections.length === 0
+          ? evSections.length === 0
+          : evSections.some((k) => headSections.includes(k))
+      if (sameScope) out.push(ev)
+    }
+    return out
+  }
+
   const maxPlannedRewriteSeq = readyRewrites.reduce(
     (m, r) => Math.max(m, Number.isSafeInteger(r?.targetSeq) ? r.targetSeq : 0),
     0
+  )
+  const prePlannedSyncSeq = readySync
+    ? collectTrailingSysNodes(refreshLive()).reduce(
+        (m, ev) => Math.max(m, Number.isSafeInteger(ev?.seq) ? ev.seq : 0),
+        0
+      )
+    : 0
+  const globalPlannedThroughSeq = Math.max(
+    maxPlannedRewriteSeq,
+    prePlannedSyncSeq,
+    Number.isSafeInteger(extraPlannedThroughSeq) ? extraPlannedThroughSeq : 0
   )
   let memuDenied = false
   for (let rwIdx = 0; rwIdx < readyRewrites.length; rwIdx += 1) {
@@ -901,7 +931,7 @@ export async function applyPendingCurationsForSession({
     }
     if (memu?.fold) {
       const permit = await memu.fold.beforeWrite({
-        throughSeq: Math.max(maxPlannedRewriteSeq, Number(rw.targetSeq) || 0),
+        throughSeq: Math.max(globalPlannedThroughSeq, Number(rw.targetSeq) || 0),
       })
       if (!permit?.ok) {
         log?.(`MemU 折叠许可未获批（${permit?.reason || 'denied'}），归队剩余重写并中止本轮`)
@@ -967,24 +997,8 @@ export async function applyPendingCurationsForSession({
   if (readySync && !memuDenied) {
     let syncAbortedByMemu = false
     const activeSurface = refreshLive()
-    const { headIdx } = findProtectedSystemIndices(activeSurface)
-    // 清除位于 head 之后的非空重复 system/message，使宿主在下一轮 startsRequestSeries=true 时
-    // 判定 latest(=head).text !== rendered 并原位覆盖 node 0
-    if (headIdx >= 0) {
-      const headSections = extractSystemSectionKeys(activeSurface[headIdx])
-      const trailingSysNodes = []
-      for (let i = headIdx + 1; i < activeSurface.length; i += 1) {
-        const ev = activeSurface[i]
-        if (ev?.type !== 'system/message' || extractEventText(ev).trim().length === 0) continue
-        const evSections = extractSystemSectionKeys(ev)
-        const sameScope =
-          headSections.length === 0
-            ? evSections.length === 0
-            : evSections.some((k) => headSections.includes(k))
-        if (sameScope) {
-          trailingSysNodes.push(ev)
-        }
-      }
+    const trailingSysNodes = collectTrailingSysNodes(activeSurface)
+    if (trailingSysNodes.length > 0) {
       const maxTrailingSysSeq = trailingSysNodes.reduce(
         (m, ev) => Math.max(m, Number.isSafeInteger(ev?.seq) ? ev.seq : 0),
         0
@@ -992,7 +1006,7 @@ export async function applyPendingCurationsForSession({
       for (const sysEv of trailingSysNodes) {
         if (memu?.fold) {
           const permit = await memu.fold.beforeWrite({
-            throughSeq: Math.max(maxTrailingSysSeq, Number(sysEv.seq) || 0),
+            throughSeq: Math.max(globalPlannedThroughSeq, maxTrailingSysSeq, Number(sysEv.seq) || 0),
           })
           if (!permit?.ok) {
             log?.(`sync_identity_head 遭 MemU 折叠许可拒绝（${permit?.reason || 'denied'}），保持 pending 留待下轮重试`)

@@ -1209,13 +1209,43 @@ export async function runObservationMaskAndCleanForSession(ctx, session, options
         ? { keepRecentTurns: Math.max(0, Math.floor(options.keepRecentTurns)) }
         : {}),
     })
+    // 严守排除名单：任何路径（含 mask_now）绝不越权改写显式排除会话
+    if (normSid && Array.isArray(effectiveConfig.excludeSessionIds) && effectiveConfig.excludeSessionIds.includes(normSid)) {
+      return { executed: false, reason: 'session_excluded', phoneStrippedCount: 0, maskedCount: 0, savedChars: 0 }
+    }
+    if (options.autoTrigger && !options.forceTargetMatch && !options.manualTrigger && !options.force && normSid) {
+      const targetMatch = matchTargetSession(
+        {
+          sessionId,
+          cwd: resolveSessionCwd(session),
+          header: session?.header,
+          agentPreset: session?.agentPreset,
+        },
+        effectiveConfig,
+        {
+          ctx,
+          dshHome,
+          fishHomeDir: options.fishHomeDir,
+          perchHomeDir: options.perchHomeDir,
+          homeJsonPath: options.homeJsonPath,
+          lockJsonPath: options.lockJsonPath,
+        }
+      )
+      if (!targetMatch.matched) {
+        return { executed: false, reason: 'not_target_session', phoneStrippedCount: 0, maskedCount: 0, savedChars: 0 }
+      }
+    }
     const events = await resolveSessionEvents(
       ctx,
       session,
       sessionId,
       options.getEvents,
       dshHome,
-      options
+      {
+        ...options,
+        keepRecentTurns: effectiveConfig.keepRecentTurns,
+        contextPercentGraceTurns: effectiveConfig.contextPercentGraceTurns,
+      }
     )
     if (!Array.isArray(events) || events.length === 0) {
       return { executed: false, reason: 'no_events', phoneStrippedCount: 0, maskedCount: 0, savedChars: 0 }
@@ -1982,7 +2012,11 @@ export async function runCompactionForSession(ctx, session, options = {}) {
         sessionId,
         options.getEvents,
         dshHome,
-        options
+        {
+          ...options,
+          keepRecentTurns: effectiveConfig.keepRecentTurns,
+          contextPercentGraceTurns: effectiveConfig.contextPercentGraceTurns,
+        }
       )
       if (callerSignal?.aborted) {
         dbg(`第 ${i + 1}/${runsToDo.length} 段实时校验后收到取消信号，停止写入`)
@@ -2335,7 +2369,11 @@ export async function runColdArchiveForSession(ctx, session, options = {}) {
         sessionId,
         options.getEvents,
         dshHome,
-        options
+        {
+          ...options,
+          keepRecentTurns: effectiveConfig.keepRecentTurns,
+          contextPercentGraceTurns: effectiveConfig.contextPercentGraceTurns,
+        }
       )
       if (!Array.isArray(liveEvents) || liveEvents.length === 0) break
       if (hasActiveHostCompaction(liveEvents)) break
@@ -2675,10 +2713,24 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
     let releasedReasoningChars = 0
     let prunedNodes = 0
 
-    const maxPlannedTailEnd = prunePlan.segments.reduce(
+    let maxPlannedTailEnd = prunePlan.segments.reduce(
       (m, s) => Math.max(m, Number.isSafeInteger(s.endSeq) ? s.endSeq : 0),
       0
     )
+    if (mode === 'drop') {
+      // 预估全批 drop absorb 向后并入相邻用户消息后的最大 endSeq，确保首次 beginExternalCompaction 完整覆盖
+      const previewClaimed = new Set()
+      for (const seg of prunePlan.segments) {
+        const wp = planDropWrite(events, seg, {
+          forbiddenNeighborSeqs: plannedSeqSet,
+          claimedSeqs: previewClaimed,
+        })
+        if (wp && Number.isSafeInteger(wp.endSeq) && wp.endSeq > maxPlannedTailEnd) {
+          maxPlannedTailEnd = wp.endSeq
+        }
+        if (wp?.neighborSeq !== undefined) previewClaimed.add(wp.neighborSeq)
+      }
+    }
     for (const [i, seg] of prunePlan.segments.entries()) {
       dbg(`尾巴排毒(${mode}) 第 ${i + 1}/${prunePlan.segments.length} 段 seq ${seg.startSeq}-${seg.endSeq}`)
       let tombstone
@@ -2707,7 +2759,11 @@ export async function runTailPruneForSession(ctx, session, options = {}) {
         sessionId,
         options.getEvents,
         dshHome,
-        options
+        {
+          ...options,
+          keepRecentTurns: effectiveConfig.keepRecentTurns,
+          contextPercentGraceTurns: effectiveConfig.contextPercentGraceTurns,
+        }
       )
       if (!Array.isArray(liveEvents) || liveEvents.length === 0) {
         dbg(`中止尾巴清理 seq ${seg.startSeq}-${seg.endSeq}：无法获取实时事件以校验并发状态（fail-closed）`)
@@ -2938,6 +2994,9 @@ export async function commitPendingCurationsOnTurnEnd(ctx, session, options = {}
         liveEvents: events,
       })
 
+    const wakeExtraSeq = options.wakeMeta
+      ? events.reduce((m, e) => (Number.isSafeInteger(e?.seq) && e.seq > m ? e.seq : m), 0)
+      : 0
     const applied = await applyPendingCurationsForSession({
       ctx,
       session,
@@ -2948,13 +3007,17 @@ export async function commitPendingCurationsOnTurnEnd(ctx, session, options = {}
       appendTombstone: appendTomb,
       memu,
       log: dbg,
+      extraPlannedThroughSeq: wakeExtraSeq,
     })
 
     let foldRes = null
     if (options.wakeMeta) {
       const latestEvents =
         supportsFastSessionSurface(session)
-          ? buildFastSessionEventView(session, { keepRecentTurns: config.keepRecentTurns }) || events
+          ? buildFastSessionEventView(session, {
+              keepRecentTurns: config.keepRecentTurns,
+              contextPercentGraceTurns: config.contextPercentGraceTurns,
+            }) || events
           : typeof session?.snapshotEvents === 'function'
             ? session.snapshotEvents()
             : events
