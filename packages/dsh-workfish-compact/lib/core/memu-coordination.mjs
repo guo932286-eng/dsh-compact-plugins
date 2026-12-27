@@ -16,8 +16,8 @@ export const MEMU_COORDINATION_SERVICE = 'memuCoordination'
 export const MEMU_COORDINATION_PROTOCOL = 'dsh.memu-coordination'
 export const MEMU_COORDINATION_VERSION = 1
 
-const DEFAULT_FOLD_LEASE_MS = 120_000
-const RENEW_MARGIN_MS = 45_000
+const DEFAULT_FOLD_LEASE_MS = 300_000
+const RENEW_MARGIN_MS = 60_000
 const LEGACY_INFLIGHT_STALE_MS = 20 * 60 * 1000
 const JSON_CACHE_MAX = 8
 
@@ -245,9 +245,11 @@ function normalizeServiceState(raw) {
       : typeof raw.consolidationFork === 'boolean'
         ? raw.consolidationFork
         : null
+  const serviceMemoryActive = typeof raw.memoryActive === 'boolean' ? raw.memoryActive : null
   return {
     bound: raw.bound === true,
     ...(serviceInternal !== null ? { internal: serviceInternal } : {}),
+    ...(serviceMemoryActive !== null ? { memoryActive: serviceMemoryActive } : {}),
     libraryId: typeof raw.libraryId === 'string' ? raw.libraryId : null,
     checkedThroughSeq: isSeq(raw.checkedThroughSeq) ? raw.checkedThroughSeq : null,
     pendingThroughSeq: isSeq(raw.pendingThroughSeq) ? raw.pendingThroughSeq : null,
@@ -333,6 +335,7 @@ export function decideMemuGate(link, sync, { mode = 'auto', config = {}, session
   }
   unknownSince?.delete(sessionKey)
   if (!sync.bound) return pass
+  if (sync.memoryActive === false) return { ...pass, coordinate: false, reason: 'memu_memory_inactive' }
   const coordinate = sync.source === 'service'
   if (sync.consolidating?.active) {
     if (mode === 'auto') return { ...pass, proceed: false, reason: 'memu_consolidating' }
@@ -346,8 +349,13 @@ export function decideMemuGate(link, sync, { mode = 'auto', config = {}, session
     return { ...pass, coordinate, reason: 'memu_external_fold_emergency' }
   }
   if (mode === 'auto' && config.memuRespectCursor !== false) {
-    const cap = isSeq(sync.checkedThroughSeq) ? sync.checkedThroughSeq : -1
-    return { ...pass, coordinate, cursorCap: cap, reason: 'cursor_capped' }
+    if (isSeq(sync.checkedThroughSeq)) {
+      return { ...pass, coordinate, cursorCap: sync.checkedThroughSeq, reason: 'cursor_capped' }
+    }
+    if (isSeq(sync.pendingThroughSeq)) {
+      return { ...pass, coordinate, cursorCap: -1, reason: 'cursor_capped' }
+    }
+    return { ...pass, coordinate, cursorCap: null, reason: 'cursor_uninitialized_bypass' }
   }
   return { ...pass, coordinate }
 }
@@ -472,7 +480,8 @@ export function createMemuFoldSession({ link, sessionId, events = [], gate, mode
     writes += 1
     for (const seq of expandSeqs(tombstone?.sourceEventSeqs)) {
       foldedSeqs.add(seq)
-      const id = eventBySeq.get(seq)?.data?.id
+      const ev = eventBySeq.get(seq)
+      const id = ev?.data?.id ?? ev?.data?.message?.id
       if (typeof id === 'string' && id) foldedIds.add(id)
     }
   }

@@ -265,7 +265,15 @@ test('协同决策：未知状态有限让路、整理中让路/手动拒绝/紧
   const idle = { ...busy, consolidating: { active: false } }
   assert.equal(decideMemuGate(link, idle, { mode: 'auto' }).cursorCap, 10)
   assert.equal(decideMemuGate(link, idle, { mode: 'auto', config: { memuRespectCursor: false } }).cursorCap, null)
-  assert.equal(decideMemuGate(link, { ...idle, checkedThroughSeq: null }, { mode: 'auto' }).cursorCap, -1)
+  assert.equal(decideMemuGate(link, { ...idle, checkedThroughSeq: null, pendingThroughSeq: 120 }, { mode: 'auto' }).cursorCap, -1)
+  const uninit = decideMemuGate(link, { ...idle, checkedThroughSeq: null, pendingThroughSeq: null }, { mode: 'auto' })
+  assert.equal(uninit.cursorCap, null)
+  assert.equal(uninit.coordinate, true)
+  assert.equal(uninit.reason, 'cursor_uninitialized_bypass')
+  const inactive = decideMemuGate(link, { ...idle, checkedThroughSeq: null, memoryActive: false }, { mode: 'auto' })
+  assert.equal(inactive.cursorCap, null)
+  assert.equal(inactive.coordinate, false)
+  assert.equal(inactive.reason, 'memu_memory_inactive')
   assert.equal(decideMemuGate(link, { ...idle, internal: true }, { mode: 'manual' }).reason, 'memu_internal_session')
   assert.equal(decideMemuGate(link, { ...idle, source: 'legacy' }, { mode: 'auto' }).coordinate, false)
 
@@ -342,11 +350,23 @@ test('官方通道：游标未覆盖时只折已整理部分 / 完全未整理�
       assert.ok(end <= 9, `折叠末尾 ${end} 超出游标`)
     }
 
-    const none = fakeService({ state: { checkedThroughSeq: null } })
-    const r2 = await runAuto(dir, buildEvents(), linkWith(none.service))
+    const pendingWait = fakeService({ state: { checkedThroughSeq: null, pendingThroughSeq: 120 } })
+    const r2 = await runAuto(dir, buildEvents(), linkWith(pendingWait.service))
     assert.equal(r2.res.executed, false)
     assert.equal(r2.res.reason, 'memu_cursor_wait')
-    assert.equal(none.calls.begin.length, 0)
+    assert.equal(pendingWait.calls.begin.length, 0)
+
+    // 策略 B：MemU 默认关闭或从未排队整理（checked=null & pending=null）不死锁，照常申请折叠租约并保留原始日志
+    const defaultOff = fakeService({ state: { checkedThroughSeq: null, pendingThroughSeq: null } })
+    const rawEvents = buildEvents()
+    const r2b = await runAuto(dir, rawEvents, linkWith(defaultOff.service))
+    assert.equal(r2b.res.executed, true)
+    assert.equal(defaultOff.calls.begin.length, 1)
+    assert.equal(defaultOff.calls.commit.length, 1)
+    const combinedLog = [...rawEvents, ...r2b.appended]
+    const rawHumanAfterFold = combinedLog.filter((e) => e.type === 'user/message' && e.data?.source?.kind === 'user')
+    assert.ok(rawHumanAfterFold.length >= 6, '折叠后原始人类 user/message 仍在底层日志中，不丢失供 MemU 后续整理')
+    assert.equal(rawHumanAfterFold.some((e) => String(e.data?.source?.kind || '').startsWith('plugin:')), false)
 
     const busy = fakeService({ state: { consolidating: { active: true, kind: 'consolidate', leaseUntil: Date.now() + 60_000 } } })
     const r3 = await runAuto(dir, buildEvents(), linkWith(busy.service))
