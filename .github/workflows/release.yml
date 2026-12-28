@@ -131,9 +131,38 @@ jobs:
           printf '#!/bin/sh\ncase "$1" in\n  *Username*) printf "%%s\\n" "${GITEE_OWNER}" ;;\n  *) printf "%%s\\n" "${GITEE_TOKEN}" ;;\nesac\n' > "${ASKPASS_SCRIPT}"
           trap 'rm -f "${ASKPASS_SCRIPT}"' EXIT
           GITEE_URL="https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git"
+          LOCAL_TAG_OID=$(git rev-parse "refs/tags/${RELEASE_TAG}")
           # Only push the release tag itself; never force-overwrite main from a maintenance/release tag.
-          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${ASKPASS_SCRIPT}" \
-            git push "${GITEE_URL}" "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          # Check remote tag first and retry on transient/concurrent push lock collisions with sync-gitee.yml.
+          TAG_SYNCED=0
+          for attempt in 1 2 3; do
+            REMOTE_TAG_OID=$(GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${ASKPASS_SCRIPT}" \
+              git ls-remote "${GITEE_URL}" "refs/tags/${RELEASE_TAG}" 2>/dev/null \
+              | awk -v ref="refs/tags/${RELEASE_TAG}" '$2 == ref { print $1; exit }' || true)
+            if [ -n "${REMOTE_TAG_OID}" ] && [ "${REMOTE_TAG_OID}" = "${LOCAL_TAG_OID}" ]; then
+              echo "Gitee tag ${RELEASE_TAG} already synced (${LOCAL_TAG_OID})."
+              TAG_SYNCED=1
+              break
+            fi
+            if GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${ASKPASS_SCRIPT}" \
+              git push "${GITEE_URL}" "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"; then
+              TAG_SYNCED=1
+              break
+            fi
+            echo "Gitee tag push attempt ${attempt}/3 failed; retrying in $((attempt * 5))s..."
+            sleep $((attempt * 5))
+          done
+          if [ "${TAG_SYNCED}" != "1" ]; then
+            REMOTE_TAG_OID=$(GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${ASKPASS_SCRIPT}" \
+              git ls-remote "${GITEE_URL}" "refs/tags/${RELEASE_TAG}" 2>/dev/null \
+              | awk -v ref="refs/tags/${RELEASE_TAG}" '$2 == ref { print $1; exit }' || true)
+            if [ -n "${REMOTE_TAG_OID}" ] && [ "${REMOTE_TAG_OID}" = "${LOCAL_TAG_OID}" ]; then
+              echo "Gitee tag ${RELEASE_TAG} synced concurrently (${LOCAL_TAG_OID})."
+            else
+              echo "ERROR: failed to sync tag ${RELEASE_TAG} to Gitee after 3 attempts."
+              exit 1
+            fi
+          fi
           # Fast-forward main on Gitee only when HEAD is strictly on origin/main.
           if git show-ref --verify --quiet refs/remotes/origin/main && [ "$(git rev-parse HEAD)" = "$(git rev-parse refs/remotes/origin/main)" ]; then
             GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${ASKPASS_SCRIPT}" \

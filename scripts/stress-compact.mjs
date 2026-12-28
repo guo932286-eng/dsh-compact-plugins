@@ -83,6 +83,10 @@ try {
       frames.push(zlib.zstdCompressSync(Buffer.from(chunk, 'utf8')))
     }
     fs.writeFileSync(file, Buffer.concat(frames))
+    // Backdate mtime past zstd-frame-index's 25ms same-tick overwrite guard so fast CI CPUs
+    // deterministically exercise the warm frame-index cache rather than triggering a cold rescan.
+    const settledTime = new Date(Date.now() - 2000)
+    fs.utimesSync(file, settledTime, settledTime)
     const idx = getOrUpdateZstdFrameIndexSync(file)
     assert.equal(idx.frames.length, 250)
     const t0 = performance.now()
