@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isMemuInternalSession } from '../storage/config.mjs'
 import { getActiveSurfaceEvents, isMemuAnchorEvent, isMemuGuideEvent } from '../core/planner.mjs'
+import { isOwnTombstone } from '../core/rules.mjs'
 
 /**
  * dsh-memu-memory 协同（双轨）：
@@ -680,7 +681,7 @@ export function createMemuFoldSession({ link, sessionId, events = [], gate, mode
       foldedSeqs.add(seq)
       const ev = eventBySeq.get(seq)
       const id = ev?.data?.id ?? ev?.data?.message?.id
-      if (typeof id === 'string' && id) foldedIds.add(id)
+      if (!isOwnTombstone(ev) && typeof id === 'string' && id) foldedIds.add(id)
     }
   }
 

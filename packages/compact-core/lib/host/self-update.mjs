@@ -30,6 +30,16 @@ const ALLOWED_DOWNLOAD_HOSTS = Object.freeze(
     'objects.githubusercontent.com',
     'release-assets.githubusercontent.com',
     'codeload.github.com',
+    'raw.githubusercontent.com',
+  ])
+)
+
+const EXTRA_GITHUB_ASSET_HOSTS = Object.freeze(
+  new Set([
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+    'codeload.github.com',
+    'raw.githubusercontent.com',
   ])
 )
 
@@ -100,7 +110,7 @@ export function isAllowedReleaseUrl(rawUrl) {
     if (u.protocol !== 'https:') return false
     const host = u.hostname.toLowerCase()
     if (ALLOWED_DOWNLOAD_HOSTS.has(host)) return true
-    if (host.endsWith('.githubusercontent.com')) return true
+    if (EXTRA_GITHUB_ASSET_HOSTS.has(host)) return true
     if (host.endsWith('.gitee.com')) return true
     return false
   } catch {
@@ -932,7 +942,7 @@ export function buildWindowsInstallScript({
 }
 
 export function buildWindowsVbsLauncher(cmdPath) {
-  const inner = String(cmdPath ?? '').replace(/"/g, '""')
+  const inner = String(cmdPath ?? '').replace(/[\r\n]/g, '').replace(/"/g, '""')
   return [
     "' compact plugin self-update launcher",
     'Set sh = CreateObject("WScript.Shell")',
@@ -1247,18 +1257,34 @@ export function createSelfUpdater({
     }
   }
 
-  async function startDownload(requestedVersion = '') {
+  async function startDownload(requestedVersion = '', options = {}) {
+    if (requestedVersion !== undefined && requestedVersion !== null && typeof requestedVersion !== 'string') {
+      return { ok: false, code: 'INVALID_VERSION', error: '目标版本号必须为字符串。' }
+    }
+    const opts = options && typeof options === 'object' ? options : {}
+    const requestedVer = typeof requestedVersion === 'string' ? requestedVersion : ''
+    const allowUnverified = opts.allowUnverified === true
     if (downloading || installing) {
       return { ok: false, error: '当前已有下载或安装任务正在进行，请稍候。' }
     }
     if (!lastCheck || !lastCheck.ok || !lastCheck.latestVersion) {
       return { ok: false, error: '请先点击「检查更新」获取官方最新版本信息。' }
     }
-    const wantVer = normalizeVersion(requestedVersion || lastCheck.latestVersion)
+    const wantVer = normalizeVersion(requestedVer || lastCheck.latestVersion)
     if (!wantVer || wantVer !== normalizeVersion(lastCheck.latestVersion)) {
       return {
         ok: false,
         error: `仅允许下载最近一次官方检查确认的版本（v${lastCheck.latestVersion}）。`,
+      }
+    }
+    const expectedSha256 = String(lastCheck.expectedSha256 || '').trim()
+    if (!allowUnverified && !expectedSha256) {
+      return {
+        ok: false,
+        code: 'SHA256_REQUIRED',
+        error:
+          '官方未提供有效 SHA256 校验和，已拒绝自动下载（fail-closed）。请使用手动下载链接并在本地核对 SHA256 后安装。',
+        manualLinks: lastCheck.manualLinks || buildManualLinks({ packageName: pkg }),
       }
     }
 
@@ -1273,12 +1299,13 @@ export function createSelfUpdater({
       file: '',
       sha256: '',
       sha256Verified: false,
-      note: '正在从官方源下载并校验安装包…',
+      note: allowUnverified && !expectedSha256
+        ? '正在从官方源下载安装包（已显式跳过 SHA256 强校验，仅做结构校验）…'
+        : '正在从官方源下载并执行 SHA256 强校验…',
       error: '',
       updatedAt: new Date().toISOString(),
     }
 
-    const expectedSha256 = lastCheck.expectedSha256 || ''
     const downloadSources = lastCheck.downloadSources || []
     const releaseTag = lastCheck.releaseTag || ''
 
@@ -1322,7 +1349,7 @@ export function createSelfUpdater({
           sha256Verified: Boolean(res.sha256Verified),
           note: res.sha256Verified
             ? '已下载并通过 SHA256 + 解包双校验，可执行安装。'
-            : '已下载并通过压缩包结构与版本校验，可执行安装。',
+            : '警告：安装包未通过 SHA256 校验（仅显式跳过模式下允许），不建议执行自动安装。',
           error: '',
           updatedAt: new Date().toISOString(),
         }
@@ -1342,12 +1369,27 @@ export function createSelfUpdater({
     return { ok: true, phase: 'downloading', version: wantVer }
   }
 
-  async function install(requestedVersion = '') {
+  async function install(requestedVersion = '', options = {}) {
+    if (requestedVersion !== undefined && requestedVersion !== null && typeof requestedVersion !== 'string') {
+      return { ok: false, code: 'INVALID_VERSION', error: '目标版本号必须为字符串。' }
+    }
+    const opts = options && typeof options === 'object' ? options : {}
+    const requestedVer = typeof requestedVersion === 'string' ? requestedVersion : ''
+    const allowUnverified = opts.allowUnverified === true
     if (installing) return { ok: false, error: '正在执行安装，请勿重复点击。' }
-    const ver = normalizeVersion(requestedVersion || state.version)
+    const ver = normalizeVersion(requestedVer || state.version)
     if (!ver) return { ok: false, error: '目标版本号无效。' }
     if (state.phase !== 'prepared' || normalizeVersion(state.version) !== ver || !state.file) {
       return { ok: false, error: '请先下载并校验该版本，再执行安装。' }
+    }
+    if (!allowUnverified && state.sha256Verified !== true) {
+      return {
+        ok: false,
+        code: 'SHA256_NOT_VERIFIED',
+        error:
+          '本地安装包未完成 SHA256 校验（sha256Verified !== true），已拒绝自动安装（fail-closed）。请重新下载或使用手动安装方式。',
+        manualLinks: lastCheck?.manualLinks || buildManualLinks({ packageName: pkg, version: ver }),
+      }
     }
     if (!fs.existsSync(state.file)) {
       return { ok: false, error: '本地校验包不存在，请重新下载。' }

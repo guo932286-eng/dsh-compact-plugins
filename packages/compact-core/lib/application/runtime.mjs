@@ -655,18 +655,31 @@ export function isDshMultiArgSession(session) {
   )
 }
 
+const NON_BATCH_SESSIONS = new WeakSet()
+
+function isBatchAppendUnsupportedError(err) {
+  const msg = String(err?.message ?? err ?? '')
+  return (
+    /only accepts known core event types/i.test(msg) ||
+    /unknown event type/i.test(msg) ||
+    (err instanceof TypeError && /event type|must be a string|known.*event/i.test(msg))
+  )
+}
+
 export function isNativeBatchCapableSession(session) {
+  if (!session || typeof session !== 'object') return false
+  if (NON_BATCH_SESSIONS.has(session)) return false
   return Boolean(
     isDshMultiArgSession(session) &&
-      session?.surfaceManager &&
-      typeof session?.eventAt === 'function'
+      typeof session?.eventAt === 'function' &&
+      (Array.isArray(session?.surface?.nodes) || Boolean(session?.surfaceManager))
   )
 }
 
 /**
  * 精确解析本次 surfaceOp:replace 实际覆盖的活跃节点列表与影子计费载荷。
  * - 优先直接读取宿主 session.surface.nodes 切片 + session.eventAt(seq)；
- * - 绝不误抄 drop/absorb 的历史 sourceEventSeqs，确保与 dsh-token-meter 不变量 100% 对齐。
+ * - 绝不误抄 drop/absorb 的历史 sourceEventSeqs，也绝不伪造 2 元素残缺切片，确保与 dsh-token-meter 及 v4 不变量 100% 对齐。
  */
 function buildShadowPrunePayload(ctx, session, startSeq, endSeq, fallbackEvents = null) {
   let shadowedSeqs = []
@@ -691,13 +704,21 @@ function buildShadowPrunePayload(ctx, session, startSeq, endSeq, fallbackEvents 
     if (startIdx !== -1 && endIdx !== -1 && startIdx <= endIdx) {
       shadowedSeqs = seqs.slice(startIdx, endIdx + 1)
       shadowedEvents = active.slice(startIdx, endIdx + 1)
-    } else {
+    } else if (startSeq === endSeq) {
       const bySeq = new Map(fallbackEvents.map((e) => [e?.seq, e]))
-      shadowedSeqs = startSeq === endSeq ? [startSeq] : [startSeq, endSeq]
-      shadowedEvents = shadowedSeqs.map((s) => bySeq.get(s)).filter(Boolean)
+      shadowedSeqs = [startSeq]
+      shadowedEvents = [bySeq.get(startSeq)].filter(Boolean)
+    } else {
+      throw new Error(
+        `appendPricedSurfaceReplace: cannot resolve contiguous surface slice for ${startSeq}-${endSeq}`
+      )
     }
+  } else if (startSeq === endSeq) {
+    shadowedSeqs = [startSeq]
   } else {
-    shadowedSeqs = startSeq === endSeq ? [startSeq] : [startSeq, endSeq]
+    throw new Error(
+      `appendPricedSurfaceReplace: missing surface snapshot to resolve multi-node slice ${startSeq}-${endSeq}`
+    )
   }
 
   let shadowedTokenCount = 0
@@ -769,11 +790,34 @@ export async function appendPricedSurfaceReplace(
 
   if (typeof session?.append === 'function') {
     if (nativeBatch && pruneData) {
-      await session.append([
-        ['compaction/prune', pruneData],
-        [eventType, msgData, replaceOpts],
-      ])
-      return { appended: true, pruneData, atomicBatch: true }
+      try {
+        const appendedRes = await session.append([
+          ['compaction/prune', pruneData],
+          [eventType, msgData, replaceOpts],
+        ])
+        const appendedSeq = Array.isArray(appendedRes)
+          ? appendedRes[appendedRes.length - 1]?.seq
+          : appendedRes?.seq
+        return {
+          appended: true,
+          pruneData,
+          atomicBatch: true,
+          ...(typeof appendedSeq === 'number' ? { seq: appendedSeq } : {}),
+        }
+      } catch (err) {
+        if (!isBatchAppendUnsupportedError(err)) throw err
+        // DSH 0.2.2-rc.1 等旧宿主具备 surface/eventAt 但 append 仅接受单事件类型：
+        // 标记该会话不支持批写，并按旧宿主策略保守跳过 compaction/prune 回退多参 append（避免孤立 claim）。
+        NON_BATCH_SESSIONS.add(session)
+        const fallbackRes = await session.append(eventType, msgData, replaceOpts)
+        const fallbackSeq = typeof fallbackRes?.seq === 'number' ? fallbackRes.seq : undefined
+        return {
+          appended: true,
+          pruneData: null,
+          fallbackFromBatch: true,
+          ...(fallbackSeq !== undefined ? { seq: fallbackSeq } : {}),
+        }
+      }
     }
     if (isDshMultiArgSession(session)) {
       // 旧 0.2.x 非原子宿主仅在 forceEmitPrune 时发 prune，常规压缩保守跳过 prune 杜绝孤立 claim
@@ -781,17 +825,29 @@ export async function appendPricedSurfaceReplace(
         const p1 = session.append('compaction/prune', pruneData)
         const p2 = session.append(eventType, msgData, replaceOpts)
         await p1
-        await p2
-      } else {
-        await session.append(eventType, msgData, replaceOpts)
+        const r2 = await p2
+        return {
+          appended: true,
+          pruneData,
+          ...(typeof r2?.seq === 'number' ? { seq: r2.seq } : {}),
+        }
       }
-      return { appended: true, pruneData }
+      const r = await session.append(eventType, msgData, replaceOpts)
+      return {
+        appended: true,
+        pruneData: null,
+        ...(typeof r?.seq === 'number' ? { seq: r.seq } : {}),
+      }
     }
     if (pruneData) {
       await session.append({ type: 'compaction/prune', data: pruneData })
     }
-    await session.append(wireEvent)
-    return { appended: true, pruneData }
+    const r = await session.append(wireEvent)
+    return {
+      appended: true,
+      pruneData,
+      ...(typeof r?.seq === 'number' ? { seq: r.seq } : {}),
+    }
   }
 
   if (typeof session?.controller?.appendEvent === 'function') {
@@ -1374,6 +1430,12 @@ function openMemuGate({ sessionId, events, config, options, dshHome, mode, respe
         dbg(`MemU 写入前复查：会话绑定状态发生变化（${sync.bound} -> ${freshSync.bound}），跳过旧摘要写入`)
         return { ok: false, reason: 'memu_state_changed' }
       }
+      if (freshSync.bound && (freshSync.libraryId || null) !== (sync.libraryId || null)) {
+        dbg(
+          `MemU 写入前复查：会话绑定库发生变化（${sync.libraryId || '-'} -> ${freshSync.libraryId || '-'}），提前让路避免换库写入`
+        )
+        return { ok: false, reason: 'memu_scope_changed' }
+      }
       if (!freshSync.bound) return { ok: true }
       const evalSync = fold.hasToken
         ? { ...freshSync, externalFold: { active: false, leaseUntil: null, throughSeq: null } }
@@ -1614,6 +1676,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       }
     }
 
+    let stage1Mutated = false
     if (!options.dryRun) {
       const emergencyChars = Math.floor(
         (effectiveConfig.thresholdChars * (effectiveConfig.memuEmergencyPercent || 150)) / 100
@@ -1721,6 +1784,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
             { events, allowToolResultReplace: inOpenTurn, memu, plannedThroughSeq: maxSelectedRunEnd }
           )
           if (st1.applied.length > 0) {
+            stage1Mutated = true
             const stripped = st1.applied.filter((x) => x.kind === 'phone-skills-strip').length
             const masked = st1.applied.filter((x) => x.kind === 'mask').length
             dbg(`第一防线 0-Token 清理完成: phone-skills=${stripped}, mask=${masked}, saved=${st1.savedChars}字`)
@@ -1737,6 +1801,17 @@ export async function runCompactionForSession(ctx, session, options = {}) {
               }
             )
             if (Array.isArray(refreshed) && refreshed.length > 0) {
+              // Stage 1 写盘后重采实时上下文压力，避免 18% 模式复用旧采样误判未达标或按旧超额过压
+              let postContextPressure = contextPressure
+              const refreshedMeter = safeGetService(ctx, 'tokenMeter')
+              if (refreshedMeter && typeof refreshedMeter.contextPressure === 'function') {
+                try {
+                  const p = refreshedMeter.contextPressure(session)
+                  if (p && typeof p === 'object') postContextPressure = p
+                } catch {
+                  // 保持已有采样
+                }
+              }
               const postPlan = planCompaction(refreshed, effectiveConfig, {
                 ignoreThreshold: Boolean(options.ignoreThreshold),
                 enforceBatchGate: false,
@@ -1747,11 +1822,12 @@ export async function runCompactionForSession(ctx, session, options = {}) {
                 ignoreDisabled: Boolean(options.forceRun),
                 pinnedSeqs,
                 foldHints: activeFoldHints,
-                contextPressure,
+                contextPressure: postContextPressure,
               })
               if (options.autoTrigger && !options.ignoreThreshold && !postPlan.shouldCompact) {
                 return {
                   executed: true,
+                  surfaceMutated: true,
                   reason: 'masked_0token_sufficient',
                   maskedCount: masked,
                   phoneStrippedCount: stripped,
@@ -1770,6 +1846,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
                 if (nextRuns.length === 0) {
                   return {
                     executed: true,
+                    surfaceMutated: true,
                     reason: 'masked_0token_cursor_wait',
                     maskedCount: masked,
                     phoneStrippedCount: stripped,
@@ -1783,6 +1860,7 @@ export async function runCompactionForSession(ctx, session, options = {}) {
               } else {
                 return {
                   executed: true,
+                  surfaceMutated: true,
                   reason: 'masked_0token_sufficient',
                   maskedCount: masked,
                   phoneStrippedCount: stripped,
@@ -1900,6 +1978,13 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       // 按波次（每波 2 路）受控并发生成摘要：仅在已持租约时波次间按需续期，不在首次落盘前提前空占租约
       for (let waveStart = 0; waveStart < runsToDo.length; waveStart += LLM_CONCURRENCY) {
         if (callerSignal?.aborted) break
+        if (memu) {
+          const waveCheck = memu.revalidate?.()
+          if (waveCheck && !waveCheck.ok) {
+            memuStop = waveCheck.reason
+            break
+          }
+        }
         if (memu?.fold && typeof memu.fold.renewIfNeeded === 'function') {
           const permit = await memu.fold.renewIfNeeded()
           if (!permit?.ok) {
@@ -1931,6 +2016,13 @@ export async function runCompactionForSession(ctx, session, options = {}) {
             )
           })
         )
+        if (!fallbackToLocalOnLlmError) {
+          const waveFailed = waveIndices.some((idx) => {
+            const sr = precomputedSummaries[idx]
+            return Boolean(sr && sr.summarizer !== 'llm' && sr.fallbackReason)
+          })
+          if (waveFailed) break
+        }
       }
     }
 
@@ -2025,7 +2117,8 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       if (!Array.isArray(liveEvents) || liveEvents.length === 0) {
         dbg(`中止写入 seq ${run.startSeq}-${run.endSeq}：无法获取实时事件以校验并发状态（fail-closed）`)
         return {
-          executed: tombstones.length > 0,
+          executed: tombstones.length > 0 || stage1Mutated,
+          ...(stage1Mutated ? { surfaceMutated: true } : {}),
           reason: tombstones.length > 0 ? 'compacted_partial' : 'verification_unavailable',
           plan,
           tombstones,
@@ -2034,7 +2127,8 @@ export async function runCompactionForSession(ctx, session, options = {}) {
       if (hasActiveHostCompaction(liveEvents)) {
         dbg(`中止后续写入：异步摘要期间宿主启动了原生压缩（compaction/start）`)
         return {
-          executed: tombstones.length > 0,
+          executed: tombstones.length > 0 || stage1Mutated,
+          ...(stage1Mutated ? { surfaceMutated: true } : {}),
           reason: tombstones.length > 0 ? 'compacted_partial' : 'host_compaction_active',
           plan,
           tombstones,
@@ -2068,7 +2162,11 @@ export async function runCompactionForSession(ctx, session, options = {}) {
           liveEvents,
         })
       } catch (err) {
-        dbg(`写入 seq ${run.startSeq}-${run.endSeq} 冲突跳过: ${err?.message ?? String(err)}`)
+        const errMsg = err?.message ?? String(err)
+        dbg(`写入 seq ${run.startSeq}-${run.endSeq} 冲突跳过: ${errMsg}`)
+        if (tombstones.length === 0) {
+          logWarn(ctx, `写入摘要 seq ${run.startSeq}-${run.endSeq} 失败（已跳过）: ${errMsg}`)
+        }
         continue
       }
 
@@ -2081,7 +2179,8 @@ export async function runCompactionForSession(ctx, session, options = {}) {
           '宿主未暴露会话事件写入接口（appendEvent），已优雅降级跳过写入，不影响主对话。'
         )
         return {
-          executed: tombstones.length > 0,
+          executed: tombstones.length > 0 || stage1Mutated,
+          ...(stage1Mutated ? { surfaceMutated: true } : {}),
           reason: res.reason,
           plan,
           tombstones,
@@ -2103,8 +2202,13 @@ export async function runCompactionForSession(ctx, session, options = {}) {
 
     if (tombstones.length === 0) {
       return {
-        executed: false,
-        reason: callerSignal?.aborted ? 'aborted' : (memuStop ?? 'skipped_contended_or_changed'),
+        executed: stage1Mutated,
+        ...(stage1Mutated ? { surfaceMutated: true } : {}),
+        reason: callerSignal?.aborted
+          ? 'aborted'
+          : stage1Mutated
+            ? 'stage1_only'
+            : (memuStop ?? 'skipped_contended_or_changed'),
         plan,
         tombstones,
       }
@@ -2949,33 +3053,44 @@ export async function commitPendingCurationsOnTurnEnd(ctx, session, options = {}
     return { executed: false, reason: 'memu_internal_session' }
   }
 
-  const dshHome = resolveDshHome(ctx, options.dshHome)
-  const configPath = resolveConfigPath(ctx, { configPath: options.configPath, dshHome })
-  const config = loadConfig(configPath)
-  const curationDir = resolveCurationDir(ctx, { ...options, dshHome })
-  const dbg = createLogger(resolveDebugLogPath(ctx, config, { ...options, configPath, dshHome }))
-
-  const events =
-    Array.isArray(options.preloadedEvents) && options.preloadedEvents.length > 0
-      ? options.preloadedEvents
-      : await resolveSessionEvents(
-          ctx,
-          session,
-          sessionId,
-          options.getEvents,
-          dshHome,
-          {
-            ...options,
-            keepRecentTurns: config.keepRecentTurns,
-            contextPercentGraceTurns: config.contextPercentGraceTurns,
-          }
-        )
-  if (!Array.isArray(events) || events.length === 0) {
-    return { executed: false, reason: 'no_events' }
+  const inFlight = getInFlightSet(options)
+  const ownsLock = !options.lockHeldByCaller
+  if (ownsLock) {
+    if (inFlight.has(normSid)) {
+      return { executed: false, reason: 'in_flight' }
+    }
+    inFlight.add(normSid)
   }
 
   let memu = null
   try {
+    const dshHome = resolveDshHome(ctx, options.dshHome)
+    const configPath = resolveConfigPath(ctx, { configPath: options.configPath, dshHome })
+    const config = loadConfig(configPath)
+    const curationDir = resolveCurationDir(ctx, { ...options, dshHome })
+    const dbg = createLogger(resolveDebugLogPath(ctx, config, { ...options, configPath, dshHome }))
+
+    const events =
+      Array.isArray(options.preloadedEvents) && options.preloadedEvents.length > 0
+        ? options.preloadedEvents
+        : await resolveSessionEvents(
+            ctx,
+            session,
+            sessionId,
+            options.getEvents,
+            dshHome,
+            {
+              ...options,
+              keepRecentTurns: config.keepRecentTurns,
+              contextPercentGraceTurns: config.contextPercentGraceTurns,
+            }
+          )
+    if (!Array.isArray(events) || events.length === 0) {
+      return { executed: false, reason: 'no_events' }
+    }
+    if (hasOpenTurn(events)) {
+      return { executed: false, reason: 'open_turn_active' }
+    }
     memu = openMemuGate({
       sessionId,
       events,
@@ -3024,13 +3139,22 @@ export async function commitPendingCurationsOnTurnEnd(ctx, session, options = {}
       const parts = []
       if (applied.rewritesApplied > 0) parts.push(`重写 ${applied.rewritesApplied} 条旧摘要`)
       if (applied.identityHeadArmed) parts.push('已预约刷新开头身份')
-      foldRes = await foldCurationWakeTurn({
-        events: latestEvents,
-        wakeMeta: options.wakeMeta,
-        summaryNote: parts.join('、'),
-        appendTombstone: appendTomb,
-        memu,
-      })
+      const appendWakeTomb = (tomb) =>
+        appendTombstoneToSession(ctx, session, sessionId, tomb, options.appendEvent, {
+          liveEvents: latestEvents,
+        })
+      try {
+        foldRes = await foldCurationWakeTurn({
+          events: latestEvents,
+          wakeMeta: options.wakeMeta,
+          summaryNote: parts.join('、'),
+          appendTombstone: appendWakeTomb,
+          memu,
+        })
+      } catch (err) {
+        dbg(`foldCurationWakeTurn 异常（已捕获降级）：${err?.message ?? String(err)}`)
+        foldRes = { folded: false, reason: 'fold_error' }
+      }
 
       const curState = loadCurationState(curationDir, sessionId)
       const maxSeq = latestEvents.reduce(
@@ -3052,7 +3176,11 @@ export async function commitPendingCurationsOnTurnEnd(ctx, session, options = {}
       fold: foldRes,
     }
   } finally {
-    await finishMemuFold(memu)
+    try {
+      await finishMemuFold(memu)
+    } finally {
+      if (ownsLock) inFlight.delete(normSid)
+    }
   }
 }
 

@@ -754,7 +754,15 @@ test('7. companion_compact_config 工具 Schema 无禁忌字段，绑定/排队 
   assert.equal(registeredPanel?.id, 'compact')
   assert.equal(registeredWeb?.path, '/companion-compact/api')
   assert.equal(typeof eventHandler, 'function')
-  assert.deepEqual(injectedDeps, [['tools'], ['memuCoordination'], ['llm'], ['dshGo'], ['webServer', 'connection']])
+  assert.deepEqual(injectedDeps, [
+    ['tools'],
+    ['memuCoordination'],
+    ['llm'],
+    ['dshGo'],
+    ['webServer', 'connection'],
+    ['std:timer'],
+    ['timer'],
+  ])
 
   const pad = '随便聊两句日常琐事'.repeat(15)
   const smallSessionEvents = [...makeTurn(1, 1, 100), ...makeTurn(10, 2, 100)]

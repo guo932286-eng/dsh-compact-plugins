@@ -24,6 +24,21 @@ export function isValidArchiveId(archiveId) {
   return typeof archiveId === 'string' && ARCHIVE_ID_RE.test(archiveId.trim())
 }
 
+function resolveSafeArchiveFileSync(sessionDir, item) {
+  try {
+    if (!item || !isValidArchiveId(item.archiveId)) return null
+    const fp = path.join(sessionDir, `${item.archiveId.trim()}.md`)
+    const st = fs.lstatSync(fp)
+    if (!st.isFile() || st.isSymbolicLink()) return null
+    const realDir = fs.realpathSync(sessionDir)
+    const realFp = fs.realpathSync(fp)
+    if (!realFp.startsWith(realDir + path.sep)) return null
+    return fp
+  } catch {
+    return null
+  }
+}
+
 export function resolveColdArchiveRoot(defaultRootDir, config = {}) {
   const custom = typeof config?.coldArchiveDir === 'string' ? config.coldArchiveDir.trim() : ''
   if (custom) {
@@ -253,10 +268,8 @@ export function listColdArchives(rootDir, sessionId, { query = '', limit = 50 } 
       const hay = `${item.archiveId || ''} ${item.impression || ''} ${item.displayStartSeq ?? ''}-${item.displayEndSeq ?? ''}`.toLowerCase()
       if (hay.includes(q)) return true
       try {
-        const fp = path.join(sessionDir, item.fileName || `${item.archiveId}.md`)
-        if (fs.existsSync(fp)) {
-          return fs.readFileSync(fp, 'utf8').toLowerCase().includes(q)
-        }
+        const fp = resolveSafeArchiveFileSync(sessionDir, item)
+        if (fp) return fs.readFileSync(fp, 'utf8').toLowerCase().includes(q)
       } catch {}
       return false
     })
@@ -285,9 +298,9 @@ export function readColdArchive(rootDir, sessionId, { archiveId = '', query = ''
     if (!isValidArchiveId(cleanId)) {
       return { ok: false, error: `非法的 archiveId 格式：${cleanId}` }
     }
-    const filePath = path.join(sessionDir, `${cleanId}.md`)
-    if (!fs.existsSync(filePath)) {
-      return { ok: false, error: `未找到当前会话的冷归档文件：${cleanId}` }
+    const filePath = resolveSafeArchiveFileSync(sessionDir, { archiveId: cleanId })
+    if (!filePath) {
+      return { ok: false, error: `未找到当前会话的安全冷归档文件：${cleanId}` }
     }
     const raw = fs.readFileSync(filePath, 'utf8')
     const truncated = raw.length > cap
@@ -319,8 +332,8 @@ export function readColdArchive(rootDir, sessionId, { archiveId = '', query = ''
     let used = 0
     let truncated = false
     for (const item of listed.entries) {
-      const fp = path.join(sessionDir, item.fileName || `${item.archiveId}.md`)
-      if (!fs.existsSync(fp)) continue
+      const fp = resolveSafeArchiveFileSync(sessionDir, item)
+      if (!fp) continue
       const content = fs.readFileSync(fp, 'utf8')
       const lines = content.split(/\r?\n/)
       const hits = []

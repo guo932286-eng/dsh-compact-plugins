@@ -76,6 +76,7 @@ const MAX_BODY = 64 * 1024
 const PREVIEW_RATE_WINDOW_MS = 10_000
 const PREVIEW_RATE_MAX = 3
 const fallbackPreviewBuckets = new Map()
+const PREVIEW_BUCKETS_MAX = 512
 
 function getHeader(req, name) {
   const headers = req?.headers
@@ -138,6 +139,22 @@ function checkPreviewRateLimit(sid, options = {}) {
       ? Math.floor(options.previewRateMax)
       : PREVIEW_RATE_MAX
   const now = Date.now()
+  // Map 容量上限：超限时惰性清理过期桶，再淘汰最旧条目，防内存无限增长
+  if (!buckets.has(sid) && buckets.size >= PREVIEW_BUCKETS_MAX) {
+    for (const [key, stamps] of buckets.entries()) {
+      const kept = Array.isArray(stamps) ? stamps.filter((ts) => now - ts < windowMs) : []
+      if (kept.length === 0) {
+        buckets.delete(key)
+      } else if (kept.length !== stamps.length) {
+        buckets.set(key, kept)
+      }
+    }
+    while (buckets.size >= PREVIEW_BUCKETS_MAX) {
+      const oldestKey = buckets.keys().next().value
+      if (oldestKey === undefined) break
+      buckets.delete(oldestKey)
+    }
+  }
   const existing = buckets.get(sid) || []
   const recent = existing.filter((ts) => now - ts < windowMs)
   if (recent.length >= maxCount) {
@@ -1226,6 +1243,23 @@ const ROUTES = [
       if (!dryRun && body?.confirm !== true) {
         return errResult(409, 'confirm-required', '执行冷归档减重前需要 confirm: true 二次确认')
       }
+      if (!dryRun) {
+        const archiveCfg = loadConfig(resolveConfigPath(ctx, options))
+        if (!archiveCfg.enabled) {
+          return errResult(
+            409,
+            'disabled',
+            '全局记忆压缩总开关已停用（enabled=false）。如需仅手动操作，请开启总开关并关闭后台自动压缩。'
+          )
+        }
+        if (archiveCfg.excludeSessionIds.includes(sid)) {
+          return errResult(
+            409,
+            'session-excluded',
+            '该会话已被排除（excludeSessionIds），请先取消排除或绑定后再执行冷归档。'
+          )
+        }
+      }
 
       const inFlight = getInFlightSet(options)
       if (inFlight.has(sid)) {
@@ -1394,15 +1428,45 @@ const ROUTES = [
         return errResult(400, 'missing-session-id', '缺少有效的 sessionId')
       }
       const mode = CURATE_MODES.includes(body?.mode) ? body.mode : undefined
-      const live = await findLiveSession(ctx, rawSid)
-      const targetSession = live || { id: rawSid, header: { id: rawSid } }
-      return runCurationCycleForSession(ctx, targetSession, {
-        ...options,
-        sessionId: rawSid,
-        mode,
-        forceRun: true,
-        llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
-      })
+      const curRate = checkPreviewRateLimit(sid, options)
+      if (!curRate.allowed) {
+        return errResult(429, 'rate-limited', '请求过于频繁，请稍后再试')
+      }
+      const curCfg = loadConfig(resolveConfigPath(ctx, options))
+      if (!curCfg.enabled) {
+        return errResult(
+          409,
+          'disabled',
+          '全局记忆压缩总开关已停用（enabled=false）。如需仅手动操作，请开启总开关并关闭后台自动压缩。'
+        )
+      }
+      if (curCfg.excludeSessionIds.includes(sid)) {
+        return errResult(
+          409,
+          'session-excluded',
+          '该会话已被排除（excludeSessionIds），请先取消排除或绑定后再执行记忆自理。'
+        )
+      }
+      const curInFlight = getInFlightSet(options)
+      if (curInFlight.has(sid)) {
+        return errResult(409, 'compaction-in-flight', '该会话正在执行压缩、归档或记忆自理，请稍后再试。')
+      }
+      curInFlight.add(sid)
+      try {
+        const live = await findLiveSession(ctx, rawSid)
+        const targetSession = live || { id: rawSid, header: { id: rawSid } }
+        return await runCurationCycleForSession(ctx, targetSession, {
+          ...options,
+          inFlightSessions: curInFlight,
+          lockHeldByCaller: true,
+          sessionId: rawSid,
+          mode,
+          forceRun: true,
+          llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
+        })
+      } finally {
+        curInFlight.delete(sid)
+      }
     },
   },
   {
@@ -1417,6 +1481,17 @@ const ROUTES = [
         return errResult(400, 'invalid-params', '缺少 sessionId 或 id')
       }
       const dshHome = resolveDshHome(ctx, options?.dshHome)
+      const config = loadConfig(resolveConfigPath(ctx, options))
+      if (decision === 'approve' && !config.enabled) {
+        return errResult(409, 'disabled', '全局记忆压缩总开关已停用，无法批准草稿落地。')
+      }
+      if (config.excludeSessionIds.includes(sid)) {
+        return errResult(409, 'session-excluded', '该会话已被排除，拒绝执行自理审批操作。')
+      }
+      const inFlight = getInFlightSet(options)
+      if (inFlight.has(sid)) {
+        return errResult(409, 'compaction-in-flight', '该会话正在执行压缩或整理，请稍后再试。')
+      }
       const curationDir = resolveCurationDir(ctx, { ...options, dshHome })
       const res = decideDraftCuration(curationDir, rawSid, { id, decision })
       if (!res.ok) return errResult(404, 'draft-not-found', res.error || '未找到对应草稿')
@@ -1426,6 +1501,7 @@ const ROUTES = [
         if (live) {
           committed = await commitPendingCurationsOnTurnEnd(ctx, live, {
             ...options,
+            inFlightSessions: inFlight,
             llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
           })
         }
@@ -1444,6 +1520,13 @@ const ROUTES = [
       }
       const dshHome = resolveDshHome(ctx, options?.dshHome)
       const config = loadConfig(resolveConfigPath(ctx, options))
+      if (config.excludeSessionIds.includes(sid)) {
+        return errResult(409, 'session-excluded', '该会话已被排除，拒绝执行自理撤销操作。')
+      }
+      const inFlight = getInFlightSet(options)
+      if (inFlight.has(sid)) {
+        return errResult(409, 'compaction-in-flight', '该会话正在执行压缩或整理，请稍后再试。')
+      }
       const curationDir = resolveCurationDir(ctx, { ...options, dshHome })
       const { live, events } = await loadReadOnlySessionSnapshot(ctx, rawSid, options)
       const res = undoCurationAction(curationDir, rawSid, events, config, {
@@ -1456,6 +1539,7 @@ const ROUTES = [
       if (body?.auditId && live) {
         committed = await commitPendingCurationsOnTurnEnd(ctx, live, {
           ...options,
+          inFlightSessions: inFlight,
           llm: options?.llm ?? options?.llmRef?.current ?? safeGet(ctx, 'llm'),
         })
       }
@@ -1497,7 +1581,8 @@ const ROUTES = [
     async run({ ctx, body, options }) {
       const dshHome = resolveDshHome(ctx, options?.dshHome)
       const updater = getSelfUpdater(ctx, options)
-      const res = await updater.startDownload(body?.version)
+      const version = typeof body?.version === 'string' ? body.version.trim() : ''
+      const res = await updater.startDownload(version)
       if (!res.ok) {
         return {
           __error: {
@@ -1526,7 +1611,8 @@ const ROUTES = [
       }
       const dshHome = resolveDshHome(ctx, options?.dshHome)
       const updater = getSelfUpdater(ctx, options)
-      const res = await updater.install(body?.version)
+      const version = typeof body?.version === 'string' ? body.version.trim() : ''
+      const res = await updater.install(version)
       if (!res.ok) {
         return {
           __error: {

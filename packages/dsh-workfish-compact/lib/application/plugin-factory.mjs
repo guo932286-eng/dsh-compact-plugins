@@ -35,9 +35,11 @@ import {
   resolveColdArchiveRoot,
 } from '../storage/cold-archive.mjs'
 import {
+  bindHostInterval,
   onAgentRequestFailure,
   rememberBoundedEntry,
   safeGetService,
+  sanitizeLosslessJson,
 } from '../contracts/host-compat.mjs'
 import { createNativePanel } from '../host/native-panel.mjs'
 import { PRESET } from '../contracts/preset.mjs'
@@ -635,7 +637,12 @@ export function createConfigToolDefinition({
       },
     },
     async execute(args = {}, exec = {}) {
-      const action = args?.action
+      return sanitizeLosslessJson(await executeRaw(args, exec))
+    },
+  }
+
+  async function executeRaw(args = {}, exec = {}) {
+    const action = args?.action
       const { dshHome: effDshHome, configPath: effConfigPath } = getPaths()
       const callerSession = exec?.agent?.session ?? null
       const callerSid = resolveSessionId(callerSession)
@@ -1398,7 +1405,6 @@ export function createConfigToolDefinition({
         ok: false,
         error: `不支持的 action: ${String(action || '空')}（可选：${COMPACT_CONFIG_SCHEMA.properties.action.enum.join(' / ')}）。`,
       }
-    },
   }
 }
 
@@ -1631,7 +1637,17 @@ export function apply(ctx, options = {}) {
         }
         return
       }
-      if (!normSid || inFlightSessions.has(normSid)) return
+      if (!normSid || inFlightSessions.has(normSid)) {
+        // 早退时清理过期残留的 wake 标记，避免串染后续轮次；刚取走的已在下方 delete
+        if (normSid && activeWakeTurns.has(normSid)) {
+          const staleWake = activeWakeTurns.get(normSid)
+          const staleAt = Number(staleWake?.startedAt || 0)
+          if (!staleAt || Date.now() - staleAt > 10 * 60 * 1000) {
+            activeWakeTurns.delete(normSid)
+          }
+        }
+        return
+      }
 
       const rawManual = pendingManualCompactions.get(normSid) ?? null
       if (rawManual) {
@@ -1731,7 +1747,7 @@ export function apply(ctx, options = {}) {
                 : { autoTrigger: true }),
             })
             compactExecuted = Boolean(compactRes?.executed)
-            if (compactExecuted) snapshotChanged = true
+            if (compactRes?.executed || compactRes?.surfaceMutated) snapshotChanged = true
           }
           if (!manual && cfg.enabled && cfg.coldArchiveEnabled === true) {
             await runColdArchiveForSession(ctx, session, {
@@ -1797,6 +1813,7 @@ export function apply(ctx, options = {}) {
             const maskRes = await runObservationMaskAndCleanForSession(ctx, session, {
               ...options,
               inFlightSessions,
+              signal: norm?.signal,
               force: true,
               lockHeldByCaller: true,
               keepRecentTurns: 0,
@@ -1817,6 +1834,7 @@ export function apply(ctx, options = {}) {
           ignoreThreshold: true,
           keepRecentTurns: Math.min(cfg.keepRecentTurns, 4),
           lockHeldByCaller: true,
+          skipObservationMasking: freedByMask,
           signal: norm?.signal,
           llm: options.llm ?? llmRef.current,
         })
@@ -1830,6 +1848,7 @@ export function apply(ctx, options = {}) {
             ignoreBatchGate: true,
             ignoreThreshold: true,
             keepRecentTurns: 0,
+            skipObservationMasking: freedByMask,
             lockHeldByCaller: true,
             signal: norm?.signal,
             llm: options.llm ?? llmRef.current,
@@ -1841,6 +1860,7 @@ export function apply(ctx, options = {}) {
             const inTurnRes = await runInTurnObservationMaskingForSession(ctx, session, {
               ...options,
               inFlightSessions,
+              signal: norm?.signal,
               lockHeldByCaller: true,
               forceTrigger: true,
               minStepsBehind: 0,
@@ -1962,26 +1982,7 @@ export function apply(ctx, options = {}) {
             logWarn(ctx, `定时记忆自理巡检异常（已捕获降级）：${err?.message ?? String(err)}`)
           })
       }
-      const timerSvc = safeGetService(ctx, 'timer')
-      if (typeof timerSvc?.setInterval === 'function') {
-        const stopTimer = timerSvc.setInterval(runSchedulerTick, schedIntervalMs)
-        if (typeof stopTimer === 'function') {
-          if (typeof ctx?.effect === 'function') {
-            ctx.effect(() => stopTimer)
-          } else if (typeof ctx?.on === 'function') {
-            ctx.on('dispose', stopTimer)
-          }
-        }
-      } else {
-        const timer = setInterval(runSchedulerTick, schedIntervalMs)
-        if (typeof timer.unref === 'function') timer.unref()
-        const stopTimer = () => clearInterval(timer)
-        if (typeof ctx?.effect === 'function') {
-          ctx.effect(() => stopTimer)
-        } else if (typeof ctx?.on === 'function') {
-          ctx.on('dispose', stopTimer)
-        }
-      }
+      bindHostInterval(ctx, runSchedulerTick, schedIntervalMs)
     }
   }
 }

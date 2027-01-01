@@ -277,7 +277,63 @@ function getLiveSessionById(sessionsService, id) {
   return null
 }
 
-function normalizeRow(raw, workspace, archivedIds) {
+function extractResourcePath(entry) {
+  if (!entry) return ''
+  if (typeof entry === 'string') return entry.trim()
+  if (typeof entry !== 'object') return ''
+  return firstStr(entry.path, entry.cwd, entry.directory, entry.dir, entry.localPath, entry.uri)
+}
+
+function resolveEnvironmentCwd(workspace, raw, reg) {
+  try {
+    const wsObj =
+      (workspace && typeof workspace === 'object' && workspace) ||
+      (raw?.workspace && typeof raw.workspace === 'object' && raw.workspace) ||
+      null
+    const envId = firstStr(
+      wsObj?.defaultEnvironmentId,
+      raw?.workspace?.defaultEnvironmentId,
+      raw?.defaultEnvironmentId
+    )
+    if (!envId || !reg || !reg.environments) return ''
+    const envs = reg.environments
+    if (typeof envs.mainDirectory === 'function') {
+      const main = extractResourcePath(envs.mainDirectory(envId))
+      if (main) return main
+    }
+    const env =
+      typeof envs.get === 'function'
+        ? envs.get(envId)
+        : Object.prototype.hasOwnProperty.call(envs, envId)
+          ? envs[envId]
+          : null
+    const resources = env?.resources
+    if (!resources) return ''
+    if (Array.isArray(resources)) {
+      const primary = resources.find(
+        (r) => r && typeof r === 'object' && (r.primary === true || r.isPrimary === true || r.isMain === true || r.kind === 'main' || r.role === 'main')
+      )
+      return extractResourcePath(primary) || extractResourcePath(resources[0])
+    }
+    if (typeof resources === 'object') {
+      return (
+        extractResourcePath(resources) ||
+        firstStr(
+          extractResourcePath(resources.mainDirectory),
+          extractResourcePath(resources.main),
+          extractResourcePath(resources.cwd),
+          extractResourcePath(resources.directory),
+          extractResourcePath(resources.path)
+        )
+      )
+    }
+  } catch {
+    // 环境目录解析失败时保持只读降级
+  }
+  return ''
+}
+
+function normalizeRow(raw, workspace, archivedIds, reg = null) {
   if (!raw || typeof raw !== 'object') return null
   const header = raw.header && typeof raw.header === 'object' ? raw.header : null
   if (header && header.parentSession !== undefined) return null
@@ -290,7 +346,7 @@ function normalizeRow(raw, workspace, archivedIds) {
     raw.session?.sessionId
   )
   if (sessionId === '') return null
-  const cwd = firstStr(
+  let cwd = firstStr(
     raw.cwd,
     header?.cwd,
     raw.workspacePath,
@@ -300,6 +356,7 @@ function normalizeRow(raw, workspace, archivedIds) {
     workspace?.path,
     workspace?.cwd
   )
+  if (!cwd) cwd = resolveEnvironmentCwd(workspace, raw, reg)
   const agentPreset = firstStr(
     raw.agentPreset,
     header?.agentPreset,
@@ -407,7 +464,7 @@ export async function listSessions(ctx, options = {}) {
   }
 
   const add = (raw, workspace) => {
-    const row = normalizeRow(raw, workspace, archivedIds)
+    const row = normalizeRow(raw, workspace, archivedIds, reg)
     if (!row) return
     rows.set(row.sessionId, mergeRow(rows.get(row.sessionId), row))
   }

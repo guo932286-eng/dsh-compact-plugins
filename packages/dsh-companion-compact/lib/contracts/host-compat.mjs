@@ -29,6 +29,164 @@ export function safeGetService(ctx, name) {
 }
 
 /**
+ * 递归剥离对象上值为 `undefined` 的属性，并将非有限数字规整为 `null`，
+ * 确保工具返回值 100% 满足 DSH 宿主严格的「无损 JSON（lossless JSON）」校验。
+ */
+export function sanitizeLosslessJson(value, seen = null) {
+  if (value === undefined) return null
+  if (value === null) return null
+  const t = typeof value
+  if (t === 'string' || t === 'boolean') return value
+  if (t === 'number') return Number.isFinite(value) ? value : null
+  if (t === 'bigint') return Number(value)
+  if (t !== 'object') return String(value)
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.toISOString() : null
+  }
+  const visited = seen || new WeakSet()
+  if (visited.has(value)) return null
+  visited.add(value)
+  try {
+    if (Array.isArray(value)) {
+      const out = []
+      for (let i = 0; i < value.length; i += 1) {
+        const item = value[i]
+        out.push(item === undefined ? null : sanitizeLosslessJson(item, visited))
+      }
+      return out
+    }
+    const out = {}
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue
+      out[k] = sanitizeLosslessJson(v, visited)
+    }
+    return out
+  } finally {
+    visited.delete(value)
+  }
+}
+
+const HOST_TIMER_SERVICES = Object.freeze(['std:timer', 'timer'])
+
+/**
+ * 兼容 DSH 0.4 (`std:timer`) 与 DSH 0.3 (`timer`) 宿主定时器服务解析。
+ */
+export function resolveTimerService(ctx) {
+  for (const name of HOST_TIMER_SERVICES) {
+    const svc = safeGetService(ctx, name)
+    if (svc && (typeof svc.setInterval === 'function' || typeof svc.interval === 'function')) {
+      return { name, service: svc }
+    }
+  }
+  return null
+}
+
+function registerDisposeHook(scope, dispose) {
+  if (typeof dispose !== 'function') return
+  if (typeof scope?.effect === 'function') {
+    scope.effect(() => dispose)
+  } else if (typeof scope?.on === 'function') {
+    scope.on('dispose', dispose)
+  }
+}
+
+/**
+ * 兼容 DSH 0.4 (`std:timer` 子注入 / `interval`)、DSH 0.3 (`timer` / `setInterval`)
+ * 与无托管 timer 时的 raw `setInterval().unref()` 兜底；保证永不阻塞插件激活且卸载零泄漏。
+ */
+export function bindHostInterval(ctx, fn, intervalMs) {
+  const startOnService = (scope, svc) => {
+    const registrar =
+      typeof svc?.setInterval === 'function'
+        ? (cb, ms) => svc.setInterval(cb, ms)
+        : typeof svc?.interval === 'function'
+          ? (cb, ms) => svc.interval(cb, ms)
+          : null
+    if (!registrar) return false
+    const stopTimer = registrar(fn, intervalMs)
+    if (typeof stopTimer === 'function') {
+      registerDisposeHook(scope, stopTimer)
+    }
+    return true
+  }
+
+  const direct = resolveTimerService(ctx)
+  if (direct && startOnService(ctx, direct.service)) {
+    return
+  }
+
+  if (typeof ctx?.inject === 'function') {
+    let activeEntry = null
+    let disposed = false
+    let fallbackStop = null
+    const entries = []
+    const disposeEntry = (entry) => {
+      const fiber = entry?.fiber
+      if (!entry) return
+      entry.fiber = null
+      if (!fiber || typeof fiber.dispose !== 'function') return
+      try {
+        Promise.resolve(fiber.dispose()).catch(() => {})
+      } catch {
+        // ignore
+      }
+    }
+    const stopFallback = () => {
+      if (typeof fallbackStop === 'function') {
+        const stop = fallbackStop
+        fallbackStop = null
+        try {
+          stop()
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const svcName of HOST_TIMER_SERVICES) {
+      const entry = { fiber: null }
+      entries.push(entry)
+      try {
+        entry.fiber = ctx.inject([svcName], (scope) => {
+          if (disposed || activeEntry) return
+          const svc = safeGetService(scope, svcName)
+          if (!svc) return
+          if (!startOnService(scope, svc)) return
+          activeEntry = entry
+          stopFallback()
+          for (const other of entries) {
+            if (other !== entry) disposeEntry(other)
+          }
+          registerDisposeHook(scope, () => {
+            if (activeEntry === entry) activeEntry = null
+          })
+        })
+      } catch {
+        // ignore
+      }
+      if (activeEntry) {
+        if (activeEntry !== entry) disposeEntry(entry)
+        break
+      }
+    }
+    registerDisposeHook(ctx, () => {
+      disposed = true
+      stopFallback()
+      for (const entry of entries) disposeEntry(entry)
+    })
+    if (activeEntry) return
+    // 若同步阶段尚未挂载 std:timer / timer（如异步激活或 0.2.x），保留 raw 兜底并在 std:timer 到达时自动接管
+    const timer = setInterval(fn, intervalMs)
+    if (typeof timer.unref === 'function') timer.unref()
+    fallbackStop = () => clearInterval(timer)
+    return
+  }
+
+  const timer = setInterval(fn, intervalMs)
+  if (typeof timer.unref === 'function') timer.unref()
+  registerDisposeHook(ctx, () => clearInterval(timer))
+}
+
+/**
  * 校验动态对象键或标识符，拦截原型链污染关键键及控制字符。
  */
 export function isSafeIdentifier(value) {

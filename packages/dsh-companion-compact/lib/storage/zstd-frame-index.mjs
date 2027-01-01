@@ -11,6 +11,7 @@
 
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import { StringDecoder } from 'node:string_decoder'
 import zlib from 'node:zlib'
 import {
   MAX_ZSTD_BOMB_RATIO,
@@ -155,6 +156,8 @@ function decompressSingleFrameSync(fd, start, end, maxOutputBytes = MAX_FRAME_OU
   return out
 }
 
+const MAX_LEFTOVER_CHARS = 8 * 1024 * 1024
+
 function extractFrameSeqBounds(text, prevLeftover = '') {
   let minSeq = Infinity
   let maxSeq = -1
@@ -168,34 +171,35 @@ function extractFrameSeqBounds(text, prevLeftover = '') {
   while (lineStart < len) {
     lastLineStart = lineStart
     let nl = combined.indexOf('\n', lineStart)
-    if (nl === -1) nl = len
+    const isUnterminatedTail = nl === -1
+    if (isUnterminatedTail) nl = len
     if (nl > lineStart) {
-      const head = combined.slice(lineStart, Math.min(nl, lineStart + 512))
-      let m = head.match(/"seq"\s*:\s*(\d+)/)
-      if (!m && nl - lineStart > 512) {
-        const seqKeyIdx = combined.indexOf('"seq"', lineStart)
-        if (seqKeyIdx !== -1 && seqKeyIdx < nl) {
-          m = combined.slice(seqKeyIdx, Math.min(nl, seqKeyIdx + 64)).match(/"seq"\s*:\s*(\d+)/)
-        }
-      }
-      if (m) {
-        const s = Number(m[1])
-        if (Number.isSafeInteger(s)) {
-          if (s < minSeq) minSeq = s
-          if (s > maxSeq) maxSeq = s
+      const rawLine = combined.slice(lineStart, nl)
+      const trimmedLine = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+      // 未闭合尾行仅当尾字符像完整 JSON 对象时才解析，避免对数 MB 半截行反复 JSON.parse 抛错
+      if (!isUnterminatedTail || trimmedLine.trimEnd().endsWith('}')) {
+        try {
+          const parsed = JSON.parse(trimmedLine)
+          const s = parsed && parsed.type !== 'session' && typeof parsed.seq === 'number' ? parsed.seq : NaN
+          if (Number.isSafeInteger(s)) {
+            if (s < minSeq) minSeq = s
+            if (s > maxSeq) maxSeq = s
+          }
+        } catch {
+          // 非完整 JSON 行（坏行或跨行残留）不参与 seq 边界估算
         }
       }
     }
     lineStart = nl + 1
   }
-  const nextLeftover = cleanBoundary
-    ? ''
-    : combined.slice(lastLineStart, Math.min(len, lastLineStart + 512))
+  const nextLeftover = cleanBoundary ? '' : combined.slice(lastLineStart)
+  const overflowed = nextLeftover.length > MAX_LEFTOVER_CHARS
   return {
     minSeq: Number.isFinite(minSeq) ? minSeq : -1,
     maxSeq,
     cleanBoundary,
-    nextLeftover,
+    nextLeftover: overflowed ? '' : nextLeftover,
+    overflowed,
   }
 }
 
@@ -261,6 +265,7 @@ export function getOrUpdateZstdFrameIndexSync(filePath, options = {}) {
     let runningMaxSeq =
       frames.length > 0 ? frames[frames.length - 1].prefixMaxSeq : -1
     let indexLeftover = canIncremental ? (existing.tailLeftover || '') : ''
+    let frameDecoder = new StringDecoder('utf8')
 
     const scanned = scanFramesFromOffsetSync(fd, fileSize, scanFrom)
     for (const f of scanned.frames) {
@@ -270,8 +275,12 @@ export function getOrUpdateZstdFrameIndexSync(filePath, options = {}) {
       }
       try {
         const out = decompressSingleFrameSync(fd, f.start, f.end)
-        const text = out.toString('utf8')
+        const text = frameDecoder.write(out)
         const bounds = extractFrameSeqBounds(text, indexLeftover)
+        if (bounds.overflowed) {
+          frameIndexCache.delete(filePath)
+          return null
+        }
         indexLeftover = bounds.nextLeftover
         if (bounds.maxSeq > runningMaxSeq) runningMaxSeq = bounds.maxSeq
         frames.push({
@@ -285,6 +294,7 @@ export function getOrUpdateZstdFrameIndexSync(filePath, options = {}) {
         })
       } catch {
         indexLeftover = ''
+        frameDecoder = new StringDecoder('utf8')
         // 损坏帧显式记录为断界占位（cleanBoundary=true, corrupt=true），防止前帧半截 leftover 污染后续合法帧
         frames.push({
           start: f.start,
@@ -359,11 +369,13 @@ export function readZstdSeqRangeSync(filePath, startSeq, endSeq, options = {}) {
   const fd = fs.openSync(filePath, 'r')
   const events = []
   let leftover = ''
+  let decoder = new StringDecoder('utf8')
   try {
     for (let i = firstIdx; i <= lastIdx; i += 1) {
       const f = frames[i]
       if (f.corrupt) {
         leftover = ''
+        decoder = new StringDecoder('utf8')
         continue
       }
       let out
@@ -371,9 +383,10 @@ export function readZstdSeqRangeSync(filePath, startSeq, endSeq, options = {}) {
         out = decompressSingleFrameSync(fd, f.start, f.end)
       } catch {
         leftover = ''
+        decoder = new StringDecoder('utf8')
         continue
       }
-      const text = leftover + out.toString('utf8')
+      const text = leftover + decoder.write(out)
       const lines = text.split('\n')
       leftover = f.cleanBoundary ? '' : (lines.pop() || '')
       for (const rawLine of lines) {

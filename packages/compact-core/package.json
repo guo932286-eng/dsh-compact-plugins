@@ -1,7 +1,7 @@
 {
   "name": "@dsh-compact/core",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "description": "Shared single-source core for dsh-companion-compact, dsh-workfish-compact, and dsh-fish-suite."
 }

@@ -103,7 +103,7 @@ test('可选本机集成：验证 consolidationEligible=false 折叠后原始日
     assert.equal(res.executed, true)
 
     const combined = [...rawEvents, ...appended]
-    const seeded = seedMod.compactSeedEvents(combined, { fromSeq: 0, toSeq: seq })
+    const seeded = seedMod.compactSeedEvents(combined, null)
     const seededEvents = Array.isArray(seeded) ? seeded : (seeded?.events || [])
     const humanCount = seededEvents.filter((e) => e.type === 'user/message' && e.data?.source?.kind === 'user').length
     assert.equal(humanCount, 4, 'MemU seed.js 在 consolidationEligible=false 折叠后仍必须完整读出全部 4 轮真人原话')

@@ -285,7 +285,7 @@ export function isWakeUserEvent(event, ignoreSourceKinds = []) {
   if (isWakeSource(src, ignoreSourceKinds)) return true
   if (src?.bridge === true) return false
   const cleaned = stripMetadataNoise(extractEventText(event))
-  if (/^\s*\[SCHEDULE REMINDER(?:\]|\s)/i.test(cleaned)) {
+  if (/^\s*\[SCHEDULE (?:REMINDER|CHANGE)(?:\]|\s)/i.test(cleaned)) {
     return true
   }
   if (BRIDGE_WAKE_TEXT_RE.test(cleaned)) {
@@ -719,6 +719,7 @@ export function extractSystemSectionKeys(event) {
       if (typeof item === 'string') {
         addKey(item)
       } else if (item && typeof item === 'object') {
+        if (item.state === 'retired') continue
         addKey(item.name ?? item.section ?? item.sectionName ?? item.id)
       }
     }

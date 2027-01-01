@@ -1,5 +1,28 @@
 # Changelog
 
+## 2027-01-02（v1.4.1）
+
+- **双插件统一升级至 `dsh-companion-compact@0.6.1` / `dsh-workfish-compact@0.6.1`（DSH `0.2.2-rc.1` 兼容修复 + 工具返回值无损 JSON 加固 + 多轮盲审 P0/P1 清零 + `dsh-memu-memory@1.6.6` / DSH `0.4.0` 完善收口）**：
+  - **紧急线上修复**：
+    - **修复 DSH `0.2.2-rc.1` 批写误判致静默零写入**：`isNativeBatchCapableSession()` 改为探测公开 `session.surface.nodes` / `eventAt` 并增加 `NON_BATCH_SESSIONS` 运行时降级缓存；`appendPricedSurfaceReplace()` 在旧宿主批写抛 `session.append only accepts known core event types` 等 `TypeError` 时自动无缝回退至多参 `session.append(type, data, opts)` 并保守跳过 `compaction/prune` 避免孤立 `claim`；写段首错新增 `logWarn` 避免关闭 debug 时黑盒吞错；
+    - **修复纯陪伴版工具报 `value is not lossless JSON`**：`resolveSummaryConfigPriority()` 在纯陪伴版（无 `compactProfile`）不再输出 `compactProfile: undefined`；新增 `sanitizeLosslessJson()`（支持 DAG 共享引用、祖先环保护与 `Date` 序列化）在工具 `execute` 出口统一清洗返回值，确保 `status` / `self_check` / `set` 等全部动作 100% 满足 DSH 无损 JSON 校验。
+  - **核心运行时与自理稳定性加固**：
+    - 修复方案 A 后台自理（B→A 降级）调 `llm.prepareCall(cfg, controller.signal)` 与 `prepared.stream({ ...prepared.config, messages, sessionId, purpose, signal })` 的宿主签名不匹配问题；
+    - 修复 `countCompletedTurns()` 在 `session.seq > 1500` 快读视图截断 `turn/end` 后轮数冻死及冷读误删新钉书签的问题（优先取最大 `turn/end.data.turn`）；
+    - 修复 `buildShadowPrunePayload()` 在无法定位多节点连续切片时伪造 2 元素 `shadowedSeqs` 的 DSH v4 违规风险（改为 fail-closed）；
+    - 修复 Stage 1（`phone-skills` 剥离 / 观察遮蔽）写盘后 `postPlan` 复用旧 `contextPressure` 与 Stage 2 早退分支丢失 `surfaceMutated` 标记的问题；
+    - `applyPendingCurationsForSession()` 改为 `finally` 原子回写、落盘成功后才标记 `undoneAt`、核对 `pendingSyncIdentityHead.id` 防并发覆写、`sync_identity_head` 多节 `every()` 校验；`commitPendingCurationsOnTurnEnd()` 接入 `inFlightSessions` 锁与 `openTurn` 护栏；2 路并发波次间补 `memu.revalidate()` 与失败早停；爆窗自救补 `signal` 与 `skipObservationMasking`。
+  - **安全与存储索引加固**：
+    - 自更新默认 fail-closed 强要求非空 `expectedSha256` 与 `sha256Verified === true`（保留手动直链，拒绝非字符串 `version` 参数绕过），收紧 GitHub 资产白名单域，Windows VBS 剥离 `\r\n`；
+    - 冷归档 `listColdArchives` 与 `readColdArchive`（含 `by_id` 与 `query` 全分支）统一经 `resolveSafeArchiveFileSync()` 校验 `isValidArchiveId`、`lstatSync` 禁软链与 `realpathSync` 目录边界；
+    - `.zstd` 帧索引改用逐行顶层 `JSON.parse`（免疫消息正文 `"seq":999999` 误截断）+ `StringDecoder('utf8')`（防跨帧中文乱码）+ `8 MiB` 未闭合行上限防 OOM；
+    - WebAPI 预览限流桶设 512 上限，`/session/archive` 与 `/session/curation/{run,approve,undo}` 补齐 `enabled` / `excludeSessionIds` / `inFlightSessions` 统一门禁。
+  - **DSH `0.4.0` 与 `dsh-memu-memory@1.6.6` 对齐**：
+    - 新增 `bindHostInterval()` 兼容 DSH 0.4 `std:timer`（`interval`）→ `timer` → raw 兜底（含异步接管与 `disposed` 守卫）；
+    - `sessions.mjs` 支持 DSH 0.4 `workspace.defaultEnvironmentId` 环境目录解析；
+    - `rules.mjs` 纯文本唤醒兜底补入 `[SCHEDULE CHANGE` 并过滤 `state: 'retired'` 系统分节；
+    - `memu-coordination.mjs` 组装 `foldedMessageIds` 时过滤本插件旧墓碑；`runtime.mjs` 写入前复查补 `libraryId` 换库早停；修正可选本机 `memu-seed-integration.test.mjs` 的 `compactSeedEvents(combined, null)` 传参并通过实盘 `dsh-memu-memory@1.6.6` 联调。
+
 ## 2026-12-27（v1.4.0）
 
 > 注：`v1.3.0 / 0.5.0` 为内部过渡架构基线，未对外公开发布；社区公开版本线由 `v1.2.2 (0.4.2)` 直接升级至 `v1.4.0 (0.6.0)`。

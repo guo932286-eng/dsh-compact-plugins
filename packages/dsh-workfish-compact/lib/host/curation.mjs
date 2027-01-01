@@ -216,10 +216,18 @@ function appendAudit(state, entry) {
 
 export function countCompletedTurns(events = []) {
   if (!Array.isArray(events) || events.length === 0) return 0
-  const hasTurnEnd = events.some((e) => e?.type === 'turn/end')
-  if (hasTurnEnd) {
-    return events.filter((e) => e?.type === 'turn/end').length
+  let maxTurnEnd = -1
+  let turnEndCount = 0
+  for (const e of events) {
+    if (!e || e.type !== 'turn/end') continue
+    turnEndCount += 1
+    const turnNum = e?.data?.turn ?? e?.turn
+    if (typeof turnNum === 'number' && Number.isSafeInteger(turnNum) && turnNum > maxTurnEnd) {
+      maxTurnEnd = turnNum
+    }
   }
+  if (maxTurnEnd > 0) return Math.max(maxTurnEnd, turnEndCount)
+  if (turnEndCount > 0) return turnEndCount
   return events.filter(
     (e) =>
       e?.type === 'user/message' &&
@@ -824,10 +832,10 @@ export function undoCurationAction(curationDir, sessionId, events = [], rawConfi
         createdAt: Date.now(),
         origin: 'owner',
         mode: 'undo',
+        undoAuditId: entry.id,
         restoreOrigin: entry.previousOrigin || 'llm',
         status: 'pending',
       })
-      entry.undoneAt = Date.now()
       return {
         save: true,
         result: { ok: true, targetSeq, message: `已排队撤销摘要重写（seq ${targetSeq}），即将恢复原版本。` },
@@ -880,12 +888,26 @@ export async function applyPendingCurationsForSession({
       } catch {
         // 保持已有事件
       }
+    } else if (Array.isArray(session?.surface?.nodes) && typeof session?.eventAt === 'function') {
+      try {
+        const nodes = []
+        for (const s of session.surface.nodes) {
+          const ev = session.eventAt(s)
+          if (ev) nodes.push(ev)
+        }
+        if (nodes.length > 0) liveEvents = nodes
+      } catch {
+        // 保持已有事件
+      }
     }
     return getActiveSurfaceEvents(liveEvents)
   }
 
   let rewritesApplied = 0
-  const remainingRewrites = state.pendingRewrites.filter((r) => r.status !== 'pending')
+  const appliedRewriteIds = new Set()
+  const skippedRewriteIds = new Set()
+  const undoneAuditIds = new Set()
+  const newAudits = []
 
   const collectTrailingSysNodes = (activeSurface) => {
     const { headIdx } = findProtectedSystemIndices(activeSurface)
@@ -899,7 +921,7 @@ export async function applyPendingCurationsForSession({
       const sameScope =
         headSections.length === 0
           ? evSections.length === 0
-          : evSections.some((k) => headSections.includes(k))
+          : evSections.length > 0 && evSections.every((k) => headSections.includes(k))
       if (sameScope) out.push(ev)
     }
     return out
@@ -921,143 +943,198 @@ export async function applyPendingCurationsForSession({
     Number.isSafeInteger(extraPlannedThroughSeq) ? extraPlannedThroughSeq : 0
   )
   let memuDenied = false
-  for (let rwIdx = 0; rwIdx < readyRewrites.length; rwIdx += 1) {
-    const rw = readyRewrites[rwIdx]
-    const activeSurface = refreshLive()
-    const targetEv = activeSurface.find((e) => e?.seq === rw.targetSeq)
-    if (!targetEv || !isSummaryOwnTombstone(targetEv)) {
-      log?.(`跳过重写 seq=${rw.targetSeq}：已不在活跃 surface 或非本插件摘要`)
-      continue
-    }
-    if (memu?.fold) {
-      const permit = await memu.fold.beforeWrite({
-        throughSeq: Math.max(globalPlannedThroughSeq, Number(rw.targetSeq) || 0),
-      })
-      if (!permit?.ok) {
-        log?.(`MemU 折叠许可未获批（${permit?.reason || 'denied'}），归队剩余重写并中止本轮`)
-        memuDenied = true
-        for (let rem = rwIdx; rem < readyRewrites.length; rem += 1) {
-          remainingRewrites.push(readyRewrites[rem])
-        }
-        break
+  let identityHeadArmed = false
+  let armedSyncObj = null
+
+  try {
+    for (let rwIdx = 0; rwIdx < readyRewrites.length; rwIdx += 1) {
+      const rw = readyRewrites[rwIdx]
+      const activeSurface = refreshLive()
+      const targetEv = activeSurface.find((e) => e?.seq === rw.targetSeq)
+      if (!targetEv || !isSummaryOwnTombstone(targetEv)) {
+        log?.(`跳过重写 seq=${rw.targetSeq}：已不在活跃 surface 或非本插件摘要`)
+        skippedRewriteIds.add(rw.id)
+        continue
       }
-    }
-    const previousOrigin = resolveTombstoneOrigin(targetEv, rw.beforeText)
-    const nextOrigin = rw.mode === 'undo' ? rw.restoreOrigin || 'llm' : 'self-edited'
-    const tombstone = {
-      type: 'user/message',
-      id: `compact-curate-${randomUUID()}`,
-      role: 'user',
-      content: [{ type: 'text', text: rw.newText }],
-      surfaceOp: {
-        op: 'replace',
-        startSeq: rw.targetSeq,
-        endSeq: rw.targetSeq,
-      },
-      sourceEventSeqs: [rw.targetSeq],
-      source: {
-        kind: TOMBSTONE_SOURCE_KIND,
-        plugin: PLUGIN_NAME,
-        summarizer: rw.mode === 'undo' ? previousOrigin : 'self',
-        origin: nextOrigin,
-        selfEdited: nextOrigin === 'self-edited',
-        ...(rw.rollup ? { rollup: true, rollupLevel: 2 } : {}),
+      if (memu?.fold) {
+        const permit = await memu.fold.beforeWrite({
+          throughSeq: Math.max(globalPlannedThroughSeq, Number(rw.targetSeq) || 0),
+        })
+        if (!permit?.ok) {
+          log?.(`MemU 折叠许可未获批（${permit?.reason || 'denied'}），归队剩余重写并中止本轮`)
+          memuDenied = true
+          break
+        }
+      }
+      const previousOrigin = resolveTombstoneOrigin(targetEv, rw.beforeText)
+      const nextOrigin = rw.mode === 'undo' ? rw.restoreOrigin || 'llm' : 'self-edited'
+      const tombstone = {
+        type: 'user/message',
+        id: `compact-curate-${randomUUID()}`,
+        role: 'user',
+        content: [{ type: 'text', text: rw.newText }],
+        surfaceOp: {
+          op: 'replace',
+          startSeq: rw.targetSeq,
+          endSeq: rw.targetSeq,
+        },
+        sourceEventSeqs: [rw.targetSeq],
+        source: {
+          kind: TOMBSTONE_SOURCE_KIND,
+          plugin: PLUGIN_NAME,
+          summarizer: rw.mode === 'undo' ? nextOrigin : 'self',
+          origin: nextOrigin,
+          selfEdited: nextOrigin === 'self-edited',
+          ...(rw.rollup ? { rollup: true, rollupLevel: 2 } : {}),
+          displayStartSeq: rw.displayStartSeq,
+          displayEndSeq: rw.displayEndSeq,
+        },
+      }
+      let res
+      try {
+        res = await appendTombstone(tombstone)
+      } catch (err) {
+        log?.(`写入重写 seq=${rw.targetSeq} 异常（保留待下轮重试）：${err?.message ?? String(err)}`)
+        continue
+      }
+      if (!res?.appended) {
+        continue
+      }
+      memu?.fold?.recordWrite(tombstone)
+      let newSeq = typeof res?.seq === 'number' ? res.seq : undefined
+      if (newSeq === undefined) {
+        const postSurface = refreshLive()
+        const newEv = postSurface.find((e) => e?.data?.id === tombstone.id || e?.id === tombstone.id)
+        if (typeof newEv?.seq === 'number') newSeq = newEv.seq
+      }
+      rewritesApplied += 1
+      appliedRewriteIds.add(rw.id)
+      if (rw.mode === 'undo' && rw.undoAuditId) {
+        undoneAuditIds.add(rw.undoAuditId)
+      }
+      newAudits.push({
+        action: rw.mode === 'undo' ? 'undo_rewrite' : 'rewrite_summary',
+        origin: rw.origin || 'fish',
+        mode: rw.mode || 'instant',
+        targetSeq: rw.targetSeq,
+        newSeq,
         displayStartSeq: rw.displayStartSeq,
         displayEndSeq: rw.displayEndSeq,
-      },
+        rollup: Boolean(rw.rollup),
+        previousOrigin,
+        beforeText: rw.beforeText,
+        afterText: rw.newText,
+        reason: rw.reason || '',
+      })
     }
-    const res = await appendTombstone(tombstone)
-    if (!res?.appended) {
-      remainingRewrites.push(rw)
-      continue
-    }
-    memu?.fold?.recordWrite(tombstone)
-    const postSurface = refreshLive()
-    const newEv = postSurface.find((e) => e?.data?.id === tombstone.id || e?.id === tombstone.id)
-    const newSeq = typeof newEv?.seq === 'number' ? newEv.seq : undefined
-    rewritesApplied += 1
-    appendAudit(state, {
-      action: rw.mode === 'undo' ? 'undo_rewrite' : 'rewrite_summary',
-      origin: rw.origin || 'fish',
-      mode: rw.mode || 'instant',
-      targetSeq: rw.targetSeq,
-      newSeq,
-      displayStartSeq: rw.displayStartSeq,
-      displayEndSeq: rw.displayEndSeq,
-      rollup: Boolean(rw.rollup),
-      previousOrigin,
-      beforeText: rw.beforeText,
-      afterText: rw.newText,
-      reason: rw.reason || '',
-    })
-  }
-  state.pendingRewrites = remainingRewrites
 
-  let identityHeadArmed = false
-  if (readySync && !memuDenied) {
-    let syncAbortedByMemu = false
-    const activeSurface = refreshLive()
-    const trailingSysNodes = collectTrailingSysNodes(activeSurface)
-    if (trailingSysNodes.length > 0) {
-      const maxTrailingSysSeq = trailingSysNodes.reduce(
-        (m, ev) => Math.max(m, Number.isSafeInteger(ev?.seq) ? ev.seq : 0),
-        0
-      )
-      for (const sysEv of trailingSysNodes) {
-        if (memu?.fold) {
-          const permit = await memu.fold.beforeWrite({
-            throughSeq: Math.max(globalPlannedThroughSeq, maxTrailingSysSeq, Number(sysEv.seq) || 0),
-          })
-          if (!permit?.ok) {
-            log?.(`sync_identity_head 遭 MemU 折叠许可拒绝（${permit?.reason || 'denied'}），保持 pending 留待下轮重试`)
-            syncAbortedByMemu = true
+    if (readySync && !memuDenied) {
+      let syncAborted = false
+      const activeSurface = refreshLive()
+      const trailingSysNodes = collectTrailingSysNodes(activeSurface)
+      if (trailingSysNodes.length > 0) {
+        const maxTrailingSysSeq = trailingSysNodes.reduce(
+          (m, ev) => Math.max(m, Number.isSafeInteger(ev?.seq) ? ev.seq : 0),
+          0
+        )
+        for (const sysEv of trailingSysNodes) {
+          if (memu?.fold) {
+            const permit = await memu.fold.beforeWrite({
+              throughSeq: Math.max(globalPlannedThroughSeq, maxTrailingSysSeq, Number(sysEv.seq) || 0),
+            })
+            if (!permit?.ok) {
+              log?.(`sync_identity_head 遭 MemU 折叠许可拒绝（${permit?.reason || 'denied'}），保持 pending 留待下轮重试`)
+              syncAborted = true
+              break
+            }
+          }
+          // 绝不写入 content: [] 空用户消息（防止 DeepSeek/Ark 等接口拒收空 content），用极短标记替代
+          const dropTomb = {
+            type: 'user/message',
+            id: `compact-sync-head-${randomUUID()}`,
+            role: 'user',
+            content: [{ type: 'text', text: '[系统提示词已同步至开头]' }],
+            surfaceOp: {
+              op: 'replace',
+              startSeq: sysEv.seq,
+              endSeq: sysEv.seq,
+            },
+            sourceEventSeqs: [sysEv.seq],
+            source: {
+              kind: TOMBSTONE_SOURCE_KIND,
+              form: 'prune',
+              plugin: PLUGIN_NAME,
+              reason: 'sync_identity_head',
+              origin: 'local',
+            },
+          }
+          let res
+          try {
+            res = await appendTombstone(dropTomb)
+          } catch (err) {
+            log?.(`sync_identity_head 替换旧 system 节点 seq=${sysEv.seq} 失败：${err?.message ?? String(err)}`)
+            syncAborted = true
             break
           }
-        }
-        // 绝不写入 content: [] 空用户消息（防止 DeepSeek/Ark 等接口拒收空 content），用极短标记替代
-        const dropTomb = {
-          type: 'user/message',
-          id: `compact-sync-head-${randomUUID()}`,
-          role: 'user',
-          content: [{ type: 'text', text: '[系统提示词已同步至开头]' }],
-          surfaceOp: {
-            op: 'replace',
-            startSeq: sysEv.seq,
-            endSeq: sysEv.seq,
-          },
-          sourceEventSeqs: [sysEv.seq],
-          source: {
-            kind: TOMBSTONE_SOURCE_KIND,
-            form: 'prune',
-            plugin: PLUGIN_NAME,
-            reason: 'sync_identity_head',
-            origin: 'local',
-          },
-        }
-        const res = await appendTombstone(dropTomb)
-        if (res?.appended) {
+          if (!res?.appended) {
+            log?.(`sync_identity_head 未成功写入替换节点 seq=${sysEv.seq}，保持 pending 留待下轮重试`)
+            syncAborted = true
+            break
+          }
           memu?.fold?.recordWrite(dropTomb)
         }
       }
-    }
-    if (!syncAbortedByMemu) {
-      state.pendingSyncIdentityHead = {
-        ...readySync,
-        status: 'armed',
-        armedForNextStep: true,
-        armedAt: Date.now(),
+      if (!syncAborted) {
+        armedSyncObj = {
+          ...readySync,
+          status: 'armed',
+          armedForNextStep: true,
+          armedAt: Date.now(),
+        }
+        identityHeadArmed = true
+        newAudits.push({
+          action: 'sync_identity_head',
+          origin: readySync.origin || 'fish',
+          mode: readySync.mode || 'instant',
+          reason: readySync.reason || '同步最新身份至开头快照',
+        })
       }
-      identityHeadArmed = true
-      appendAudit(state, {
-        action: 'sync_identity_head',
-        origin: readySync.origin || 'fish',
-        mode: readySync.mode || 'instant',
-        reason: readySync.reason || '同步最新身份至开头快照',
+    }
+  } finally {
+    if (
+      pruned ||
+      appliedRewriteIds.size > 0 ||
+      skippedRewriteIds.size > 0 ||
+      undoneAuditIds.size > 0 ||
+      newAudits.length > 0 ||
+      armedSyncObj
+    ) {
+      updateCurationState(curationDir, sessionId, (latestState) => {
+        pruneExpiredPins(latestState, events)
+        if (appliedRewriteIds.size > 0 || skippedRewriteIds.size > 0) {
+          latestState.pendingRewrites = latestState.pendingRewrites.filter(
+            (r) => !appliedRewriteIds.has(r.id) && !skippedRewriteIds.has(r.id)
+          )
+        }
+        if (undoneAuditIds.size > 0) {
+          const nowTs = Date.now()
+          for (const a of latestState.audit) {
+            if (undoneAuditIds.has(a.id) && !a.undoneAt) {
+              a.undoneAt = nowTs
+            }
+          }
+        }
+        for (const auditEntry of newAudits) {
+          appendAudit(latestState, auditEntry)
+        }
+        if (armedSyncObj && latestState.pendingSyncIdentityHead?.id === readySync.id) {
+          latestState.pendingSyncIdentityHead = armedSyncObj
+        }
+        return { save: true }
       })
     }
   }
 
-  saveCurationState(curationDir, sessionId, state)
   return {
     executed: rewritesApplied > 0 || identityHeadArmed,
     rewritesApplied,
@@ -1490,23 +1567,29 @@ export async function runBackgroundCurationPass({
   const timer = setTimeout(() => controller.abort(new Error('background_curate_timeout')), config.llmTimeoutMs)
   let rawOut = ''
   try {
-    const prepared = await llm.prepareCall(
-      { provider, model, maxTokens: 1600, temperature: 0.2 },
-      { signal: controller.signal }
-    )
-    const stream = prepared.stream(
-      {
-        messages: [
-          {
-            id: randomUUID(),
-            role: 'user',
-            content: [{ type: 'text', text: promptText }],
-            source: { kind: 'user' },
-          },
-        ],
-      },
-      { signal: controller.signal }
-    )
+    const callConfig = {
+      provider,
+      model,
+      maxTokens: 1600,
+      temperature: 0.2,
+    }
+    const prepared = await llm.prepareCall(callConfig, controller.signal)
+    const baseConfig =
+      prepared?.config && typeof prepared.config === 'object' ? prepared.config : callConfig
+    const stream = prepared.stream({
+      ...baseConfig,
+      messages: [
+        {
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: promptText }],
+          source: { kind: 'user' },
+        },
+      ],
+      sessionId,
+      purpose: 'curation_background',
+      signal: controller.signal,
+    })
     for await (const chunk of stream) {
       if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
         rawOut += chunk.text

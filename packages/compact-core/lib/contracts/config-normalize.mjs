@@ -499,7 +499,9 @@ export function resolveSummaryConfigPriority(rawConfig = {}) {
   return {
     mode,
     useLlm: config.useLlm,
-    compactProfile: config.compactProfile,
+    ...(PRESET.supportProfiles && config.compactProfile
+      ? { compactProfile: config.compactProfile }
+      : {}),
     maxSummaryChars: config.maxSummaryChars,
     rollupMaxSummaryChars: config.rollupMaxSummaryChars,
     isCustomSummaryPrompt,

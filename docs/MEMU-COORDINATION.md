@@ -1,4 +1,4 @@
-# 与 dsh-memu-memory 协同（v1.4.0 / 双包 0.6.0）
+# 与 dsh-memu-memory 协同（v1.4.1 / 双包 0.6.1）
 
 `dsh-companion-compact` 和 `dsh-workfish-compact` 会自动与 `dsh-memu-memory` 协同，按 MemU 官方的 `memuCoordination` 协议 v1（`protocol: 'dsh.memu-coordination'`）对接。不需要额外配置，未安装 MemU 时不产生任何开销。
 
